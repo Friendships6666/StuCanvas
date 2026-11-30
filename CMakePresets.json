@@ -1,0 +1,37 @@
+{
+  "version": 8,
+  "configurePresets": [
+    {
+      "name": "clang-release",
+      "displayName": "Clang 23 + mold + full LTO",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "STUCANVAS_BUILD_TESTS": "ON",
+        "STUCANVAS_BUILD_RUST_FFI": "OFF"
+      }
+    },
+    {
+      "name": "gcc-release",
+      "displayName": "GCC 16 + mold + LTO",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-gcc",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "g++",
+        "STUCANVAS_BUILD_TESTS": "ON",
+        "STUCANVAS_BUILD_RUST_FFI": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "clang-release", "configurePreset": "clang-release", "jobs": 0 },
+    { "name": "gcc-release", "configurePreset": "gcc-release", "jobs": 0 }
+  ],
+  "testPresets": [
+    { "name": "clang-release", "configurePreset": "clang-release", "output": { "outputOnFailure": true } },
+    { "name": "gcc-release", "configurePreset": "gcc-release", "output": { "outputOnFailure": true } }
+  ]
+}

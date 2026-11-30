@@ -1,0 +1,26 @@
+FROM docker.io/library/archlinux:latest
+
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=all \
+    CMAKE_PREFIX_PATH=/opt/stucanvas \
+    STUCANVAS_CYCLES_WORKER=/opt/stucanvas/libexec/stucanvas/cycles/stucanvas_cycles_worker \
+    LD_LIBRARY_PATH=/opt/stucanvas/libexec/stucanvas/cycles/extlib
+
+RUN pacman -Syu --noconfirm && \
+    pacman -S --noconfirm --needed \
+        clang lld mold cmake ninja \
+        tbb opencascade cgal manifold sdl3 ffmpeg \
+        vulkan-icd-loader fontconfig freetype2 expat zlib libpng \
+        icu harfbuzz libjpeg-turbo libwebp openssl libsm libice \
+        noto-fonts noto-fonts-cjk && \
+    pacman -Scc --noconfirm && \
+    rm -rf /var/cache/pacman/pkg/*
+
+COPY opt_stucanvas /opt/stucanvas
+COPY cycles_demo /opt/stucanvas/bin/stucanvas_cycles_zerocopy_demo
+
+RUN echo "/opt/stucanvas/libexec/stucanvas/cycles/extlib" > /etc/ld.so.conf.d/stucanvas-cycles.conf && \
+    ldconfig
+
+WORKDIR /workspace
+CMD ["/bin/bash"]

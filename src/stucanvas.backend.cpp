@@ -1,0 +1,812 @@
+module;
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <queue>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+#include <oneapi/tbb/parallel_for.h>
+#include <oneapi/tbb/task_arena.h>
+
+module stucanvas.backend;
+
+namespace stucanvas::backend {
+
+FrameRate::FrameRate(std::int64_t n, std::int64_t d) : numerator(n), denominator(d) {
+    if (n <= 0 || d <= 0) throw std::invalid_argument("frame rate must be positive");
+    const auto divisor = std::gcd(numerator, denominator);
+    numerator /= divisor;
+    denominator /= divisor;
+}
+
+double FrameRate::asDouble() const noexcept {
+    return static_cast<double>(numerator) / static_cast<double>(denominator);
+}
+
+double applyEasing(double progress, Easing easing) noexcept {
+    progress = std::clamp(progress, 0.0, 1.0);
+    switch (easing) {
+    case Easing::Linear: return progress;
+    case Easing::SmoothStep: return progress * progress * (3.0 - 2.0 * progress);
+    case Easing::EaseIn: return progress * progress;
+    case Easing::EaseOut: return 1.0 - (1.0 - progress) * (1.0 - progress);
+    case Easing::EaseInOut:
+        return progress < 0.5 ? 2.0 * progress * progress
+                              : 1.0 - 2.0 * (1.0 - progress) * (1.0 - progress);
+    }
+    return progress;
+}
+
+void Clip::validate() const {
+    if (duration <= 0 || loopCount == 0)
+        throw std::invalid_argument("clip duration and loop count must be positive");
+    if (start.frame > std::numeric_limits<std::int64_t>::max() - duration)
+        throw std::invalid_argument("clip end frame overflows");
+}
+
+bool Clip::activeAt(FrameTime time) const noexcept {
+    return time.frame >= start.frame && time.frame - start.frame < duration;
+}
+
+double Clip::progressAt(FrameTime time) const noexcept {
+    const auto local = std::clamp(time.frame - start.frame, std::int64_t{0}, duration - 1);
+    double progress = duration == 1 ? 0.0 : static_cast<double>(local) / static_cast<double>(duration - 1);
+    if (loopCount > 1 && local < duration - 1) {
+        const double repeated = progress * static_cast<double>(loopCount);
+        progress = repeated - std::floor(repeated);
+    }
+    if (reversed) progress = 1.0 - progress;
+    return applyEasing(progress, easing);
+}
+
+Timeline::Timeline(FrameRate rate) : rate_(rate) {}
+
+void Timeline::setFrameRate(FrameRate rate) { rate_ = rate; }
+void Timeline::seek(FrameTime time) noexcept { current_ = time; }
+
+void Timeline::advance(std::int64_t frames) {
+    if ((frames > 0 && current_.frame > std::numeric_limits<std::int64_t>::max() - frames) ||
+        (frames < 0 && current_.frame < std::numeric_limits<std::int64_t>::min() - frames)) {
+        throw std::overflow_error("timeline frame overflow");
+    }
+    current_.frame += frames;
+}
+
+void Timeline::addClip(Clip clip) {
+    clip.validate();
+    if (!clips_.emplace(clip.id, std::move(clip)).second)
+        throw std::invalid_argument("duplicate clip id");
+}
+
+const Clip* Timeline::findClip(std::uint64_t id) const noexcept {
+    const auto it = clips_.find(id);
+    return it == clips_.end() ? nullptr : &it->second;
+}
+
+std::vector<const Clip*> Timeline::activeClips(FrameTime time) const {
+    std::vector<const Clip*> result;
+    for (const auto& [id, clip] : clips_) {
+        static_cast<void>(id);
+        if (clip.activeAt(time)) result.push_back(&clip);
+    }
+    std::sort(result.begin(), result.end(), [](const Clip* a, const Clip* b) { return a->id < b->id; });
+    return result;
+}
+
+// =========================================================================
+// TimeSpan
+// =========================================================================
+
+std::uint64_t TimeSpan::toDurationFrames(double fps) const noexcept {
+    const double total = static_cast<double>(frames) + seconds * fps;
+    return static_cast<std::uint64_t>(std::max(1.0, std::round(total)));
+}
+
+std::int64_t TimeSpan::toOffsetFrames(double fps) const noexcept {
+    return static_cast<std::int64_t>(std::round(static_cast<double>(frames) + seconds * fps));
+}
+
+// =========================================================================
+// RatingTrack & rating::*
+// =========================================================================
+
+RatingTrack::RatingTrack(OutOfBoundsMode mode) : oobMode_(mode) {}
+
+RatingTrack::RatingTrack(std::initializer_list<Keyframe> keyframes, OutOfBoundsMode mode)
+    : keyframes_(keyframes), oobMode_(mode) {
+    sortAndValidate();
+}
+
+void RatingTrack::buildGridCache() const {
+    if (keyframes_.size() < 2) {
+        gridBuilt_ = false;
+        return;
+    }
+    tMin_ = keyframes_.front().time;
+    tMax_ = keyframes_.back().time;
+    const double span = tMax_ - tMin_;
+    if (span < 1e-12) {
+        gridBuilt_ = false;
+        return;
+    }
+    invBucketWidth_ = static_cast<double>(kBucketCount) / span;
+    bucketMap_.resize(kBucketCount + 1);
+    std::size_t segIdx = 0;
+    const std::size_t numSegs = keyframes_.size() - 1;
+    for (std::size_t b = 0; b <= kBucketCount; ++b) {
+        const double bt = tMin_ + (static_cast<double>(b) / static_cast<double>(kBucketCount)) * span;
+        while (segIdx < numSegs - 1 && bt >= keyframes_[segIdx + 1].time) ++segIdx;
+        bucketMap_[b] = static_cast<std::uint32_t>(segIdx);
+    }
+    gridBuilt_ = true;
+}
+
+std::size_t RatingTrack::locateSegmentO1(double t) const noexcept {
+    if (!gridBuilt_ || keyframes_.size() < 2) return 0;
+    const double bucketPos = (t - tMin_) * invBucketWidth_;
+    std::size_t b = bucketPos > 0.0 ? static_cast<std::size_t>(bucketPos) : 0;
+    if (b >= kBucketCount) b = kBucketCount - 1;
+    std::size_t segIdx = bucketMap_[b];
+    while (segIdx < keyframes_.size() - 2 && t >= keyframes_[segIdx + 1].time) ++segIdx;
+    while (segIdx > 0 && t < keyframes_[segIdx].time) --segIdx;
+    return segIdx;
+}
+
+RatingTrack& RatingTrack::addKeyframe(double time, double value, RatingEvaluator evaluator) {
+    keyframes_.push_back(Keyframe{time, value, std::move(evaluator)});
+    sortAndValidate();
+    return *this;
+}
+
+void RatingTrack::sortAndValidate() {
+    if (keyframes_.empty()) return;
+    std::sort(keyframes_.begin(), keyframes_.end(),
+              [](const Keyframe& a, const Keyframe& b) { return a.time < b.time; });
+    keyframes_.back().evaluator = nullptr;
+    buildGridCache();
+}
+
+double RatingTrack::evaluate(double t) const noexcept {
+    if (keyframes_.empty()) return 0.0;
+    if (keyframes_.size() == 1) return keyframes_.front().value;
+    const double t0 = keyframes_.front().time;
+    const double tLast = keyframes_.back().time;
+    const double span = tLast - t0;
+
+    if (t < t0 || t > tLast) {
+        switch (oobMode_) {
+        case OutOfBoundsMode::Clamp:
+            return (t < t0) ? keyframes_.front().value : keyframes_.back().value;
+        case OutOfBoundsMode::Loop: {
+            if (span < 1e-12) return keyframes_.front().value;
+            double rem = std::fmod(t - t0, span);
+            if (rem < 0.0) rem += span;
+            t = t0 + rem;
+            break;
+        }
+        case OutOfBoundsMode::PingPong: {
+            if (span < 1e-12) return keyframes_.front().value;
+            const double count = std::floor((t - t0) / span);
+            double rem = std::fmod(t - t0, span);
+            if (rem < 0.0) rem += span;
+            const bool isOdd = (static_cast<std::int64_t>(std::abs(count)) % 2 != 0);
+            t = isOdd ? (tLast - rem) : (t0 + rem);
+            break;
+        }
+        case OutOfBoundsMode::Extrapolate: {
+            if (t < t0) {
+                const auto& k0 = keyframes_[0];
+                const auto& k1 = keyframes_[1];
+                const double y0 = k0.value;
+                const double y1 = k1.value;
+                const double v1 = k0.evaluator ? k0.evaluator(k0.time + 1e-5, k0.time, k1.time, y0, y1)
+                                               : (y0 + 1e-5 * (y1 - y0) / (k1.time - k0.time));
+                return y0 + ((v1 - y0) / 1e-5) * (t - t0);
+            } else {
+                const std::size_t lastSeg = keyframes_.size() - 2;
+                const auto& k0 = keyframes_[lastSeg];
+                const auto& k1 = keyframes_[lastSeg + 1];
+                const double y0 = k0.value;
+                const double y1 = k1.value;
+                const double vPrev = k0.evaluator ? k0.evaluator(k1.time - 1e-5, k0.time, k1.time, y0, y1)
+                                                  : (y1 - 1e-5 * (y1 - y0) / (k1.time - k0.time));
+                return y1 + ((y1 - vPrev) / 1e-5) * (t - tLast);
+            }
+        }
+        }
+    }
+
+    const std::size_t segIdx = locateSegmentO1(t);
+    const auto& k0 = keyframes_[segIdx];
+    const auto& k1 = keyframes_[segIdx + 1];
+    if (!k0.evaluator) return rating::linear(t, k0.time, k1.time, k0.value, k1.value);
+    return k0.evaluator(t, k0.time, k1.time, k0.value, k1.value);
+}
+
+void RatingTrack::clear() noexcept {
+    keyframes_.clear();
+    bucketMap_.clear();
+    gridBuilt_ = false;
+}
+
+namespace rating {
+
+static double normalizedTau(double t, double t0, double t1) noexcept {
+    const double dt = t1 - t0;
+    if (std::abs(dt) < 1e-12) return 0.0;
+    return std::clamp((t - t0) / dt, 0.0, 1.0);
+}
+
+double linear(double t, double t0, double t1, double y0, double y1) noexcept {
+    if (std::abs(t1 - t0) < 1e-12) return y0;
+    return y0 + normalizedTau(t, t0, t1) * (y1 - y0);
+}
+
+double smooth(double t, double t0, double t1, double y0, double y1) noexcept {
+    if (std::abs(t1 - t0) < 1e-12) return y0;
+    const double tau = normalizedTau(t, t0, t1);
+    return y0 + (tau * tau * (3.0 - 2.0 * tau)) * (y1 - y0);
+}
+
+double easeIn(double t, double t0, double t1, double y0, double y1) noexcept {
+    if (std::abs(t1 - t0) < 1e-12) return y0;
+    const double tau = normalizedTau(t, t0, t1);
+    return y0 + (tau * tau) * (y1 - y0);
+}
+
+double easeOut(double t, double t0, double t1, double y0, double y1) noexcept {
+    if (std::abs(t1 - t0) < 1e-12) return y0;
+    const double tau = normalizedTau(t, t0, t1);
+    return y0 + (1.0 - (1.0 - tau) * (1.0 - tau)) * (y1 - y0);
+}
+
+double easeInOut(double t, double t0, double t1, double y0, double y1) noexcept {
+    if (std::abs(t1 - t0) < 1e-12) return y0;
+    const double tau = normalizedTau(t, t0, t1);
+    const double alpha = (tau < 0.5) ? (2.0 * tau * tau) : (1.0 - std::pow(-2.0 * tau + 2.0, 2.0) / 2.0);
+    return y0 + alpha * (y1 - y0);
+}
+
+double bounceOut(double t, double t0, double t1, double y0, double y1) noexcept {
+    if (std::abs(t1 - t0) < 1e-12) return y0;
+    double tau = normalizedTau(t, t0, t1);
+    constexpr double n1 = 7.5625;
+    constexpr double d1 = 2.75;
+    double alpha = 0.0;
+    if (tau < 1.0 / d1) {
+        alpha = n1 * tau * tau;
+    } else if (tau < 2.0 / d1) {
+        tau -= 1.5 / d1;
+        alpha = n1 * tau * tau + 0.75;
+    } else if (tau < 2.5 / d1) {
+        tau -= 2.25 / d1;
+        alpha = n1 * tau * tau + 0.9375;
+    } else {
+        tau -= 2.625 / d1;
+        alpha = n1 * tau * tau + 0.984375;
+    }
+    return y0 + alpha * (y1 - y0);
+}
+
+double bounceIn(double t, double t0, double t1, double y0, double y1) noexcept {
+    if (std::abs(t1 - t0) < 1e-12) return y0;
+    return y0 + (1.0 - bounceOut(t1 - (t - t0), t0, t1, 0.0, 1.0)) * (y1 - y0);
+}
+
+double bounceInOut(double t, double t0, double t1, double y0, double y1) noexcept {
+    const double dt = t1 - t0;
+    if (std::abs(dt) < 1e-12) return y0;
+    const double tau = normalizedTau(t, t0, t1);
+    const double alpha = (tau < 0.5)
+        ? (1.0 - bounceOut(t1 - (2.0 * tau * dt), t0, t1, 0.0, 1.0)) * 0.5
+        : (1.0 + bounceOut(t0 + ((2.0 * tau - 1.0) * dt), t0, t1, 0.0, 1.0)) * 0.5;
+    return y0 + alpha * (y1 - y0);
+}
+
+double elasticOut(double t, double t0, double t1, double y0, double y1) noexcept {
+    if (std::abs(t1 - t0) < 1e-12) return y0;
+    const double tau = normalizedTau(t, t0, t1);
+    if (tau == 0.0) return y0;
+    if (tau == 1.0) return y1;
+    constexpr double c4 = (2.0 * 3.14159265358979323846) / 3.0;
+    const double alpha = std::pow(2.0, -10.0 * tau) * std::sin((tau * 10.0 - 0.75) * c4) + 1.0;
+    return y0 + alpha * (y1 - y0);
+}
+
+RatingEvaluator cubicBezier(double p1x, double p1y, double p2x, double p2y) {
+    return [p1x, p1y, p2x, p2y](double t, double t0, double t1, double y0, double y1) -> double {
+        if (std::abs(t1 - t0) < 1e-12) return y0;
+        const double tau = normalizedTau(t, t0, t1);
+        double u = tau;
+        for (int i = 0; i < 8; ++i) {
+            const double oneMinusU = 1.0 - u;
+            const double x = 3.0 * oneMinusU * oneMinusU * u * p1x + 3.0 * oneMinusU * u * u * p2x + u * u * u;
+            const double dx = 3.0 * oneMinusU * oneMinusU * p1x + 6.0 * oneMinusU * u * (p2x - p1x) +
+                              3.0 * u * u * (1.0 - p2x);
+            if (std::abs(dx) < 1e-7) break;
+            u = std::clamp(u - (x - tau) / dx, 0.0, 1.0);
+        }
+        const double oneMinusU = 1.0 - u;
+        const double alpha = 3.0 * oneMinusU * oneMinusU * u * p1y + 3.0 * oneMinusU * u * u * p2y + u * u * u;
+        return y0 + alpha * (y1 - y0);
+    };
+}
+
+RatingEvaluator steps(std::uint32_t stepsCount) {
+    return [stepsCount](double t, double t0, double t1, double y0, double y1) -> double {
+        if (std::abs(t1 - t0) < 1e-12 || stepsCount == 0) return y0;
+        const double tau = normalizedTau(t, t0, t1);
+        const double alpha = std::floor(tau * static_cast<double>(stepsCount)) / static_cast<double>(stepsCount);
+        return y0 + alpha * (y1 - y0);
+    };
+}
+
+RatingEvaluator powerIn(double power) {
+    return [power](double t, double t0, double t1, double y0, double y1) -> double {
+        if (std::abs(t1 - t0) < 1e-12) return y0;
+        return y0 + std::pow(normalizedTau(t, t0, t1), power) * (y1 - y0);
+    };
+}
+
+RatingEvaluator backOut(double overshoot) {
+    return [overshoot](double t, double t0, double t1, double y0, double y1) -> double {
+        if (std::abs(t1 - t0) < 1e-12) return y0;
+        const double tau = normalizedTau(t, t0, t1) - 1.0;
+        const double c3 = overshoot + 1.0;
+        const double alpha = 1.0 + c3 * tau * tau * tau + overshoot * tau * tau;
+        return y0 + alpha * (y1 - y0);
+    };
+}
+
+RatingEvaluator spring(double mass, double stiffness, double damping) {
+    return [mass, stiffness, damping](double t, double t0, double t1, double y0, double y1) -> double {
+        if (std::abs(t1 - t0) < 1e-12) return y0;
+        const double tau = normalizedTau(t, t0, t1);
+        const double w0 = std::sqrt(stiffness / mass);
+        const double zeta = damping / (2.0 * std::sqrt(mass * stiffness));
+        double alpha = 0.0;
+        if (zeta < 1.0) {
+            const double wd = w0 * std::sqrt(1.0 - zeta * zeta);
+            alpha = 1.0 - std::exp(-zeta * w0 * tau) *
+                              (std::cos(wd * tau) + (zeta * w0 / wd) * std::sin(wd * tau));
+        } else {
+            alpha = 1.0 - (1.0 + w0 * tau) * std::exp(-w0 * tau);
+        }
+        return y0 + alpha * (y1 - y0);
+    };
+}
+
+} // namespace rating
+
+// =========================================================================
+// Track & ClipHandle
+// =========================================================================
+
+bool TrackClip::isActiveAt(std::uint64_t frame) const noexcept {
+    return frame >= startFrame && frame <= endFrame;
+}
+
+double TrackClip::rawProgressAt(std::uint64_t frame) const noexcept {
+    if (frame <= startFrame) return 0.0;
+    if (frame >= endFrame) return 1.0;
+    if (durationFrames <= 1) return 1.0;
+    return static_cast<double>(frame - startFrame) / static_cast<double>(durationFrames - 1);
+}
+
+double TrackClip::progressAt(std::uint64_t frame) const {
+    double p = rawProgressAt(frame);
+    if (loopCount > 1) {
+        if (p >= 1.0) {
+            p = 1.0;
+        } else {
+            const double scaled = p * static_cast<double>(loopCount);
+            p = scaled - std::floor(scaled);
+        }
+    }
+    if (isReversed) p = 1.0 - p;
+    if (evaluator) p = evaluator(p, 0.0, 1.0, 0.0, 1.0);
+    return p;
+}
+
+ClipHandle ClipHandle::onUpdate(std::function<void(double progress)> func) const {
+    if (track_) track_->setActionCallback(id_, std::move(func));
+    return *this;
+}
+
+ClipHandle ClipHandle::onUpdateRating(RatingEvaluator eval, std::function<void(double progress)> func) const {
+    if (track_) {
+        track_->setEvaluator(id_, std::move(eval));
+        track_->setActionCallback(id_, std::move(func));
+    }
+    return *this;
+}
+
+ClipHandle ClipHandle::onActivity(std::function<void(bool isActive)> func) const {
+    if (track_) track_->setActivityCallback(id_, std::move(func));
+    return *this;
+}
+
+ClipHandle ClipHandle::reverse(bool rev) const {
+    if (track_) track_->setReverse(id_, rev);
+    return *this;
+}
+
+ClipHandle ClipHandle::loop(std::uint32_t count) const {
+    if (track_) track_->setLoop(id_, count);
+    return *this;
+}
+
+ClipHandle ClipHandle::ease(RatingEvaluator eval) const {
+    if (track_) track_->setEvaluator(id_, std::move(eval));
+    return *this;
+}
+
+ClipHandle ClipHandle::after(std::uint32_t targetId, std::int64_t offsetFrames) const {
+    return linkStart(targetId, 1.0, offsetFrames);
+}
+
+ClipHandle ClipHandle::after(std::uint32_t targetId, TimeSpan offsetVal) const {
+    return linkStart(targetId, 1.0, offsetVal);
+}
+
+ClipHandle ClipHandle::with(std::uint32_t targetId, std::int64_t offsetFrames) const {
+    return linkStart(targetId, 0.0, offsetFrames);
+}
+
+ClipHandle ClipHandle::with(std::uint32_t targetId, TimeSpan offsetVal) const {
+    return linkStart(targetId, 0.0, offsetVal);
+}
+
+ClipHandle ClipHandle::before(std::uint32_t targetId, std::int64_t offsetFrames) const {
+    return linkEnd(targetId, 0.0, offsetFrames);
+}
+
+ClipHandle ClipHandle::before(std::uint32_t targetId, TimeSpan offsetVal) const {
+    return linkEnd(targetId, 0.0, offsetVal);
+}
+
+ClipHandle ClipHandle::linkStart(std::uint32_t targetId, double targetRatio, std::int64_t offsetFrames) const {
+    if (track_) track_->link(id_, targetId, AlignMode::StartToTarget, targetRatio, offsetFrames);
+    return *this;
+}
+
+ClipHandle ClipHandle::linkStart(std::uint32_t targetId, double targetRatio, TimeSpan offsetVal) const {
+    if (track_) track_->link(id_, targetId, AlignMode::StartToTarget, targetRatio, offsetVal.toOffsetFrames(track_->fps()));
+    return *this;
+}
+
+ClipHandle ClipHandle::linkEnd(std::uint32_t targetId, double targetRatio, std::int64_t offsetFrames) const {
+    if (track_) track_->link(id_, targetId, AlignMode::EndToTarget, targetRatio, offsetFrames);
+    return *this;
+}
+
+ClipHandle ClipHandle::linkEnd(std::uint32_t targetId, double targetRatio, TimeSpan offsetVal) const {
+    if (track_) track_->link(id_, targetId, AlignMode::EndToTarget, targetRatio, offsetVal.toOffsetFrames(track_->fps()));
+    return *this;
+}
+
+ClipHandle ClipHandle::offset(std::int64_t offsetFrames) const {
+    if (track_) track_->setOffset(id_, offsetFrames);
+    return *this;
+}
+
+ClipHandle ClipHandle::offset(TimeSpan offsetVal) const {
+    if (track_) track_->setOffset(id_, offsetVal.toOffsetFrames(track_->fps()));
+    return *this;
+}
+
+Track::Track(double fps, double bpm) : fps_(fps), bpm_(bpm) {}
+
+ClipHandle Track::addClip(std::uint64_t durationFrames) {
+    const auto newId = static_cast<std::uint32_t>(clips_.size());
+    TrackClip clip;
+    clip.id = newId;
+    clip.durationFrames = std::max<std::uint64_t>(1, durationFrames);
+    clips_.push_back(std::move(clip));
+    return ClipHandle{this, newId};
+}
+
+ClipHandle Track::addClip(TimeSpan duration) {
+    return addClip(duration.toDurationFrames(fps_));
+}
+
+ClipHandle Track::append(std::uint64_t durationFrames, std::function<void(double)> action) {
+    auto clip = addClip(durationFrames);
+    if (tailClipId_ != UINT32_MAX) clip.after(tailClipId_);
+    if (action) clip.onUpdate(std::move(action));
+    tailClipId_ = clip.id();
+    return clip;
+}
+
+ClipHandle Track::append(TimeSpan duration, std::function<void(double)> action) {
+    return append(duration.toDurationFrames(fps_), std::move(action));
+}
+
+ClipHandle Track::append(std::uint64_t durationFrames, RatingEvaluator eval, std::function<void(double)> action) {
+    auto clip = append(durationFrames);
+    clip.onUpdateRating(std::move(eval), std::move(action));
+    return clip;
+}
+
+ClipHandle Track::append(TimeSpan duration, RatingEvaluator eval, std::function<void(double)> action) {
+    return append(duration.toDurationFrames(fps_), std::move(eval), std::move(action));
+}
+
+void Track::appendTrack(const Track& subTrack, std::int64_t offsetFrames) {
+    if (subTrack.clips_.empty()) return;
+    const auto baseIdOffset = static_cast<std::uint32_t>(clips_.size());
+    const std::uint32_t previousTail = tailClipId_;
+    for (const auto& subClip : subTrack.clips_) {
+        TrackClip newClip = subClip;
+        newClip.id += baseIdOffset;
+        if (newClip.hasAnchor) {
+            newClip.targetClipId += baseIdOffset;
+        } else if (previousTail != UINT32_MAX) {
+            newClip.hasAnchor = true;
+            newClip.targetClipId = previousTail;
+            newClip.alignMode = AlignMode::StartToTarget;
+            newClip.targetRatio = 1.0;
+            newClip.offsetFrames += offsetFrames;
+        }
+        clips_.push_back(std::move(newClip));
+    }
+    tailClipId_ = static_cast<std::uint32_t>(clips_.size() - 1);
+}
+
+void Track::appendTrack(const Track& subTrack, TimeSpan offsetVal) {
+    appendTrack(subTrack, offsetVal.toOffsetFrames(fps_));
+}
+
+void Track::setActionCallback(std::uint32_t id, std::function<void(double)> func) {
+    if (id < clips_.size()) clips_[id].action = std::move(func);
+}
+
+void Track::setActivityCallback(std::uint32_t id, std::function<void(bool)> func) {
+    if (id < clips_.size()) clips_[id].activityHook = std::move(func);
+}
+
+void Track::setEvaluator(std::uint32_t id, RatingEvaluator eval) {
+    if (id < clips_.size()) clips_[id].evaluator = std::move(eval);
+}
+
+void Track::setReverse(std::uint32_t id, bool rev) {
+    if (id < clips_.size()) clips_[id].isReversed = rev;
+}
+
+void Track::setLoop(std::uint32_t id, std::uint32_t count) {
+    if (id < clips_.size()) clips_[id].loopCount = std::max(1u, count);
+}
+
+void Track::setOffset(std::uint32_t id, std::int64_t offsetFrames) {
+    if (id < clips_.size()) clips_[id].offsetFrames = offsetFrames;
+}
+
+void Track::link(std::uint32_t linkerId, std::uint32_t targetId, AlignMode mode,
+                 double targetRatio, std::int64_t offsetFrames) {
+    if (linkerId < clips_.size() && targetId < clips_.size() && linkerId != targetId) {
+        auto& linker = clips_[linkerId];
+        linker.hasAnchor = true;
+        linker.targetClipId = targetId;
+        linker.alignMode = mode;
+        linker.targetRatio = std::clamp(targetRatio, 0.0, 1.0);
+        linker.offsetFrames = offsetFrames;
+    }
+}
+
+void Track::resolve() {
+    const std::size_t n = clips_.size();
+    if (n == 0) {
+        maxFrames_ = 0;
+        lutOffsets_.clear();
+        lutEntries_.clear();
+        activityClipIds_.clear();
+        return;
+    }
+    std::vector<std::uint32_t> inDegree(n, 0);
+    std::vector<std::vector<std::uint32_t>> adj(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (clips_[i].hasAnchor && clips_[i].targetClipId < n) {
+            adj[clips_[i].targetClipId].push_back(static_cast<std::uint32_t>(i));
+            ++inDegree[i];
+        }
+    }
+    std::vector<std::uint32_t> topoOrder;
+    topoOrder.reserve(n);
+    for (std::size_t i = 0; i < n; ++i)
+        if (inDegree[i] == 0) topoOrder.push_back(static_cast<std::uint32_t>(i));
+    std::size_t head = 0;
+    while (head < topoOrder.size()) {
+        const std::uint32_t u = topoOrder[head++];
+        for (const std::uint32_t v : adj[u])
+            if (--inDegree[v] == 0) topoOrder.push_back(v);
+    }
+    if (topoOrder.size() != n)
+        throw std::runtime_error("Track::resolve detected cycle between clips");
+
+    maxFrames_ = 0;
+    for (const std::uint32_t idx : topoOrder) {
+        auto& clip = clips_[idx];
+        if (!clip.hasAnchor) {
+            clip.startFrame = (clip.offsetFrames > 0) ? static_cast<std::uint64_t>(clip.offsetFrames) : 0;
+        } else {
+            const auto& parent = clips_[clip.targetClipId];
+            std::uint64_t anchorFrame = 0;
+            if (clip.targetRatio >= 1.0) {
+                anchorFrame = parent.startFrame + parent.durationFrames;
+            } else if (clip.targetRatio <= 0.0) {
+                anchorFrame = parent.startFrame;
+            } else {
+                const std::uint64_t span = (parent.durationFrames > 1) ? (parent.durationFrames - 1) : 0;
+                anchorFrame = parent.startFrame + static_cast<std::uint64_t>(std::round(static_cast<double>(span) * clip.targetRatio));
+            }
+            if (clip.alignMode == AlignMode::StartToTarget) {
+                const std::int64_t st = static_cast<std::int64_t>(anchorFrame) + clip.offsetFrames;
+                clip.startFrame = (st > 0) ? static_cast<std::uint64_t>(st) : 0;
+            } else {
+                const std::int64_t targetEnd = static_cast<std::int64_t>(anchorFrame) + clip.offsetFrames;
+                clip.startFrame = (targetEnd >= static_cast<std::int64_t>(clip.durationFrames))
+                    ? static_cast<std::uint64_t>(targetEnd) - clip.durationFrames
+                    : 0;
+            }
+        }
+        clip.endFrame = clip.startFrame + clip.durationFrames - 1;
+        maxFrames_ = std::max(maxFrames_, clip.endFrame + 1);
+    }
+
+    std::vector<std::vector<std::uint32_t>> tempBuckets(maxFrames_);
+    std::size_t totalEntries = 0;
+    for (const std::uint32_t idx : topoOrder) {
+        const auto& clip = clips_[idx];
+        for (std::uint64_t f = clip.startFrame; f <= clip.endFrame; ++f) {
+            tempBuckets[f].push_back(idx);
+            ++totalEntries;
+        }
+    }
+    lutOffsets_.assign(maxFrames_ + 1, 0);
+    lutEntries_.assign(totalEntries, 0);
+    std::uint32_t curOffset = 0;
+    for (std::uint64_t f = 0; f < maxFrames_; ++f) {
+        lutOffsets_[f] = curOffset;
+        for (const std::uint32_t clipId : tempBuckets[f]) lutEntries_[curOffset++] = clipId;
+    }
+    lutOffsets_[maxFrames_] = curOffset;
+
+    activityClipIds_.clear();
+    for (std::size_t i = 0; i < n; ++i)
+        if (clips_[i].activityHook) activityClipIds_.push_back(static_cast<std::uint32_t>(i));
+}
+
+void Track::evaluate(std::uint64_t frameIdx) const {
+    if (frameIdx >= maxFrames_ || lutOffsets_.empty()) return;
+    for (const std::uint32_t clipId : activityClipIds_) {
+        const auto& clip = clips_[clipId];
+        clip.activityHook(clip.isActiveAt(frameIdx));
+    }
+    const std::uint32_t startOffset = lutOffsets_[frameIdx];
+    const std::uint32_t endOffset = lutOffsets_[frameIdx + 1];
+    for (std::uint32_t off = startOffset; off < endOffset; ++off) {
+        const auto& clip = clips_[lutEntries_[off]];
+        if (!clip.action) continue;
+        clip.action(clip.progressAt(frameIdx));
+    }
+}
+
+std::span<const std::uint32_t> Track::activeClips(std::uint64_t frameIdx) const noexcept {
+    if (frameIdx >= maxFrames_ || lutOffsets_.empty()) return {};
+    const std::uint32_t startOffset = lutOffsets_[frameIdx];
+    const std::uint32_t endOffset = lutOffsets_[frameIdx + 1];
+    return std::span<const std::uint32_t>(&lutEntries_[startOffset], endOffset - startOffset);
+}
+
+const TrackClip& Track::clip(std::uint32_t id) const { return clips_.at(id); }
+
+// =========================================================================
+// DependencyGraph
+// =========================================================================
+
+void DependencyGraph::reserve(std::size_t nodeCount) {
+    nodes_.reserve(nodeCount);
+    dependents_.reserve(nodeCount);
+}
+
+void DependencyGraph::addNode(NodeId id) {
+    if (id == 0 || !nodes_.emplace(id, DagNode{id, {}, true}).second)
+        throw std::invalid_argument("node id must be nonzero and unique");
+    dependents_.try_emplace(id);
+}
+
+void DependencyGraph::setDependencies(NodeId id, std::vector<NodeId> dependencies) {
+    requireNode(id);
+    std::unordered_set<NodeId> unique;
+    for (const auto dependency : dependencies) {
+        requireNode(dependency);
+        if (dependency == id || !unique.insert(dependency).second)
+            throw std::invalid_argument("self or duplicate dependency");
+    }
+    for (const auto dependency : nodes_.at(id).dependencies) {
+        auto& children = dependents_.at(dependency);
+        children.erase(std::remove(children.begin(), children.end(), id), children.end());
+    }
+    nodes_.at(id).dependencies = std::move(dependencies);
+    for (const auto dependency : nodes_.at(id).dependencies) dependents_.at(dependency).push_back(id);
+    markDirty(id);
+}
+
+std::vector<NodeId> DependencyGraph::topologicalOrder() const {
+    std::unordered_map<NodeId, std::size_t> indegree;
+    for (const auto& [id, current] : nodes_) indegree.emplace(id, current.dependencies.size());
+    std::priority_queue<NodeId, std::vector<NodeId>, std::greater<>> ready;
+    for (const auto& [id, degree] : indegree) if (degree == 0) ready.push(id);
+    std::vector<NodeId> order;
+    order.reserve(nodes_.size());
+    while (!ready.empty()) {
+        const auto current = ready.top(); ready.pop(); order.push_back(current);
+        for (const auto child : dependents_.at(current)) if (--indegree.at(child) == 0) ready.push(child);
+    }
+    if (order.size() != nodes_.size()) throw std::logic_error("dependency graph contains a cycle");
+    return order;
+}
+
+void DependencyGraph::markDirty(NodeId id) {
+    requireNode(id);
+    std::vector<NodeId> stack{id};
+    std::unordered_set<NodeId> visited;
+    while (!stack.empty()) {
+        const auto current = stack.back(); stack.pop_back();
+        if (!visited.insert(current).second) continue;
+        nodes_.at(current).dirty = true;
+        for (const auto child : dependents_.at(current)) stack.push_back(child);
+    }
+}
+
+void DependencyGraph::evaluateDirty(const std::function<void(NodeId)>& evaluate, std::size_t concurrency,
+                                    std::size_t parallelThreshold) {
+    std::unordered_map<NodeId, std::size_t> indegree;
+    for (const auto& [id, current] : nodes_) indegree.emplace(id, current.dependencies.size());
+    std::priority_queue<NodeId, std::vector<NodeId>, std::greater<>> ready;
+    for (const auto& [id, degree] : indegree) if (degree == 0) ready.push(id);
+    oneapi::tbb::task_arena arena(static_cast<int>(concurrency));
+    std::size_t visited = 0;
+    while (!ready.empty()) {
+        std::vector<NodeId> batch;
+        while (!ready.empty()) { batch.push_back(ready.top()); ready.pop(); }
+        const auto run = [&](std::size_t index) {
+            const auto current = batch[index];
+            if (nodes_.at(current).dirty) evaluate(current);
+        };
+        if (batch.size() >= parallelThreshold) {
+            arena.execute([&] { oneapi::tbb::parallel_for(std::size_t{0}, batch.size(), run); });
+        } else {
+            for (std::size_t index = 0; index < batch.size(); ++index) run(index);
+        }
+        for (const auto current : batch) {
+            ++visited;
+            nodes_.at(current).dirty = false;
+            for (const auto child : dependents_.at(current)) if (--indegree.at(child) == 0) ready.push(child);
+        }
+    }
+    if (visited != nodes_.size()) throw std::logic_error("dependency graph contains a cycle");
+}
+
+void DependencyGraph::markClean(NodeId id) { requireNode(id); nodes_.at(id).dirty = false; }
+
+std::vector<NodeId> DependencyGraph::dirtyOrder() const {
+    std::vector<NodeId> dirty;
+    for (const auto id : topologicalOrder()) if (nodes_.at(id).dirty) dirty.push_back(id);
+    return dirty;
+}
+
+const DagNode& DependencyGraph::at(NodeId id) const { requireNode(id); return nodes_.at(id); }
+
+void DependencyGraph::requireNode(NodeId id) const {
+    if (!nodes_.contains(id)) throw std::out_of_range("unknown node id");
+}
+
+} // namespace stucanvas::backend

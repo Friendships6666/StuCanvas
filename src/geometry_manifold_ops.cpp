@@ -1,0 +1,344 @@
+#include "geometry_manifold_ops.h"
+
+#include <manifold/cross_section.h>
+#include <manifold/manifold.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <new>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using manifold::CrossSection;
+using manifold::Manifold;
+using manifold::MeshGL64;
+using manifold::OpType;
+using manifold::Polygons;
+using manifold::SimplePolygon;
+using manifold::vec2;
+
+void clear(ScMeshBuffer* mesh) noexcept {
+    if (!mesh) return;
+    delete[] mesh->positions_xyz;
+    delete[] mesh->triangle_indices;
+    *mesh = ScMeshBuffer{};
+}
+
+int exportMesh(const MeshGL64& source, ScMeshBuffer* out) {
+    if (!out || source.numProp < 3 || source.triVerts.size() % 3 != 0) return 1;
+    const auto vertexCount = source.NumVert();
+    const auto triangleCount = source.triVerts.size() / 3;
+    if (vertexCount > std::numeric_limits<std::uint64_t>::max() / 3 ||
+        vertexCount > std::numeric_limits<std::uint32_t>::max()) return 2;
+
+    ScMeshBuffer result{};
+    result.vertex_count = static_cast<std::uint64_t>(vertexCount);
+    result.triangle_count = static_cast<std::uint64_t>(triangleCount);
+    result.positions_xyz = new (std::nothrow) double[static_cast<std::size_t>(vertexCount) * 3];
+    if (vertexCount && !result.positions_xyz) return 3;
+    result.triangle_indices = new (std::nothrow) std::uint32_t[triangleCount * 3];
+    if (triangleCount && !result.triangle_indices) {
+        delete[] result.positions_xyz;
+        return 3;
+    }
+
+    for (std::size_t i = 0; i < vertexCount; ++i) {
+        const auto p = source.GetVertPos(i);
+        result.positions_xyz[i * 3 + 0] = p[0];
+        result.positions_xyz[i * 3 + 1] = p[1];
+        result.positions_xyz[i * 3 + 2] = p[2];
+    }
+    for (std::size_t i = 0; i < source.triVerts.size(); ++i) {
+        if (source.triVerts[i] >= vertexCount || source.triVerts[i] > std::numeric_limits<std::uint32_t>::max()) {
+            delete[] result.positions_xyz;
+            delete[] result.triangle_indices;
+            return 2;
+        }
+        result.triangle_indices[i] = static_cast<std::uint32_t>(source.triVerts[i]);
+    }
+    *out = result;
+    return 0;
+}
+
+MeshGL64 meshFrom(const double* positions, std::uint64_t vertexCount,
+                  const std::uint32_t* indices, std::uint64_t triangleCount) {
+    if ((vertexCount && !positions) || (triangleCount && !indices))
+        throw std::invalid_argument("null mesh input");
+    if (vertexCount > std::numeric_limits<std::uint64_t>::max() / 3 ||
+        triangleCount > std::numeric_limits<std::uint64_t>::max() / 3)
+        throw std::length_error("mesh input overflow");
+    MeshGL64 mesh;
+    mesh.numProp = 3;
+    if (vertexCount != 0) {
+        mesh.vertProperties.assign(positions, positions + static_cast<std::size_t>(vertexCount) * 3);
+        for (const double coord : mesh.vertProperties) {
+            if (!std::isfinite(coord)) throw std::invalid_argument("mesh coordinates must be finite");
+        }
+    }
+    mesh.triVerts.reserve(static_cast<std::size_t>(triangleCount) * 3);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(triangleCount) * 3; ++i) {
+        if (indices[i] >= vertexCount) throw std::out_of_range("mesh index out of range");
+        mesh.triVerts.push_back(indices[i]);
+    }
+    return mesh;
+}
+
+OpType operation(std::uint8_t value) {
+    if (value == 0) return OpType::Add;
+    if (value == 1) return OpType::Subtract;
+    if (value == 2) return OpType::Intersect;
+    throw std::invalid_argument("unknown Manifold boolean operation");
+}
+
+int exportManifold(const Manifold& manifold, ScMeshBuffer* out) {
+    if (manifold.Status() != Manifold::Error::NoError) return 4;
+    return exportMesh(manifold.GetMeshGL64(), out);
+}
+
+} // namespace
+
+extern "C" int sc_manifold_fast_boolean_mesh3(
+    const double* aPositions, std::uint64_t aVertexCount,
+    const std::uint32_t* aIndices, std::uint64_t aTriangleCount,
+    const double* bPositions, std::uint64_t bVertexCount,
+    const std::uint32_t* bIndices, std::uint64_t bTriangleCount,
+    std::uint8_t op, ScMeshBuffer* out) {
+    if (!out) return 1;
+    *out = ScMeshBuffer{};
+    try {
+        const Manifold a(meshFrom(aPositions, aVertexCount, aIndices, aTriangleCount));
+        const Manifold b(meshFrom(bPositions, bVertexCount, bIndices, bTriangleCount));
+        if (a.Status() != Manifold::Error::NoError || b.Status() != Manifold::Error::NoError) return 2;
+        return exportManifold(a.Boolean(b, operation(op)), out);
+    } catch (...) {
+        clear(out);
+        return 3;
+    }
+}
+
+extern "C" int sc_manifold_primitive_cube(double x, double y, double z,
+                                           std::uint8_t centered, ScMeshBuffer* out) {
+    if (!out || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        x <= 0.0 || y <= 0.0 || z <= 0.0) return 1;
+    *out = ScMeshBuffer{};
+    try { return exportManifold(Manifold::Cube(manifold::vec3(x, y, z), centered != 0), out); }
+    catch (...) { clear(out); return 2; }
+}
+
+extern "C" int sc_manifold_primitive_sphere(double radius, std::int32_t segments,
+                                             ScMeshBuffer* out) {
+    if (!out || !std::isfinite(radius) || radius <= 0.0 || segments < 0) return 1;
+    *out = ScMeshBuffer{};
+    try { return exportManifold(Manifold::Sphere(radius, segments), out); }
+    catch (...) { clear(out); return 2; }
+}
+
+extern "C" int sc_manifold_primitive_cylinder(double height, double radiusLow, double radiusHigh,
+                                               std::int32_t segments, std::uint8_t centered,
+                                               ScMeshBuffer* out) {
+    if (!out || !std::isfinite(height) || !std::isfinite(radiusLow) || !std::isfinite(radiusHigh) ||
+        height <= 0.0 || radiusLow <= 0.0 || radiusHigh < 0.0 || segments < 0) return 1;
+    *out = ScMeshBuffer{};
+    try {
+        return exportManifold(Manifold::Cylinder(height, radiusLow, radiusHigh, segments, centered != 0), out);
+    } catch (...) { clear(out); return 2; }
+}
+
+extern "C" int sc_manifold_primitive_torus(double majorRadius, double minorRadius,
+                                            std::int32_t segments, ScMeshBuffer* out) {
+    if (!out || !std::isfinite(majorRadius) || !std::isfinite(minorRadius) ||
+        majorRadius <= 0.0 || minorRadius <= 0.0 || !(majorRadius > minorRadius) || segments < 0) {
+        return 1;
+    }
+    *out = ScMeshBuffer{};
+    try {
+        const auto section = CrossSection::Circle(minorRadius, segments).Translate(vec2(majorRadius, 0.0));
+        return exportManifold(Manifold::Revolve(section.ToPolygons(), segments, 360.0), out);
+    } catch (...) { clear(out); return 2; }
+}
+
+extern "C" int sc_manifold_primitive_screw(double length, double majorRadius, double minorRadius,
+                                            double pitch, std::int32_t circularSegments,
+                                            std::uint8_t centered, ScMeshBuffer* out) {
+    if (!out || !std::isfinite(length) || !std::isfinite(majorRadius) ||
+        !std::isfinite(minorRadius) || !std::isfinite(pitch) ||
+        length <= 0.0 || majorRadius <= 0.0 || minorRadius <= 0.0 ||
+        !(majorRadius > minorRadius) || pitch <= 0.0 || circularSegments < 0) {
+        return 1;
+    }
+    *out = ScMeshBuffer{};
+    try {
+        const int segs = circularSegments > 0 ? std::max(12, circularSegments) : 32;
+        const double twoPi = 2.0 * std::acos(-1.0);
+        SimplePolygon poly;
+        poly.reserve(static_cast<std::size_t>(segs));
+        for (int i = 0; i < segs; ++i) {
+            const double u = static_cast<double>(i) / static_cast<double>(segs);
+            const double theta = u * twoPi;
+            // ISO-style trapezoidal thread tooth profile around [0, 1)
+            double r = minorRadius;
+            if (u < 0.16) {
+                r = majorRadius;
+            } else if (u < 0.48) {
+                const double t = (u - 0.16) / 0.32;
+                r = majorRadius + (minorRadius - majorRadius) * t;
+            } else if (u < 0.68) {
+                r = minorRadius;
+            } else {
+                const double t = (u - 0.68) / 0.32;
+                r = minorRadius + (majorRadius - minorRadius) * t;
+            }
+            poly.push_back(vec2(r * std::cos(theta), r * std::sin(theta)));
+        }
+        const double turns = length / pitch;
+        const double twistDegrees = turns * 360.0;
+        const int nDivisions = std::max(8, static_cast<int>(std::ceil(turns * 24.0)));
+        Manifold screw = Manifold::Extrude(Polygons{std::move(poly)}, length, nDivisions, twistDegrees);
+        if (centered) {
+            screw = screw.Translate({0.0, 0.0, -0.5 * length});
+        }
+        return exportManifold(screw, out);
+    } catch (...) { clear(out); return 2; }
+}
+
+extern "C" int sc_manifold_extrude_circle(double radius, double height,
+                                           std::int32_t segments, ScMeshBuffer* out) {
+    if (!out || !std::isfinite(radius) || !std::isfinite(height) ||
+        radius <= 0.0 || height <= 0.0 || segments < 0) return 1;
+    *out = ScMeshBuffer{};
+    try {
+        const auto section = CrossSection::Circle(radius, segments);
+        return exportManifold(Manifold::Extrude(section.ToPolygons(), height), out);
+    } catch (...) { clear(out); return 2; }
+}
+
+extern "C" int sc_manifold_extrude_square(double sizeX, double sizeY, double height,
+                                           std::uint8_t centered, ScMeshBuffer* out) {
+    if (!out || !std::isfinite(sizeX) || !std::isfinite(sizeY) || !std::isfinite(height) ||
+        sizeX <= 0.0 || sizeY <= 0.0 || height <= 0.0) return 1;
+    *out = ScMeshBuffer{};
+    try {
+        const auto section = CrossSection::Square(vec2(sizeX, sizeY), centered != 0);
+        return exportManifold(Manifold::Extrude(section.ToPolygons(), height), out);
+    } catch (...) { clear(out); return 2; }
+}
+
+extern "C" int sc_manifold_revolve_circle(double centerX, double centerY, double radius,
+                                           std::int32_t segments, double degrees,
+                                           ScMeshBuffer* out) {
+    if (!out || !std::isfinite(centerX) || !std::isfinite(centerY) ||
+        !std::isfinite(radius) || !std::isfinite(degrees) ||
+        radius <= 0.0 || segments < 0 || degrees <= 0.0) return 1;
+    *out = ScMeshBuffer{};
+    try {
+        const auto section = CrossSection::Circle(radius, segments).Translate(vec2(centerX, centerY));
+        return exportManifold(Manifold::Revolve(section.ToPolygons(), segments, degrees), out);
+    } catch (...) { clear(out); return 2; }
+}
+
+extern "C" int sc_manifold_transform_mesh3(
+    const double* positions, std::uint64_t vertexCount,
+    const std::uint32_t* indices, std::uint64_t triangleCount,
+    double tx, double ty, double tz,
+    double rxDeg, double ryDeg, double rzDeg,
+    double sx, double sy, double sz,
+    ScMeshBuffer* out) {
+    if (!out || !std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) ||
+        !std::isfinite(rxDeg) || !std::isfinite(ryDeg) || !std::isfinite(rzDeg) ||
+        !std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) ||
+        sx <= 0.0 || sy <= 0.0 || sz <= 0.0) {
+        return 1;
+    }
+    *out = ScMeshBuffer{};
+    try {
+        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
+        if (m.Status() != Manifold::Error::NoError) return 2;
+        return exportManifold(
+            m.Scale(manifold::vec3(sx, sy, sz))
+             .Rotate(rxDeg, ryDeg, rzDeg)
+             .Translate(manifold::vec3(tx, ty, tz)),
+            out);
+    } catch (...) { clear(out); return 3; }
+}
+
+extern "C" int sc_manifold_mirror_mesh3(
+    const double* positions, std::uint64_t vertexCount,
+    const std::uint32_t* indices, std::uint64_t triangleCount,
+    double nx, double ny, double nz, ScMeshBuffer* out) {
+    if (!out || !std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) ||
+        (nx == 0.0 && ny == 0.0 && nz == 0.0)) {
+        return 1;
+    }
+    *out = ScMeshBuffer{};
+    try {
+        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
+        if (m.Status() != Manifold::Error::NoError) return 2;
+        return exportManifold(m.Mirror(manifold::vec3(nx, ny, nz)), out);
+    } catch (...) { clear(out); return 3; }
+}
+
+extern "C" int sc_manifold_trim_mesh3(
+    const double* positions, std::uint64_t vertexCount,
+    const std::uint32_t* indices, std::uint64_t triangleCount,
+    double nx, double ny, double nz, double originOffset, ScMeshBuffer* out) {
+    if (!out || !std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) ||
+        !std::isfinite(originOffset) || (nx == 0.0 && ny == 0.0 && nz == 0.0)) {
+        return 1;
+    }
+    *out = ScMeshBuffer{};
+    try {
+        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
+        if (m.Status() != Manifold::Error::NoError) return 2;
+        return exportManifold(m.TrimByPlane(manifold::vec3(nx, ny, nz), originOffset), out);
+    } catch (...) { clear(out); return 3; }
+}
+
+extern "C" int sc_manifold_hull_mesh3(
+    const double* positions, std::uint64_t vertexCount,
+    const std::uint32_t* indices, std::uint64_t triangleCount,
+    ScMeshBuffer* out) {
+    if (!out) return 1;
+    *out = ScMeshBuffer{};
+    try {
+        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
+        if (m.Status() != Manifold::Error::NoError) return 2;
+        return exportManifold(m.Hull(), out);
+    } catch (...) { clear(out); return 3; }
+}
+
+extern "C" int sc_manifold_refine_mesh3(
+    const double* positions, std::uint64_t vertexCount,
+    const std::uint32_t* indices, std::uint64_t triangleCount,
+    double maxEdgeLength, ScMeshBuffer* out) {
+    if (!out || !std::isfinite(maxEdgeLength) || maxEdgeLength <= 0.0) return 1;
+    *out = ScMeshBuffer{};
+    try {
+        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
+        if (m.Status() != Manifold::Error::NoError) return 2;
+        return exportManifold(m.RefineToLength(maxEdgeLength), out);
+    } catch (...) { clear(out); return 3; }
+}
+
+extern "C" int sc_manifold_smooth_refine_mesh3(
+    const double* positions, std::uint64_t vertexCount,
+    const std::uint32_t* indices, std::uint64_t triangleCount,
+    double minSharpAngleDeg, double minSmoothness, std::int32_t subdivisions,
+    ScMeshBuffer* out) {
+    if (!out || !std::isfinite(minSharpAngleDeg) || !std::isfinite(minSmoothness) ||
+        minSharpAngleDeg < 0.0 || minSharpAngleDeg > 180.0 ||
+        minSmoothness < 0.0 || minSmoothness > 1.0 || subdivisions < 2) {
+        return 1;
+    }
+    *out = ScMeshBuffer{};
+    try {
+        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
+        if (m.Status() != Manifold::Error::NoError) return 2;
+        return exportManifold(m.SmoothOut(minSharpAngleDeg, minSmoothness).Refine(subdivisions), out);
+    } catch (...) { clear(out); return 3; }
+}
+
+extern "C" void sc_manifold_ops_release_mesh(ScMeshBuffer* mesh) { clear(mesh); }

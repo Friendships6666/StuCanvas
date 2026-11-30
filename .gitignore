@@ -1,0 +1,41 @@
+# Build & staging directories
+build/
+build-*/
+cmake-build-*/
+.ninja_*
+compile_commands.json
+rust/ffi_backend/target/
+
+# Compiled binaries, objects, modules & shader/GPU kernels
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.pcm
+*.bmi
+*.spv
+*.cubin
+*.cubin.zst
+*.ptx
+*.ptx.zst
+
+# Third-party checkouts, prebuilts & proprietary SDKs (e.g. OptiX)
+third_party/
+
+# Generated media outputs & logs
+export/
+exports/
+*.mp4
+*.mkv
+*.avi
+*.webm
+*.log
+
+# Internal development notes/records (keep only top-level README/BUILDING)
+*.md
+!README.md
+!BUILDING.md
