@@ -1,21 +1,150 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
 use typst::diag::{FileError, FileResult};
 use typst::foundations::{Bytes, Datetime, Duration};
 use typst::layout::Abs;
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
-use typst::text::{Font, FontBook};
+use typst::text::{Font, FontBook, FontInfo};
 use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
 use typst_kit::datetime::Time;
 use typst_kit::downloader::SystemDownloader;
-use typst_kit::fonts::FontStore;
+use typst_kit::fonts::{FontPath, FontStore};
 use typst_kit::packages::SystemPackages;
 use typst_layout::PagedDocument;
 use typst_svg::SvgOptions;
+
+const FONT_CACHE_MAGIC: u32 = 0x5446_4E54; // "TFNT"
+const FONT_CACHE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct CachedFontEntry {
+    path: PathBuf,
+    index: u32,
+    info: FontInfo,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedTypstFonts {
+    magic: u32,
+    version: u32,
+    dir_fingerprint: u64,
+    entries: Vec<CachedFontEntry>,
+}
+
+fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(1099511628211);
+    }
+}
+
+fn hash_font_dir_tree(dir: &Path, h: &mut u64) {
+    let Ok(meta) = fs::metadata(dir) else {
+        return;
+    };
+    fnv1a_update(h, dir.to_string_lossy().as_bytes());
+    if let Ok(mtime) = meta.modified()
+        && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+    {
+        fnv1a_update(h, &dur.as_secs().to_le_bytes());
+        fnv1a_update(h, &dur.subsec_nanos().to_le_bytes());
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(ft) = entry.file_type()
+            && ft.is_dir()
+        {
+            subdirs.push(p);
+        }
+    }
+    subdirs.sort();
+    for sub in subdirs {
+        hash_font_dir_tree(&sub, h);
+    }
+}
+
+fn system_font_dir_fingerprint() -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/share/fonts"),
+        PathBuf::from("/usr/local/share/fonts"),
+    ];
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let hp = PathBuf::from(home);
+        dirs.push(hp.join(".local/share/fonts"));
+        dirs.push(hp.join(".fonts"));
+    }
+    for d in &dirs {
+        hash_font_dir_tree(d, &mut h);
+    }
+    h
+}
+
+fn typst_font_cache_path() -> PathBuf {
+    let base = if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        PathBuf::from(home).join(".StuCanvas/cache")
+    } else {
+        std::env::temp_dir().join("stucanvas_cache")
+    };
+    base.join("typst_fonts_v1.bin")
+}
+
+fn load_system_fonts_cached(fonts: &mut FontStore) {
+    let fp = system_font_dir_fingerprint();
+    let cache_path = typst_font_cache_path();
+    if let Ok(file) = fs::File::open(&cache_path)
+        && let Ok(cached) = bincode::deserialize_from::<_, CachedTypstFonts>(BufReader::new(file))
+        && cached.magic == FONT_CACHE_MAGIC
+        && cached.version == FONT_CACHE_VERSION
+        && cached.dir_fingerprint == fp
+        && !cached.entries.is_empty()
+    {
+        for e in cached.entries {
+            fonts.push((FontPath { path: e.path, index: e.index }, e.info));
+        }
+        return;
+    }
+
+    let mut entries = Vec::new();
+    for (fp_entry, info) in typst_kit::fonts::system() {
+        entries.push(CachedFontEntry {
+            path: fp_entry.path.clone(),
+            index: fp_entry.index,
+            info: info.clone(),
+        });
+        fonts.push((fp_entry, info));
+    }
+
+    if !entries.is_empty() {
+        if let Some(parent) = cache_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(file) = fs::File::create(&cache_path) {
+            let payload = CachedTypstFonts {
+                magic: FONT_CACHE_MAGIC,
+                version: FONT_CACHE_VERSION,
+                dir_fingerprint: fp,
+                entries,
+            };
+            let _ = bincode::serialize_into(BufWriter::new(file), &payload);
+        }
+    }
+}
 
 struct SharedTypstResources {
     library: LazyHash<Library>,
@@ -29,7 +158,7 @@ fn shared_resources() -> &'static SharedTypstResources {
     RES.get_or_init(|| {
         let mut fonts = FontStore::new();
         fonts.extend(typst_kit::fonts::embedded());
-        fonts.extend(typst_kit::fonts::system());
+        load_system_fonts_cached(&mut fonts);
         let packages = SystemPackages::new(SystemDownloader::new("StuCanvas-Typst/0.15"));
         SharedTypstResources {
             library: LazyHash::new(Library::default()),

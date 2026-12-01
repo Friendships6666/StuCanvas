@@ -3,6 +3,7 @@ module;
 #include <array>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <vector>
 
 export module stucanvas.physics;
@@ -23,7 +24,9 @@ enum class Shape3DKind : std::uint8_t {
     Box = 0,
     Sphere = 1,
     Capsule = 2,
-    Cylinder = 3
+    Cylinder = 3,
+    ConvexHull = 4,
+    TriangleMesh = 5
 };
 
 struct Shape3DDesc {
@@ -31,6 +34,10 @@ struct Shape3DDesc {
     std::array<double, 3> halfExtents{0.5, 0.5, 0.5}; // Box
     double radius{0.5};                              // Sphere, Capsule, Cylinder
     double halfHeight{0.5};                          // Capsule, Cylinder
+    std::vector<double> meshPositions{};             // ConvexHull, TriangleMesh (x,y,z...)
+    std::vector<std::uint32_t> meshIndices{};        // TriangleMesh (i0,i1,i2...)
+    double convexRadius{0.02};                       // ConvexHull
+    std::array<double, 3> meshScale{1.0, 1.0, 1.0};  // ConvexHull, TriangleMesh
 };
 
 struct RigidBody3DDesc {
@@ -62,12 +69,39 @@ struct BodyState3D {
     bool sleeping{false};
 };
 
+struct SoftBody3DDesc {
+    std::vector<double> meshPositions{};      // x,y,z per vertex
+    std::vector<std::uint32_t> meshIndices{}; // i0,i1,i2 per triangle
+    std::vector<double> vertexInvMasses{};    // optional per-vertex invMass (0 = pinned); empty => 1.0
+    std::array<double, 3> position{0.0, 0.0, 0.0};
+    std::array<double, 4> rotationQuat{0.0, 0.0, 0.0, 1.0}; // x, y, z, w
+    double compliance{1e-4};
+    double bendCompliance{1e-3};
+    double pressure{0.0};
+    double friction{0.3};
+    double restitution{0.1};
+    double linearDamping{0.1};
+    double gravityFactor{1.0};
+    double vertexRadius{0.01};
+    std::uint32_t numIterations{5};
+    bool facesDoubleSided{false};
+};
+
+struct SoftBodyState3D {
+    std::uint32_t id{0};
+    std::array<double, 3> position{0.0, 0.0, 0.0};
+    std::vector<double> vertexPositions{};    // world-space x,y,z per vertex
+    std::vector<std::uint32_t> indices{};     // triangle indices
+    bool sleeping{false};
+};
+
 struct PhysicsWorld3DConfig {
     std::array<double, 3> gravity{0.0, -9.81, 0.0};
     double fixedTimeStep{1.0 / 60.0};
     std::uint32_t collisionSteps{1};
     std::uint32_t maxBodies{16384};
     std::uint32_t workerThreads{0}; // 0 = auto
+    bool enableCache{true};
 };
 
 class PhysicsWorld3D {
@@ -81,6 +115,7 @@ public:
     PhysicsWorld3D& operator=(PhysicsWorld3D&&) noexcept;
 
     [[nodiscard]] std::uint32_t addBody(const RigidBody3DDesc& desc);
+    [[nodiscard]] std::uint32_t addSoftBody(const SoftBody3DDesc& desc);
     void setVelocity(std::uint32_t bodyId,
                      std::array<double, 3> linear,
                      std::array<double, 3> angular = {0.0, 0.0, 0.0});
@@ -99,7 +134,12 @@ public:
 
     [[nodiscard]] std::span<const BodyState3D> states() const noexcept;
     [[nodiscard]] std::uint32_t bodyCount() const noexcept;
+    [[nodiscard]] std::span<const SoftBodyState3D> softBodyStates() const noexcept;
+    [[nodiscard]] std::uint32_t softBodyCount() const noexcept;
     [[nodiscard]] std::uint64_t stepCount() const noexcept;
+    [[nodiscard]] std::string_view cacheDir() const noexcept;
+    [[nodiscard]] std::uint64_t cacheHits() const noexcept;
+    [[nodiscard]] std::uint64_t cacheMisses() const noexcept;
 
 private:
     struct Impl;
@@ -156,6 +196,7 @@ struct PhysicsWorld2DConfig {
     std::array<double, 2> gravity{0.0, -9.81};
     double fixedTimeStep{1.0 / 60.0};
     std::uint32_t subStepCount{4};
+    bool enableCache{true};
 };
 
 class PhysicsWorld2D {
@@ -188,6 +229,104 @@ public:
     [[nodiscard]] std::span<const BodyState2D> states() const noexcept;
     [[nodiscard]] std::uint32_t bodyCount() const noexcept;
     [[nodiscard]] std::uint64_t stepCount() const noexcept;
+    [[nodiscard]] std::string_view cacheDir() const noexcept;
+    [[nodiscard]] std::uint64_t cacheHits() const noexcept;
+    [[nodiscard]] std::uint64_t cacheMisses() const noexcept;
+
+private:
+    struct Impl;
+    Impl* impl_{nullptr};
+};
+
+// Exact Continuous Collision Detection via IPC Toolkit (non-interpenetration check)
+[[nodiscard]] bool checkStepCollisionFreeIPC(std::span<const double> verticesT0,
+                                             std::span<const double> verticesT1,
+                                             std::span<const std::uint32_t> triangleIndices,
+                                             double minDistance = 0.0);
+
+// ============================================================================
+// 3D Sparse-Voxel Fluid / Gas / Smoke / Fire Simulation (backed by NVIDIA Flow 2)
+// ============================================================================
+
+struct FluidWorld3DConfig {
+    double cellSize{0.05};
+    std::uint32_t maxBlocks{1024};
+    bool preferGpu{true};
+    std::array<double, 3> gravity{0.0, -9.81, 0.0};
+    double buoyancyPerTemp{1.5};
+    double buoyancyPerSmoke{-0.1};
+    double coolingRate{1.5};
+    double vorticityStrength{1.2};
+    double ignitionTemp{0.1};
+    double burnPerTemp{2.0};
+    double fuelPerBurn{0.5};
+    double tempPerBurn{4.0};
+    double smokePerBurn{1.5};
+    double divergencePerBurn{0.5};
+    bool combustionEnabled{true};
+};
+
+struct FluidSphereEmitterDesc {
+    std::array<double, 3> position{0.0, 0.0, 0.0};
+    double radius{0.35};
+    std::array<double, 3> velocity{0.0, 1.5, 0.0};
+    double temperature{0.8};
+    double fuel{0.9};
+    double smoke{0.6};
+    double coupleRateVelocity{2.0};
+    double coupleRateTemperature{4.0};
+    double coupleRateFuel{4.0};
+    double coupleRateSmoke{3.0};
+    bool enabled{true};
+};
+
+struct FluidBoxEmitterDesc {
+    std::array<double, 3> position{0.0, 0.0, 0.0};
+    std::array<double, 3> halfSize{0.35, 0.35, 0.35};
+    std::array<double, 3> velocity{0.0, 1.0, 0.0};
+    double temperature{0.0};
+    double fuel{0.0};
+    double smoke{0.8};
+    double coupleRateVelocity{2.0};
+    double coupleRateTemperature{2.0};
+    double coupleRateFuel{2.0};
+    double coupleRateSmoke{3.0};
+    bool enabled{true};
+};
+
+struct FluidVoxelGrid {
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t depth{0};
+    std::array<double, 3> boundsMin{0.0, 0.0, 0.0};
+    std::array<double, 3> boundsMax{0.0, 0.0, 0.0};
+    double cellSize{0.05};
+    std::vector<float> smoke{};
+    std::vector<float> temperature{};
+    std::vector<float> burn{};
+    std::vector<float> fuel{};
+    std::uint32_t activeBlockCount{0};
+};
+
+class FluidWorld3D {
+public:
+    explicit FluidWorld3D(const FluidWorld3DConfig& config = {});
+    ~FluidWorld3D();
+
+    FluidWorld3D(const FluidWorld3D&) = delete;
+    FluidWorld3D& operator=(const FluidWorld3D&) = delete;
+    FluidWorld3D(FluidWorld3D&&) noexcept;
+    FluidWorld3D& operator=(FluidWorld3D&&) noexcept;
+
+    [[nodiscard]] std::uint32_t addSphereEmitter(const FluidSphereEmitterDesc& desc);
+    [[nodiscard]] std::uint32_t addBoxEmitter(const FluidBoxEmitterDesc& desc);
+    void updateSphereEmitter(std::uint32_t emitterId, const FluidSphereEmitterDesc& desc);
+    void updateBoxEmitter(std::uint32_t emitterId, const FluidBoxEmitterDesc& desc);
+
+    void step(double dt = 1.0 / 60.0);
+    [[nodiscard]] FluidVoxelGrid readbackVoxelGrid(std::uint32_t maxDim = 96) const;
+    [[nodiscard]] std::uint32_t activeBlockCount() const noexcept;
+    [[nodiscard]] bool usingGpuBackend() const noexcept;
 
 private:
     struct Impl;

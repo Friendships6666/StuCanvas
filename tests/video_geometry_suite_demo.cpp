@@ -96,46 +96,28 @@ int main(int argc, char** argv) {
     // Build geometries
     GeometryGraph geom(128);
     // 1. Filleted bracket
-    const auto b1 = geom.createBoxBrep3({-1.1, -0.75, -0.9}, {1.1, 0.75, 0.9});
-    const auto c1 = geom.createBrepPrimitive(GeometryNodeKind::CylinderBrep3, {0.0, -1.1, 0.0}, 0.5, 2.2);
-    const auto bracketNode = geom.createTessellateBrep3(
-        geom.createBrepEdgeFeature(geom.createBrepBoolean3(b1, c1, BooleanOperation::Difference),
-                                   GeometryNodeKind::FilletBrep3, 0.10),
-        0.02, 0.35);
+    const auto b1 = geom.createBoxBrep3({.minimum = {-1.1, -0.75, -0.9}, .maximum = {1.1, 0.75, 0.9}});
+    const auto c1 = geom.createBrepPrimitive({.kind = GeometryNodeKind::CylinderBrep3, .origin = {0.0, -1.1, 0.0}, .a = 0.5, .b = 2.2});
+    const auto bracketNode = geom.createTessellateBrep3({.brep = geom.createBrepEdgeFeature({.brep = geom.createBrepBoolean3({.a = b1, .b = c1, .operation = BooleanOperation::Difference}), .kind = GeometryNodeKind::FilletBrep3, .amount = 0.10}), .linearTolerance = 0.02, .angularTolerance = 0.35});
 
     // 2. Torus
-    const auto torusNode = geom.createTessellateBrep3(
-        geom.createTorusBrep3({0.0, 0.0, 0.0}, 1.2, 0.38), 0.015, 0.3);
+    const auto torusNode = geom.createTessellateBrep3({.brep = geom.createTorusBrep3({.origin = {0.0, 0.0, 0.0}, .majorRadius = 1.2, .minorRadius = 0.38}), .linearTolerance = 0.015, .angularTolerance = 0.3});
 
     // 3. CSG Sphere & Box - Cylinder
-    const auto csgNode = geom.createMeshBoolean3(
-        geom.createMeshBoolean3(geom.createSphereMesh3(1.15, 48),
-                                geom.createBoxMesh3({1.7, 1.7, 1.7}, true),
-                                BooleanOperation::Intersection),
-        geom.createCylinderMesh3(2.4, 0.52, 0.52, 48, true),
-        BooleanOperation::Difference);
+    const auto csgNode = geom.createMeshBoolean3({.a = geom.createMeshBoolean3({.a = geom.createSphereMesh3({.radius = 1.15, .circularSegments = 48}), .b = geom.createBoxMesh3({.size = {1.7, 1.7, 1.7}, .centered = true}), .operation = BooleanOperation::Intersection}), .b = geom.createCylinderMesh3({.height = 2.4, .radiusLow = 0.52, .radiusHigh = 0.52, .circularSegments = 48, .centered = true}), .operation = BooleanOperation::Difference});
 
     // 4. Lofted tapered tower
-    const auto rectA = geom.createRectangle2({-1.0, -1.0}, {1.0, 1.0});
-    const auto rectB = geom.createRectangle2({-0.45, -0.45}, {0.45, 0.45});
-    const auto towerNode = geom.createTessellateBrep3(
-        geom.createLoftRectanglesBrep3(rectA, -0.95, rectB, 0.95), 0.02, 0.35);
+    const auto rectA = geom.createRectangle2({.minimum = {-1.0, -1.0}, .maximum = {1.0, 1.0}});
+    const auto rectB = geom.createRectangle2({.minimum = {-0.45, -0.45}, .maximum = {0.45, 0.45}});
+    const auto towerNode = geom.createTessellateBrep3({.brep = geom.createLoftRectanglesBrep3({.rect0 = rectA, .z0 = -0.95, .rect1 = rectB, .z1 = 0.95}), .linearTolerance = 0.02, .angularTolerance = 0.35});
 
     // 5. Extra geometries for multi-object scene
-    const auto wedgeNode = geom.createTessellateBrep3(
-        geom.createBrepEdgeFeature(geom.createWedgeBrep3(1.6, 1.3, 1.4, 0.5),
-                                   GeometryNodeKind::ChamferBrep3, 0.07),
-        0.02, 0.35);
-    const auto revNode = geom.createTessellateBrep3(
-        geom.createRevolveCircleBrep3(geom.createCircle2({1.0, 0.0}, 0.34), 4.71238898), 0.02, 0.35);
-    const auto crossNode = geom.createMeshBoolean3(
-        geom.createCylinderMesh3(2.0, 0.55, 0.55, 40, true),
-        geom.createTransformMesh3(geom.createCylinderMesh3(2.0, 0.55, 0.55, 40, true),
-                                  {0.0, 0.0, 0.0}, {90.0, 0.0, 0.0}),
-        BooleanOperation::Union);
+    const auto wedgeNode = geom.createTessellateBrep3({.brep = geom.createBrepEdgeFeature({.brep = geom.createWedgeBrep3({.dx = 1.6, .dy = 1.3, .dz = 1.4, .ltx = 0.5}), .kind = GeometryNodeKind::ChamferBrep3, .amount = 0.07}), .linearTolerance = 0.02, .angularTolerance = 0.35});
+    const auto revNode = geom.createTessellateBrep3({.brep = geom.createRevolveCircleBrep3({.circle = geom.createCircle2({.centerPointId = geom.createPoint2({1.0, 0.0}), .radius = 0.34}), .angleRadians = 4.71238898}), .linearTolerance = 0.02, .angularTolerance = 0.35});
+    const auto crossNode = geom.createMeshBoolean3({.a = geom.createCylinderMesh3({.height = 2.0, .radiusLow = 0.55, .radiusHigh = 0.55, .circularSegments = 40, .centered = true}), .b = geom.createTransformMesh3({.meshNode = geom.createCylinderMesh3({.height = 2.0, .radiusLow = 0.55, .radiusHigh = 0.55, .circularSegments = 40, .centered = true}), .translation = {0.0, 0.0, 0.0}, .rotationDegrees = {90.0, 0.0, 0.0}}), .operation = BooleanOperation::Union});
 
     for (auto n : {bracketNode, torusNode, csgNode, towerNode, wedgeNode, revNode, crossNode}) {
-        geom.evaluateNode(n);
+        geom.evaluate(n);
     }
 
     // Helper for 1-object animated video via Unified DAG (DrawSvgX + DrawGeometry3D + Blend + VideoEncode)
@@ -162,8 +144,6 @@ int main(int argc, char** argv) {
             ArtScene3DConfig cfg{};
             cfg.msaaSamples = 4;
             cfg.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-            cfg.useLockedNormalization = true;
-            cfg.lockedNormalization = NormalizationFrame3D{Vec3d{0.0, 0.0, 0.0}, 1.0 / 1.8};
             cfg.camera.fovDegrees = 45.0;
             cfg.camera.nearPlane = 0.05;
             cfg.camera.farPlane = 100.0;
@@ -218,7 +198,7 @@ int main(int argc, char** argv) {
             });
 
             static_cast<void>(hub.reduceCompositeDag(dag, 4));
-            const GpuTimelineSync sync = hub.submit();
+            const GpuTimelineSync sync = hub.submitAndReclaim();
             hub.waitTimeline(sync.timelineValue);
         }
         hub.finishVideoEncoder(enc);
@@ -237,7 +217,7 @@ int main(int argc, char** argv) {
         const auto b = g.addNode(ArtShaderNode{.kind = ArtShaderNodeKind::PrincipledBSDF, .baseMaterial = base});
         g.connect(t, ArtSocket::Output, b, ArtSocket::BaseColor);
         g.connect(n, ArtSocket::Output, b, ArtSocket::Normal);
-        geom.setMaterial(bracketNode, g.compileToMaterial(art, b, 128));
+        geom.modifyMaterial(bracketNode, g.compileToMaterial(art, b, 128));
         encodeSingleObjectVideo("01_filleted_bracket_brushed_alu.mp4", VideoCodecKind::H264, bracketNode, art, "#38bdf8", 60, false);
     }
 
@@ -249,7 +229,7 @@ int main(int argc, char** argv) {
         auto mat = makeAnodizedCopper(hexNorm);
         mat.uvScaleX = 2.0f;
         mat.uvScaleY = 2.0f;
-        geom.setMaterial(torusNode, art.addMaterial(mat));
+        geom.modifyMaterial(torusNode, art.addMaterial(mat));
         encodeSingleObjectVideo("02_copper_torus_hexgrid_hevc.mp4", VideoCodecKind::HEVC, torusNode, art, "#f59e0b", 60, true);
     }
 
@@ -263,7 +243,7 @@ int main(int argc, char** argv) {
         const auto b = g.addNode(ArtShaderNode{.kind = ArtShaderNodeKind::PrincipledBSDF, .baseMaterial = makeCarPaint({1.0f, 1.0f, 1.0f, 1.0f})});
         g.connect(chk, ArtSocket::Output, b, ArtSocket::BaseColor);
         g.connect(kn, ArtSocket::Output, b, ArtSocket::Normal);
-        geom.setMaterial(csgNode, g.compileToMaterial(art, b, 128));
+        geom.modifyMaterial(csgNode, g.compileToMaterial(art, b, 128));
         encodeSingleObjectVideo("03_csg_checker_carpaint.mp4", VideoCodecKind::H264, csgNode, art, "#10b981", 60, false);
     }
 
@@ -277,7 +257,7 @@ int main(int argc, char** argv) {
         mat.mappingMode = TextureMappingMode::BoxSmart;
         mat.baseColorMapId = chk;
         mat.uvRotationRad = 0.45f;
-        geom.setMaterial(towerNode, art.addMaterial(mat));
+        geom.modifyMaterial(towerNode, art.addMaterial(mat));
         encodeSingleObjectVideo("04_loft_tower_boxsmart.mp4", VideoCodecKind::H264, towerNode, art, "#f43f5e", 60, true);
     }
 
@@ -291,13 +271,13 @@ int main(int argc, char** argv) {
         auto mWedge = makeCeramic({1.0f, 1.0f, 1.0f, 1.0f});
         mWedge.baseColorMapId = grad;
         mWedge.normalMapId = rip;
-        geom.setMaterial(wedgeNode, multiArt.addMaterial(mWedge));
+        geom.modifyMaterial(wedgeNode, multiArt.addMaterial(mWedge));
 
         const auto knurl = multiArt.addProceduralNormalMap(128, 128, NormalPatternKind::Knurled, 0.32f, 8.0f);
         auto mRev = makeRubber({0.25f, 0.28f, 0.34f, 1.0f});
         mRev.sheenColor = {0.55f, 0.70f, 0.95f};
         mRev.normalMapId = knurl;
-        geom.setMaterial(revNode, multiArt.addMaterial(mRev));
+        geom.modifyMaterial(revNode, multiArt.addMaterial(mRev));
 
         ArtNodeGraph gCross;
         const auto mix = gCross.addNode(ArtShaderNode{.kind = ArtShaderNodeKind::MixColor, .colorA = {0.65f, 0.25f, 0.95f, 1.0f}, .colorB = {0.20f, 0.85f, 0.90f, 1.0f}, .scalarA = 0.45f});
@@ -307,7 +287,7 @@ int main(int argc, char** argv) {
         const auto bCross = gCross.addNode(ArtShaderNode{.kind = ArtShaderNodeKind::PrincipledBSDF, .baseMaterial = baseCross});
         gCross.connect(mix, ArtSocket::Output, bCross, ArtSocket::BaseColor);
         gCross.connect(rCross, ArtSocket::Output, bCross, ArtSocket::Normal);
-        geom.setMaterial(crossNode, gCross.compileToMaterial(multiArt, bCross, 128));
+        geom.modifyMaterial(crossNode, gCross.compileToMaterial(multiArt, bCross, 128));
 
         const auto hexTorus = multiArt.addProceduralNormalMap(128, 128, NormalPatternKind::HexGrid, 0.28f, 6.0f);
         const std::uint32_t multiTorusMatId = multiArt.addMaterial(makeAnodizedCopper(hexTorus));
@@ -329,8 +309,6 @@ int main(int argc, char** argv) {
             ArtScene3DConfig cfg{};
             cfg.msaaSamples = 4;
             cfg.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-            cfg.useLockedNormalization = true;
-            cfg.lockedNormalization = NormalizationFrame3D{Vec3d{0.0, 0.0, 0.0}, 1.0 / 4.5};
             cfg.camera.fovDegrees = 45.0;
             cfg.camera.nearPlane = 0.05;
             cfg.camera.farPlane = 150.0;
@@ -394,7 +372,7 @@ int main(int argc, char** argv) {
             });
 
             static_cast<void>(hub.reduceCompositeDag(dag, 4));
-            const GpuTimelineSync sync = hub.submit();
+            const GpuTimelineSync sync = hub.submitAndReclaim();
             hub.waitTimeline(sync.timelineValue);
         }
         hub.finishVideoEncoder(enc);

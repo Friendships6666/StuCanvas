@@ -284,39 +284,39 @@ std::uint32_t buildFlangeMeshNode(stucanvas::geometry::GeometryGraph& geom, bool
     using namespace stucanvas::geometry;
 
     // 1. Main flange disc [0, kDiscH]
-    const std::uint32_t disc = geom.createCylinderMesh3(kDiscH, kFlangeOuterR, kFlangeOuterR, 96, false);
+    const std::uint32_t disc = geom.createCylinderMesh3({.height = kDiscH, .radiusLow = kFlangeOuterR, .radiusHigh = kFlangeOuterR, .circularSegments = 96, .centered = false});
 
     // 2. Raised Face boss [kDiscH - 0.005, kDiscH + kRaisedFaceH]
-    const std::uint32_t rfRaw = geom.createCylinderMesh3(kRaisedFaceH + 0.005, kRaisedFaceR, kRaisedFaceR, 96, false);
-    const std::uint32_t rf = geom.createTransformMesh3(rfRaw, Point3d{0.0, 0.0, kDiscH - 0.005});
+    const std::uint32_t rfRaw = geom.createCylinderMesh3({.height = kRaisedFaceH + 0.005, .radiusLow = kRaisedFaceR, .radiusHigh = kRaisedFaceR, .circularSegments = 96, .centered = false});
+    const std::uint32_t rf = geom.createTransformMesh3({.meshNode = rfRaw, .translation = Point3d{0.0, 0.0, kDiscH - 0.005}});
 
     // 3. Weld Neck Taper Hub [-kNeckH, 0.01] (radius kPipeOuterR at -kNeckH, widening to kNeckBaseR at Z=0)
-    const std::uint32_t neckRaw = geom.createCylinderMesh3(kNeckH + 0.01, kPipeOuterR, kNeckBaseR, 96, false);
-    const std::uint32_t neck = geom.createTransformMesh3(neckRaw, Point3d{0.0, 0.0, -kNeckH});
+    const std::uint32_t neckRaw = geom.createCylinderMesh3({.height = kNeckH + 0.01, .radiusLow = kPipeOuterR, .radiusHigh = kNeckBaseR, .circularSegments = 96, .centered = false});
+    const std::uint32_t neck = geom.createTransformMesh3({.meshNode = neckRaw, .translation = Point3d{0.0, 0.0, -kNeckH}});
 
     // Union disc + rf + neck
-    const std::uint32_t body1 = geom.createMeshBoolean3(disc, rf, BooleanOperation::Union, MeshBooleanMode::FastManifold);
-    std::uint32_t solid = geom.createMeshBoolean3(body1, neck, BooleanOperation::Union, MeshBooleanMode::FastManifold);
+    const std::uint32_t body1 = geom.createMeshBoolean3({.a = disc, .b = rf, .operation = BooleanOperation::Union, .mode = MeshBooleanMode::FastManifold});
+    std::uint32_t solid = geom.createMeshBoolean3({.a = body1, .b = neck, .operation = BooleanOperation::Union, .mode = MeshBooleanMode::FastManifold});
 
     // 4. Cut central bore [-kNeckH - 0.02, kDiscH + kRaisedFaceH + 0.02]
     const double totalH = kNeckH + kDiscH + kRaisedFaceH + 0.04;
-    const std::uint32_t boreRaw = geom.createCylinderMesh3(totalH, kBoreR, kBoreR, 96, false);
-    const std::uint32_t bore = geom.createTransformMesh3(boreRaw, Point3d{0.0, 0.0, -kNeckH - 0.02});
-    solid = geom.createMeshBoolean3(solid, bore, BooleanOperation::Difference, MeshBooleanMode::FastManifold);
+    const std::uint32_t boreRaw = geom.createCylinderMesh3({.height = totalH, .radiusLow = kBoreR, .radiusHigh = kBoreR, .circularSegments = 96, .centered = false});
+    const std::uint32_t bore = geom.createTransformMesh3({.meshNode = boreRaw, .translation = Point3d{0.0, 0.0, -kNeckH - 0.02}});
+    solid = geom.createMeshBoolean3({.a = solid, .b = bore, .operation = BooleanOperation::Difference, .mode = MeshBooleanMode::FastManifold});
 
     // 5. Cut 8 equally spaced bolt holes straddling centerlines (angle = i*pi/4 + pi/8)
-    const std::uint32_t holeProto = geom.createCylinderMesh3(kDiscH + 0.08, kBoltHoleR, kBoltHoleR, 28, false);
+    const std::uint32_t holeProto = geom.createCylinderMesh3({.height = kDiscH + 0.08, .radiusLow = kBoltHoleR, .radiusHigh = kBoltHoleR, .circularSegments = 28, .centered = false});
     for (int i = 0; i < kBoltCount; ++i) {
         const double ang = static_cast<double>(i) * (2.0 * kPi / static_cast<double>(kBoltCount)) + (kPi / 8.0);
         const double hx = kPcdR * std::cos(ang);
         const double hy = kPcdR * std::sin(ang);
-        const std::uint32_t hole = geom.createTransformMesh3(holeProto, Point3d{hx, hy, -0.04});
-        solid = geom.createMeshBoolean3(solid, hole, BooleanOperation::Difference, MeshBooleanMode::FastManifold);
+        const std::uint32_t hole = geom.createTransformMesh3({.meshNode = holeProto, .translation = Point3d{hx, hy, -0.04}});
+        solid = geom.createMeshBoolean3({.a = solid, .b = hole, .operation = BooleanOperation::Difference, .mode = MeshBooleanMode::FastManifold});
     }
 
     // 6. Optional half-section cutaway for Chapter 1 engineering cross-section view
     if (cutawayHalf) {
-        solid = geom.createTrimMesh3(solid, Point3d{0.0, 1.0, 0.0}, 0.0);
+        solid = geom.createTrimMesh3({.meshNode = solid, .normal = Point3d{0.0, 1.0, 0.0}, .originOffset = 0.0});
     }
 
     return solid;
@@ -329,32 +329,32 @@ std::uint32_t buildRingMeshNode(stucanvas::geometry::GeometryGraph& geom,
                                 int segments = 64,
                                 bool centered = true) {
     using namespace stucanvas::geometry;
-    const std::uint32_t outer = geom.createCylinderMesh3(height, outerR, outerR, segments, centered);
-    const std::uint32_t inner = geom.createCylinderMesh3(height + 0.02, innerR, innerR, segments, centered);
-    return geom.createMeshBoolean3(outer, inner, BooleanOperation::Difference, MeshBooleanMode::FastManifold);
+    const std::uint32_t outer = geom.createCylinderMesh3({.height = height, .radiusLow = outerR, .radiusHigh = outerR, .circularSegments = segments, .centered = centered});
+    const std::uint32_t inner = geom.createCylinderMesh3({.height = height + 0.02, .radiusLow = innerR, .radiusHigh = innerR, .circularSegments = segments, .centered = centered});
+    return geom.createMeshBoolean3({.a = outer, .b = inner, .operation = BooleanOperation::Difference, .mode = MeshBooleanMode::FastManifold});
 }
 
 std::uint32_t buildHexBoltMeshNode(stucanvas::geometry::GeometryGraph& geom) {
     using namespace stucanvas::geometry;
     // Bolt head at Z in [0, kBoltHeadH], smooth upper shank [-0.22, 0.01], helical screw thread [-kBoltShankH, -0.20]
-    const std::uint32_t head = geom.createCylinderMesh3(kBoltHeadH, kBoltHeadR, kBoltHeadR, 6, false);
-    const std::uint32_t smoothShankRaw = geom.createCylinderMesh3(0.23, kBoltShankR, kBoltShankR, 28, false);
-    const std::uint32_t smoothShank = geom.createTransformMesh3(smoothShankRaw, Point3d{0.0, 0.0, -0.22});
+    const std::uint32_t head = geom.createCylinderMesh3({.height = kBoltHeadH, .radiusLow = kBoltHeadR, .radiusHigh = kBoltHeadR, .circularSegments = 6, .centered = false});
+    const std::uint32_t smoothShankRaw = geom.createCylinderMesh3({.height = 0.23, .radiusLow = kBoltShankR, .radiusHigh = kBoltShankR, .circularSegments = 28, .centered = false});
+    const std::uint32_t smoothShank = geom.createTransformMesh3({.meshNode = smoothShankRaw, .translation = Point3d{0.0, 0.0, -0.22}});
 
     const double threadLen = kBoltShankH - 0.20;
-    const std::uint32_t threadRaw = geom.createScrewMesh3(threadLen, kBoltShankR, kBoltShankR * 0.80, 0.044, 28, false);
-    const std::uint32_t threadMoved = geom.createTransformMesh3(threadRaw, Point3d{0.0, 0.0, -kBoltShankH});
+    const std::uint32_t threadRaw = geom.createScrewMesh3({.length = threadLen, .majorRadius = kBoltShankR, .minorRadius = kBoltShankR * 0.80, .pitch = 0.044, .circularSegments = 28, .centered = false});
+    const std::uint32_t threadMoved = geom.createTransformMesh3({.meshNode = threadRaw, .translation = Point3d{0.0, 0.0, -kBoltShankH}});
 
-    const std::uint32_t headAndShank = geom.createMeshBoolean3(head, smoothShank, BooleanOperation::Union, MeshBooleanMode::FastManifold);
-    return geom.createMeshBoolean3(headAndShank, threadMoved, BooleanOperation::Union, MeshBooleanMode::FastManifold);
+    const std::uint32_t headAndShank = geom.createMeshBoolean3({.a = head, .b = smoothShank, .operation = BooleanOperation::Union, .mode = MeshBooleanMode::FastManifold});
+    return geom.createMeshBoolean3({.a = headAndShank, .b = threadMoved, .operation = BooleanOperation::Union, .mode = MeshBooleanMode::FastManifold});
 }
 
 std::uint32_t buildHexNutMeshNode(stucanvas::geometry::GeometryGraph& geom) {
     using namespace stucanvas::geometry;
-    const std::uint32_t hexOuter = geom.createCylinderMesh3(kNutH, kNutHexR, kNutHexR, 6, false);
-    const std::uint32_t threadBoreRaw = geom.createScrewMesh3(kNutH + 0.02, kBoltShankR * 1.02, kBoltShankR * 0.82, 0.044, 28, true);
-    const std::uint32_t threadBoreMoved = geom.createTransformMesh3(threadBoreRaw, Point3d{0.0, 0.0, kNutH * 0.5});
-    return geom.createMeshBoolean3(hexOuter, threadBoreMoved, BooleanOperation::Difference, MeshBooleanMode::FastManifold);
+    const std::uint32_t hexOuter = geom.createCylinderMesh3({.height = kNutH, .radiusLow = kNutHexR, .radiusHigh = kNutHexR, .circularSegments = 6, .centered = false});
+    const std::uint32_t threadBoreRaw = geom.createScrewMesh3({.length = kNutH + 0.02, .majorRadius = kBoltShankR * 1.02, .minorRadius = kBoltShankR * 0.82, .pitch = 0.044, .circularSegments = 28, .centered = true});
+    const std::uint32_t threadBoreMoved = geom.createTransformMesh3({.meshNode = threadBoreRaw, .translation = Point3d{0.0, 0.0, kNutH * 0.5}});
+    return geom.createMeshBoolean3({.a = hexOuter, .b = threadBoreMoved, .operation = BooleanOperation::Difference, .mode = MeshBooleanMode::FastManifold});
 }
 
 } // namespace
@@ -570,11 +570,11 @@ int main(int argc, char** argv) {
     const std::uint32_t boltId = buildHexBoltMeshNode(geom);
     const std::uint32_t washerId = buildRingMeshNode(geom, kWasherOutR, kWasherInR, kWasherH, 32, false);
     const std::uint32_t nutId = buildHexNutMeshNode(geom);
-    const std::uint32_t pcdRingId = geom.createTorusMesh3(kPcdR, 0.016, 48);
-    const std::uint32_t rfRingId = geom.createTorusMesh3(kRaisedFaceR, 0.014, 48);
+    const std::uint32_t pcdRingId = geom.createTorusMesh3({.majorRadius = kPcdR, .minorRadius = 0.016, .circularSegments = 48});
+    const std::uint32_t rfRingId = geom.createTorusMesh3({.majorRadius = kRaisedFaceR, .minorRadius = 0.014, .circularSegments = 48});
 
     for (const std::uint32_t id : {flangeFullId, flangeCutawayId, gasketId, pipeId, boltId, washerId, nutId, pcdRingId, rfRingId}) {
-        geom.evaluateNode(id);
+        geom.evaluate(id);
     }
 
     // Star Cross-Tightening sequence for 8 bolts (0-based indices):
@@ -855,15 +855,13 @@ int main(int argc, char** argv) {
     });
 
     // Lock global normalization across the exploded stack so camera scale never jumps!
-    NormalizationFrame3D lockedNorm{};
     {
         ArtScene3DConfig initCfg{};
         initCfg.msaaSamples = 4;
         initCfg.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-        initCfg.enableGlobalNormalization = true;
         buildSceneItems(36.0, initCfg.items, 2); // Peak exploded extent
-        static_cast<void>(hub.renderGeometryScene3D(1300, 1180, geom, art, initCfg, &lockedNorm));
-        static_cast<void>(hub.submit());
+        static_cast<void>(hub.renderGeometryScene3D(1300, 1180, geom, art, initCfg));
+        static_cast<void>(hub.submitAndReclaim());
     }
 
     SvgXDocument bgDoc = buildStaticBackgroundSvg();
@@ -910,9 +908,6 @@ int main(int argc, char** argv) {
         scCfg.rayTraceDenoise = true;
         scCfg.msaaSamples = 4;
         scCfg.clearColor = {0.07f, 0.11f, 0.19f, 1.0f};
-        scCfg.enableGlobalNormalization = true;
-        scCfg.useLockedNormalization = true;
-        scCfg.lockedNormalization = lockedNorm;
 
         // Smooth choreographed camera per chapter
         double camRadius = 3.2;
@@ -960,7 +955,7 @@ int main(int argc, char** argv) {
 
         const GpuImageHandle finalFrame = hub.blendImages(bgCanvas, {typLayerDesc, threeDDesc});
         hub.encodeVideoFrame(enc, finalFrame, static_cast<std::int64_t>(f));
-        static_cast<void>(hub.submit());
+        static_cast<void>(hub.submitAndReclaim());
 
         const std::string previewSuffix = useCycles ? "_cycles" : "";
         if (f == 0) {

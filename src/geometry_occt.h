@@ -1,5 +1,7 @@
 #pragma once
 
+#include "geometry_backends.h"
+
 #include <cstdint>
 
 extern "C" {
@@ -24,11 +26,15 @@ int sc_occt_shape_torus(double x, double y, double z, double major_radius,
                         double minor_radius, std::uint32_t* out_shape);
 int sc_occt_shape_wedge(double dx, double dy, double dz, double ltx,
                         std::uint32_t* out_shape);
+int sc_occt_shape_screw(double length, double major_radius, double minor_radius,
+                        double pitch, std::uint8_t centered, std::uint32_t* out_shape);
 
 int sc_occt_extrude_circle(double x, double y, double radius, double height,
                            std::uint32_t* out_shape);
 int sc_occt_extrude_rectangle(double min_x, double min_y, double max_x,
                               double max_y, double height, std::uint32_t* out_shape);
+int sc_occt_extrude_polygon2(const double* xy_points, std::uint64_t point_count,
+                             double height, std::uint8_t centered, std::uint32_t* out_shape);
 int sc_occt_loft_circles(double x0, double y0, double z0, double r0,
                          double x1, double y1, double z1, double r1,
                          std::uint32_t* out_shape);
@@ -60,6 +66,14 @@ int sc_occt_transform(std::uint32_t shape, double tx, double ty, double tz,
                       double uniform_scale, std::uint32_t* out_shape);
 int sc_occt_mirror(std::uint32_t shape, double px, double py, double pz,
                    double nx, double ny, double nz, std::uint32_t* out_shape);
+int sc_occt_pipe_bspline(const double* points_xyz, std::uint64_t point_count,
+                         double radius, std::uint32_t* out_shape);
+int sc_occt_offset_shape(std::uint32_t shape, double offset, std::uint32_t* out_shape);
+int sc_occt_slice_plane(std::uint32_t shape, double px, double py, double pz,
+                        double nx, double ny, double nz, std::uint32_t* out_shape);
+int sc_occt_from_mesh(const double* positions_xyz, std::uint64_t vertex_count,
+                      const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+                      double tolerance, std::uint32_t* out_shape);
 
 int sc_occt_tessellate(std::uint32_t shape, double linear_tolerance,
                        double angular_tolerance, ScOcctMeshBuffer* out_mesh);
@@ -67,9 +81,32 @@ int sc_occt_shape_stats(std::uint32_t shape, std::uint32_t* out_solids,
                         std::uint32_t* out_shells, std::uint32_t* out_faces,
                         std::uint32_t* out_edges);
 int sc_occt_measure_shape(std::uint32_t shape, double* out_volume, double* out_surface_area);
+int sc_occt_tangent_plane_at_point(std::uint32_t shape, double px, double py, double pz,
+                                   double* out_px, double* out_py, double* out_pz,
+                                   double* out_nx, double* out_ny, double* out_nz);
 int sc_occt_export_brep(std::uint32_t shape, const char* file_path);
+
+int sc_occt_parametric_curve_2d(
+    double (*eval_x)(double t, void* user),
+    double (*eval_y)(double t, void* user),
+    void* user,
+    double t_min, double t_max,
+    std::uint32_t sample_count, double deflection,
+    ScPointListBuffer* out_points_xyz);
+
+int sc_occt_parametric_surface_mesh3(
+    double (*eval_x)(double u, double v, void* user),
+    double (*eval_y)(double u, double v, void* user),
+    double (*eval_z)(double u, double v, void* user),
+    void* user,
+    double u_min, double u_max,
+    double v_min, double v_max,
+    std::uint32_t u_samples, std::uint32_t v_samples,
+    double deflection,
+    ScOcctMeshBuffer* out_mesh);
 
 void sc_occt_release_shape(std::uint32_t shape);
 void sc_occt_release_mesh(ScOcctMeshBuffer* mesh);
+void sc_occt_release_points(ScPointListBuffer* buf);
 
 }

@@ -1,17 +1,27 @@
 module;
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <exception>
 #include <functional>
+#include <iostream>
 #include <limits>
+#include <locale>
 #include <numeric>
 #include <queue>
+#include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <cpptrace/cpptrace.hpp>
 #include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_arena.h>
 
@@ -807,6 +817,272 @@ const DagNode& DependencyGraph::at(NodeId id) const { requireNode(id); return no
 
 void DependencyGraph::requireNode(NodeId id) const {
     if (!nodes_.contains(id)) throw std::out_of_range("unknown node id");
+}
+
+namespace {
+
+std::atomic<DiagnosticLanguage> g_diagLang{DiagnosticLanguage::Auto};
+
+bool localeStartsWithZh() noexcept {
+    try {
+        const std::string name = std::locale("").name();
+        return name.size() >= 2 &&
+               (name[0] == 'z' || name[0] == 'Z') &&
+               (name[1] == 'h' || name[1] == 'H');
+    } catch (...) {
+        return false;
+    }
+}
+
+// Compute terminal display column width for UTF-8 text (CJK wide chars count as 2)
+std::size_t utf8DisplayWidth(std::string_view s) noexcept {
+    std::size_t w = 0;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        std::uint32_t cp = 0;
+        std::size_t bytes = 1;
+        if (c < 0x80) {
+            cp = c;
+            bytes = 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+            bytes = 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0F) << 12) |
+                 ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3F);
+            bytes = 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = ((c & 0x07) << 18) |
+                 ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
+                 ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(s[i + 3]) & 0x3F);
+            bytes = 4;
+        }
+        i += bytes;
+        const bool isWide =
+            (cp >= 0x1100 && cp <= 0x115F) ||
+            (cp >= 0x2E80 && cp <= 0xA4CF) ||
+            (cp >= 0xAC00 && cp <= 0xD7A3) ||
+            (cp >= 0xF900 && cp <= 0xFAFF) ||
+            (cp >= 0xFE10 && cp <= 0xFE6F) ||
+            (cp >= 0xFF00 && cp <= 0xFF60) ||
+            (cp >= 0x20000 && cp <= 0x3FFFD);
+        w += isWide ? 2U : 1U;
+    }
+    return w;
+}
+
+std::vector<std::string> wrapUtf8Lines(std::string_view text, std::size_t maxCols) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        const std::size_t nl = text.find('\n', start);
+        const std::string_view rawLine =
+            (nl == std::string_view::npos) ? text.substr(start) : text.substr(start, nl - start);
+
+        if (rawLine.empty()) {
+            out.emplace_back();
+        } else {
+            std::string cur;
+            std::size_t curCols = 0;
+            std::size_t i = 0;
+            while (i < rawLine.size()) {
+                const auto c = static_cast<unsigned char>(rawLine[i]);
+                std::size_t bytes = 1;
+                if ((c & 0xE0) == 0xC0) bytes = 2;
+                else if ((c & 0xF0) == 0xE0) bytes = 3;
+                else if ((c & 0xF8) == 0xF0) bytes = 4;
+                bytes = std::min(bytes, rawLine.size() - i);
+                const std::string_view ch = rawLine.substr(i, bytes);
+                const std::size_t chW = utf8DisplayWidth(ch);
+                if (curCols + chW > maxCols && !cur.empty()) {
+                    out.push_back(std::move(cur));
+                    cur.clear();
+                    curCols = 0;
+                }
+                cur.append(ch);
+                curCols += chW;
+                i += bytes;
+            }
+            if (!cur.empty()) out.push_back(std::move(cur));
+        }
+
+        if (nl == std::string_view::npos) break;
+        start = nl + 1;
+    }
+    return out;
+}
+
+void appendBoxBorder(std::string& out, const char* left, const char* fill, const char* right, std::size_t innerCols) {
+    out.append(left);
+    for (std::size_t i = 0; i < innerCols + 2; ++i) out.append(fill);
+    out.append(right);
+    out.push_back('\n');
+}
+
+void appendBoxLine(std::string& out, std::string_view line, std::size_t innerCols) {
+    const std::size_t w = utf8DisplayWidth(line);
+    out.append("║ ");
+    out.append(line);
+    if (innerCols > w) {
+        out.append(innerCols - w, ' ');
+    }
+    out.append(" ║\n");
+}
+
+} // namespace
+
+bool isChineseLocale() noexcept {
+    return localeStartsWithZh();
+}
+
+void setDiagnosticLanguage(DiagnosticLanguage lang) noexcept {
+    g_diagLang.store(lang, std::memory_order_relaxed);
+}
+
+DiagnosticLanguage diagnosticLanguage() noexcept {
+    return g_diagLang.load(std::memory_order_relaxed);
+}
+
+StuCanvasError::StuCanvasError(std::string formattedReport,
+                               std::string subsystem,
+                               std::string enTitle,
+                               std::string zhTitle)
+    : std::runtime_error(std::move(formattedReport)),
+      subsystem_(std::move(subsystem)),
+      enTitle_(std::move(enTitle)),
+      zhTitle_(std::move(zhTitle)) {}
+
+std::string formatTracedError(
+    std::string_view subsystem,
+    std::string_view enTitle,
+    std::string_view zhTitle,
+    std::string_view enDetail,
+    std::string_view zhDetail,
+    std::string_view enHint,
+    std::string_view zhHint,
+    std::size_t skipFrames,
+    DiagnosticLanguage langOverride) {
+    const DiagnosticLanguage effLang =
+        (langOverride != DiagnosticLanguage::Auto) ? langOverride : diagnosticLanguage();
+    const bool useZh =
+        (effLang == DiagnosticLanguage::Chinese) ||
+        (effLang == DiagnosticLanguage::Auto && isChineseLocale());
+
+    const std::string_view title = useZh && !zhTitle.empty() ? zhTitle : enTitle;
+    const std::string_view detail = useZh && !zhDetail.empty() ? zhDetail : enDetail;
+    const std::string_view hint = useZh && !zhHint.empty() ? zhHint : enHint;
+
+    constexpr std::size_t kInnerCols = 84;
+    std::vector<std::string> bodyLines;
+
+    const std::string header = useZh
+        ? ("[StuCanvas 错误诊断]  模块: " + std::string(subsystem))
+        : ("[StuCanvas Error]  Subsystem: " + std::string(subsystem));
+
+    const std::string summaryLabel = useZh ? "摘要 (Summary): " : "Summary: ";
+    for (const auto& l : wrapUtf8Lines(summaryLabel + std::string(title), kInnerCols)) {
+        bodyLines.push_back(l);
+    }
+    if (!detail.empty()) {
+        const std::string detailLabel = useZh ? "详情 (Details): " : "Details: ";
+        for (const auto& l : wrapUtf8Lines(detailLabel + std::string(detail), kInnerCols)) {
+            bodyLines.push_back(l);
+        }
+    }
+    if (!hint.empty()) {
+        const std::string hintLabel = useZh ? "建议 (Hint)   : " : "Hint   : ";
+        for (const auto& l : wrapUtf8Lines(hintLabel + std::string(hint), kInnerCols)) {
+            bodyLines.push_back(l);
+        }
+    }
+
+    const cpptrace::stacktrace trace = cpptrace::generate_trace(skipFrames, 16);
+    std::vector<std::string> traceLines;
+    traceLines.push_back(useZh ? "调用栈追踪 (Stack Trace):" : "Stack Trace:");
+    for (std::size_t idx = 0; idx < trace.frames.size(); ++idx) {
+        const auto& f = trace.frames[idx];
+        std::ostringstream oss;
+        oss << "  #" << idx << "  " << (f.symbol.empty() ? "<unknown>" : f.symbol);
+        if (!f.filename.empty()) {
+            oss << "  [" << f.filename;
+            if (f.line.has_value()) {
+                oss << ":" << f.line.value();
+                if (f.column.has_value()) oss << ":" << f.column.value();
+            }
+            oss << "]";
+        }
+        for (const auto& l : wrapUtf8Lines(oss.str(), kInnerCols)) {
+            traceLines.push_back(l);
+        }
+    }
+
+    std::string box;
+    box.reserve(2048);
+    box.push_back('\n');
+    appendBoxBorder(box, "╔", "═", "╗", kInnerCols);
+    for (const auto& l : wrapUtf8Lines(header, kInnerCols)) {
+        appendBoxLine(box, l, kInnerCols);
+    }
+    appendBoxBorder(box, "╠", "═", "╣", kInnerCols);
+    for (const auto& l : bodyLines) {
+        appendBoxLine(box, l, kInnerCols);
+    }
+    appendBoxBorder(box, "╠", "─", "╣", kInnerCols);
+    for (const auto& l : traceLines) {
+        appendBoxLine(box, l, kInnerCols);
+    }
+    appendBoxBorder(box, "╚", "═", "╝", kInnerCols);
+    return box;
+}
+
+void throwTracedError(
+    std::string_view subsystem,
+    std::string_view enTitle,
+    std::string_view zhTitle,
+    std::string_view enDetail,
+    std::string_view zhDetail,
+    std::string_view enHint,
+    std::string_view zhHint,
+    std::size_t skipFrames) {
+    std::string report = formatTracedError(
+        subsystem, enTitle, zhTitle, enDetail, zhDetail, enHint, zhHint, skipFrames + 1);
+    throw StuCanvasError(
+        std::move(report), std::string(subsystem), std::string(enTitle), std::string(zhTitle));
+}
+
+void installTerminateHandler() noexcept {
+    std::set_terminate([]() {
+        const std::exception_ptr eptr = std::current_exception();
+        if (eptr) {
+            try {
+                std::rethrow_exception(eptr);
+            } catch (const StuCanvasError& e) {
+                std::cerr << e.what() << std::flush;
+            } catch (const std::exception& e) {
+                std::cerr << formatTracedError(
+                    "Runtime",
+                    "Unhandled C++ exception",
+                    "未捕获的 C++ 异常",
+                    e.what(),
+                    e.what(),
+                    "Wrap call site in try/catch(const std::exception&) to handle gracefully.",
+                    "请在调用处使用 try/catch(const std::exception&) 捕获并处理该异常。",
+                    1) << std::flush;
+            } catch (...) {
+                std::cerr << formatTracedError(
+                    "Runtime",
+                    "Unhandled unknown exception",
+                    "未捕获的未知异常",
+                    "Non-std::exception thrown.",
+                    "抛出了非 std::exception 类型异常。",
+                    {}, {}, 1) << std::flush;
+            }
+        }
+        std::abort();
+    });
 }
 
 } // namespace stucanvas::backend

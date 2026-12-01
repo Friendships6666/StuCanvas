@@ -124,8 +124,8 @@ int main(int argc, char** argv) {
     }
 
     GeometryGraph geom(16);
-    const std::uint32_t boxId = geom.createBoxMesh3({1.8, 1.8, 1.8}, true);
-    geom.evaluateNode(boxId);
+    const std::uint32_t boxId = geom.createBoxMesh3({.size = {1.8, 1.8, 1.8}, .centered = true});
+    geom.evaluate(boxId);
 
     ArtStore art;
     applyThreePointStudioLighting(art);
@@ -227,7 +227,7 @@ int main(int argc, char** argv) {
             static_cast<void>(hub.reduceCompositeDag(dag, 2));
         }
 
-        static_cast<void>(hub.submit());
+        static_cast<void>(hub.submitAndReclaim());
         ++frame;
     }
 

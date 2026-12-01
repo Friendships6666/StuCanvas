@@ -63,7 +63,7 @@ struct FilamentLightInput {
     std::array<double, 3> position{0.0, 5.0, 5.0};
     std::array<double, 3> direction{-0.5, -1.0, -0.6};
     std::array<float, 3> color{1.0f, 1.0f, 1.0f};
-    float intensity{100000.0f};
+    double intensity{100000.0};
     double falloff{10.0};
     float spotInnerConeRad{0.35f};
     float spotOuterConeRad{0.65f};
@@ -117,10 +117,6 @@ struct FilamentRenderRequest {
     std::uint32_t width{0};
     std::uint32_t height{0};
     std::uint8_t msaaSamples{1};
-    bool enableGlobalNormalization{true};
-    bool useLockedNormalization{false};
-    std::array<double, 3> lockedCenter{0.0, 0.0, 0.0};
-    double lockedScale{1.0};
     std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 0.0f};
     std::array<double, 3> sunDirection{-0.5, -1.0, -0.6};
     std::array<float, 3> sunColor{1.0f, 1.0f, 1.0f};
@@ -132,11 +128,6 @@ struct FilamentRenderRequest {
     std::vector<FilamentMeshInput> meshes{};
 };
 
-struct FilamentNormalizationResult {
-    std::array<double, 3> center{0.0, 0.0, 0.0};
-    double scale{1.0};
-};
-
 class FilamentContext {
 public:
     explicit FilamentContext(const FilamentInitInfo& info);
@@ -146,7 +137,7 @@ public:
     FilamentContext& operator=(const FilamentContext&) = delete;
 
     [[nodiscard]] bool hasCachedTexture(std::uint64_t contentHash) const noexcept;
-    [[nodiscard]] FilamentNormalizationResult render(const FilamentRenderRequest& req);
+    void render(const FilamentRenderRequest& req);
 
 private:
     struct Impl;

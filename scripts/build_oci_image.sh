@@ -10,17 +10,23 @@ echo "[1/4] Preparing clean OCI staging directory: ${STAGE_DIR}"
 rm -rf "${STAGE_DIR}"
 mkdir -p \
     "${OPT_DIR}/include/stucanvas" \
+    "${OPT_DIR}/include/imgui" \
     "${OPT_DIR}/lib/cmake/stucanvas" \
     "${OPT_DIR}/libexec/stucanvas/cycles/lib" \
     "${OPT_DIR}/libexec/stucanvas/cycles/extlib" \
+    "${OPT_DIR}/libexec/stucanvas/luisa" \
     "${OPT_DIR}/bin"
 
 echo "[2/4] Copying C++23 module interfaces & CMake package config (zero NVIDIA SDK headers)..."
 cp "${ROOT_DIR}"/src/*.cppm "${OPT_DIR}/include/stucanvas/"
+cp "${ROOT_DIR}"/third_party/imgui/*.h "${OPT_DIR}/include/imgui/"
+cp "${ROOT_DIR}/third_party/imgui/backends/imgui_impl_sdl3.h" "${OPT_DIR}/include/imgui/"
+cp "${ROOT_DIR}/third_party/imgui/backends/imgui_impl_vulkan.h" "${OPT_DIR}/include/imgui/"
 cp "${ROOT_DIR}/docker/stucanvasConfig.cmake" "${OPT_DIR}/lib/cmake/stucanvas/"
 
 echo "[3/4] Copying precompiled StuCanvas backend, Filament, Skia, Physics & Rust FFI archives..."
 cp "${ROOT_DIR}/build-clang-dev/libstucanvas_backend.a" "${OPT_DIR}/lib/"
+cp "${ROOT_DIR}/build-clang-dev/libstucanvas_imgui.a" "${OPT_DIR}/lib/"
 cp "${ROOT_DIR}/build-clang-dev/libstucanvas_geometry_backends.a" "${OPT_DIR}/lib/"
 cp "${ROOT_DIR}/build-clang-dev/libstucanvas_physics_backends.a" "${OPT_DIR}/lib/"
 cp "${ROOT_DIR}/build-clang-dev/_deps/jolt-build/libJolt.a" "${OPT_DIR}/lib/" 2>/dev/null || \
@@ -59,6 +65,9 @@ ldd "${ROOT_DIR}/third_party/cycles/build/bin/stucanvas_cycles_worker" \
         fi
     done
 cp -L "${ROOT_DIR}"/third_party/cycles/lib/linux_x64/openjph/lib/libopenjph.so* "${OPT_DIR}/libexec/stucanvas/cycles/extlib/" 2>/dev/null || true
+
+echo "[4b/4] Copying precompiled LuisaRender Vulkan backend, plugins & C-ABI bridge..."
+cp -L "${ROOT_DIR}"/third_party/LuisaRender/build/bin/*.so* "${OPT_DIR}/libexec/stucanvas/luisa/"
 
 cp "${ROOT_DIR}/build-clang-dev/stucanvas_cycles_zerocopy_demo" "${STAGE_DIR}/cycles_demo"
 cp "${ROOT_DIR}/docker/Containerfile" "${STAGE_DIR}/Containerfile"

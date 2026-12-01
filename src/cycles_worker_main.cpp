@@ -9,6 +9,7 @@
 #include "scene/camera.h"
 #include "scene/image.h"
 #include "scene/image_loader.h"
+#include "scene/image_vdb.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
 #include "scene/mesh.h"
@@ -18,6 +19,7 @@
 #include "scene/shader.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
+#include "scene/volume.h"
 #include "session/buffers.h"
 #include "session/output_driver.h"
 #include "session/session.h"
@@ -164,7 +166,17 @@ private:
 class MemfdImageLoader final : public ccl::ImageLoader {
 public:
     MemfdImageLoader(std::uint32_t w, std::uint32_t h, std::uint8_t fmt, const std::uint8_t* data, std::size_t bytes)
-        : w_(w), h_(h), fmt_(fmt), data_(data), bytes_(bytes) {}
+        : w_(w), h_(h), fmt_(fmt) {
+        if (data != nullptr && bytes > 0) {
+            owned_.assign(data, data + bytes);
+            std::uint64_t hval = 14695981039346656037ULL;
+            for (std::size_t i = 0; i < bytes; i += std::max<std::size_t>(1U, bytes / 2048U)) {
+                hval ^= owned_[i];
+                hval *= 1099511628211ULL;
+            }
+            hash_ = hval ^ static_cast<std::uint64_t>(bytes);
+        }
+    }
 
     bool load_metadata(ccl::ImageMetaData& metadata,
                        const ccl::ImageLoaderParams& /*params*/,
@@ -172,16 +184,38 @@ public:
         metadata.width = static_cast<int>(w_);
         metadata.height = static_cast<int>(h_);
         metadata.channels = 4;
-        metadata.type = (fmt_ == 2) ? ccl::IMAGE_DATA_TYPE_FLOAT4 : ccl::IMAGE_DATA_TYPE_BYTE4;
-        metadata.colorspace = (fmt_ == 0) ? ccl::u_colorspace_srgb : ccl::ustring("Raw");
+        metadata.type = ccl::IMAGE_DATA_TYPE_FLOAT4;
+        metadata.colorspace = ccl::ustring("Raw");
         return true;
     }
 
     bool load_pixels(const ccl::ImageMetaData& /*metadata*/, void* pixels) override {
-        if (pixels == nullptr || data_ == nullptr || bytes_ == 0) {
+        if (pixels == nullptr || owned_.empty()) {
             return false;
         }
-        std::memcpy(pixels, data_, bytes_);
+        auto* dst = static_cast<float*>(pixels);
+        const std::size_t pxCount = static_cast<std::size_t>(w_) * static_cast<std::size_t>(h_);
+        if (fmt_ == 2) {
+            std::memcpy(dst, owned_.data(), std::min(owned_.size(), pxCount * 4U * sizeof(float)));
+            return true;
+        }
+        const auto srgbToLin = [](std::uint8_t u) -> float {
+            const float c = static_cast<float>(u) / 255.0f;
+            return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        };
+        for (std::size_t i = 0; i < pxCount; ++i) {
+            const std::size_t s = i * 4U;
+            if (fmt_ == 0) {
+                dst[s + 0] = srgbToLin(owned_[s + 0]);
+                dst[s + 1] = srgbToLin(owned_[s + 1]);
+                dst[s + 2] = srgbToLin(owned_[s + 2]);
+            } else {
+                dst[s + 0] = static_cast<float>(owned_[s + 0]) / 255.0f;
+                dst[s + 1] = static_cast<float>(owned_[s + 1]) / 255.0f;
+                dst[s + 2] = static_cast<float>(owned_[s + 2]) / 255.0f;
+            }
+            dst[s + 3] = static_cast<float>(owned_[s + 3]) / 255.0f;
+        }
         return true;
     }
 
@@ -191,15 +225,25 @@ public:
 
     bool equals(const ImageLoader& other) const override {
         const auto* o = dynamic_cast<const MemfdImageLoader*>(&other);
-        return o != nullptr && o->data_ == data_ && o->bytes_ == bytes_;
+        return o != nullptr && o->w_ == w_ && o->h_ == h_ && o->fmt_ == fmt_ && o->hash_ == hash_;
     }
 
 private:
     std::uint32_t w_{0};
     std::uint32_t h_{0};
     std::uint8_t fmt_{0};
-    const std::uint8_t* data_{nullptr};
-    std::size_t bytes_{0};
+    std::uint64_t hash_{0};
+    std::vector<std::uint8_t> owned_;
+};
+
+class DenseVdbLoader final : public ccl::VDBImageLoader {
+public:
+    DenseVdbLoader(std::uint32_t w, std::uint32_t h, std::uint32_t d,
+                   const float* voxels, const ccl::Transform& tfm,
+                   const char* channelName)
+        : ccl::VDBImageLoader(channelName, 0.0f) {
+        grid_from_dense_voxels(w, h, d, 1, voxels, tfm);
+    }
 };
 
 ccl::DeviceInfo pickCyclesDevice(DeviceKind reqKind, std::uint32_t& outActiveKind) {
@@ -254,7 +298,7 @@ void buildCreaseSplitCyclesMesh(
     const std::uint32_t* idx,
     std::uint32_t triangleCount,
     ccl::Shader* defaultShader) {
-    constexpr float kCreaseCos = 0.819152f; // cos(35 deg)
+    constexpr float kCreaseCos = 0.5f; // cos(60 deg) — keeps 90-deg CAD edges sharp & cloth folds smooth
 
     std::vector<ccl::float3> faceNormals(triangleCount, ccl::make_float3(0.0f, 1.0f, 0.0f));
     std::vector<std::vector<std::uint32_t>> vertTris(vertexCount);
@@ -344,7 +388,12 @@ int main(int argc, char** argv) {
     MemfdOutputDriver* outputDriver = nullptr;
     std::uint8_t cachedDeviceKind = 255U;
     std::uint32_t cachedActiveKind = 3U;
+    struct RawMeshData {
+        std::vector<float> pos;
+        std::vector<std::uint32_t> idx;
+    };
     std::unordered_map<std::uint64_t, ccl::ImageHandle> cachedImages;
+    std::unordered_map<std::uint64_t, RawMeshData> cachedRawMeshes;
     std::unordered_map<std::uint64_t, ccl::Mesh*> cachedMeshes;
     std::unordered_map<std::uint64_t, ccl::Shader*> cachedShaders;
     std::vector<ccl::Object*> cachedInstanceObjects;
@@ -400,6 +449,7 @@ int main(int argc, char** argv) {
 
         if (session == nullptr || hdr.deviceKind != cachedDeviceKind) {
             cachedImages.clear();
+            cachedRawMeshes.clear();
             cachedMeshes.clear();
             cachedShaders.clear();
             cachedInstanceObjects.clear();
@@ -550,6 +600,10 @@ int main(int argc, char** argv) {
             const auto* instRecs = reinterpret_cast<const InstanceRecord*>(basePtr + cursor);
             cursor += hdr.instanceCount * sizeof(InstanceRecord);
             const auto* lightRecs = reinterpret_cast<const LightRecord*>(basePtr + cursor);
+            cursor += hdr.lightCount * sizeof(LightRecord);
+            const auto* volMatRecs = reinterpret_cast<const VolumeMaterialRecord*>(basePtr + cursor);
+            cursor += hdr.volumeMaterialCount * sizeof(VolumeMaterialRecord);
+            const auto* volRecs = reinterpret_cast<const VolumeRecord*>(basePtr + cursor);
 
             auto getCachedImage = [&](std::int32_t texIdx) -> ccl::ImageHandle {
                 if (texIdx < 0 || static_cast<std::uint32_t>(texIdx) >= hdr.textureCount) {
@@ -563,7 +617,10 @@ int main(int argc, char** argv) {
                 }
                 auto loader = std::make_unique<MemfdImageLoader>(
                     tr.width, tr.height, tr.format, basePtr + tr.dataOffset, tr.dataBytes);
-                ccl::ImageHandle handle = scene->image_manager->add_image(std::move(loader), ccl::ImageParams());
+                ccl::ImageParams imgParams;
+                imgParams.extension = ccl::EXTENSION_REPEAT;
+                imgParams.colorspace = ccl::u_colorspace_scene_linear;
+                ccl::ImageHandle handle = scene->image_manager->add_image(std::move(loader), imgParams);
                 if (tr.contentHash != 0) {
                     cachedImages.emplace(tr.contentHash, handle);
                 }
@@ -620,6 +677,8 @@ int main(int argc, char** argv) {
                     texNode->handle = getCachedImage(mr.baseColorTexIdx);
                     texNode->set_projection(ccl::NODE_IMAGE_PROJ_BOX);
                     texNode->set_projection_blend(0.2f);
+                    texNode->set_extension(ccl::EXTENSION_REPEAT);
+                    texNode->set_colorspace(ccl::ustring("Raw"));
                     g->connect(ensureMapping()->output("Vector"), texNode->input("Vector"));
                     g->connect(texNode->output("Color"), bsdf->input("Base Color"));
                 }
@@ -635,18 +694,8 @@ int main(int argc, char** argv) {
                     g->connect(sepMr->output("Green"), bsdf->input("Roughness"));
                 }
 
-                if (mr.normalTexIdx >= 0 && static_cast<std::uint32_t>(mr.normalTexIdx) < hdr.textureCount) {
-                    ccl::ImageTextureNode* nTex = g->create_node<ccl::ImageTextureNode>();
-                    nTex->handle = getCachedImage(mr.normalTexIdx);
-                    nTex->set_projection(ccl::NODE_IMAGE_PROJ_BOX);
-                    nTex->set_projection_blend(0.2f);
-                    g->connect(ensureMapping()->output("Vector"), nTex->input("Vector"));
-                    ccl::NormalMapNode* nm = g->create_node<ccl::NormalMapNode>();
-                    nm->set_space(ccl::NODE_NORMAL_MAP_OBJECT);
-                    nm->set_strength(std::clamp(mr.normalScale * 0.45f, 0.0f, 1.5f));
-                    g->connect(nTex->output("Color"), nm->input("Color"));
-                    g->connect(nm->output("Normal"), bsdf->input("Normal"));
-                }
+                // Note: tangent-space normal maps require UV tangent frames; with triplanar box projection
+                // (Object space), NODE_NORMAL_MAP_OBJECT would rotate +Y top faces toward +Z, so we skip it here.
 
                 g->connect(bsdf->output("BSDF"), g->output()->input("Surface"));
                 sh->set_graph(std::move(g));
@@ -655,30 +704,65 @@ int main(int argc, char** argv) {
                 shaders.push_back(sh);
             }
 
-            // Meshes (cached by contentHash across frames with 35-deg crease-angle split)
-            std::vector<ccl::Mesh*> meshes;
-            meshes.reserve(hdr.meshCount);
+            // Track per-shader hashes alongside shaders so instanced meshes with different
+            // overrideMaterialId values each get their own ccl::Mesh* (avoiding shared used_shaders overwrite).
+            std::vector<std::uint64_t> shaderHashes;
+            shaderHashes.reserve(shaders.size());
+            for (const auto* sPtr : shaders) {
+                shaderHashes.push_back(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sPtr)));
+            }
+
             ccl::Shader* fallbackShader = shaders.empty() ? scene->default_surface : shaders[0];
             for (std::uint32_t gi = 0; gi < hdr.meshCount; ++gi) {
                 const MeshRecord& gr = meshRecs[gi];
-                ccl::Mesh* m = nullptr;
-                if (gr.contentHash != 0) {
-                    if (auto it = cachedMeshes.find(gr.contentHash); it != cachedMeshes.end()) {
-                        m = it->second;
+                if (gr.contentHash != 0 && gr.vertexCount > 0 && gr.triangleCount > 0) {
+                    if (cachedRawMeshes.find(gr.contentHash) == cachedRawMeshes.end()) {
+                        const auto* pos = reinterpret_cast<const float*>(basePtr + gr.positionsOffset);
+                        const auto* idx = reinterpret_cast<const std::uint32_t*>(basePtr + gr.indicesOffset);
+                        RawMeshData raw;
+                        raw.pos.assign(pos, pos + static_cast<std::size_t>(gr.vertexCount) * 3U);
+                        raw.idx.assign(idx, idx + static_cast<std::size_t>(gr.triangleCount) * 3U);
+                        cachedRawMeshes.emplace(gr.contentHash, std::move(raw));
                     }
                 }
-                if (m == nullptr && (gr.vertexCount > 0 || gr.triangleCount > 0)) {
-                    m = scene->create_node<ccl::Mesh>();
-                    const auto* pos = reinterpret_cast<const float*>(basePtr + gr.positionsOffset);
-                    const auto* idx = reinterpret_cast<const std::uint32_t*>(basePtr + gr.indicesOffset);
-                    buildCreaseSplitCyclesMesh(m, pos, gr.vertexCount, idx, gr.triangleCount, fallbackShader);
-                    m->tag_update(scene, true);
-                    if (gr.contentHash != 0) {
-                        cachedMeshes.emplace(gr.contentHash, m);
-                    }
-                }
-                meshes.push_back(m);
             }
+            auto getOrCreateMeshForShader = [&](std::uint32_t meshIdx, ccl::Shader* targetSh, std::uint64_t shPtrHash) -> ccl::Mesh* {
+                if (meshIdx >= hdr.meshCount) return nullptr;
+                const MeshRecord& gr = meshRecs[meshIdx];
+                const std::uint64_t comboHash = (gr.contentHash != 0)
+                    ? fnv1a64Worker(&shPtrHash, sizeof(shPtrHash), gr.contentHash)
+                    : 0ULL;
+                if (comboHash != 0) {
+                    if (auto it = cachedMeshes.find(comboHash); it != cachedMeshes.end()) {
+                        return it->second;
+                    }
+                }
+                const float* pos = nullptr;
+                const std::uint32_t* idx = nullptr;
+                std::uint32_t vCount = gr.vertexCount;
+                std::uint32_t tCount = gr.triangleCount;
+                if (vCount > 0 && tCount > 0) {
+                    pos = reinterpret_cast<const float*>(basePtr + gr.positionsOffset);
+                    idx = reinterpret_cast<const std::uint32_t*>(basePtr + gr.indicesOffset);
+                } else if (gr.contentHash != 0) {
+                    if (auto it = cachedRawMeshes.find(gr.contentHash); it != cachedRawMeshes.end()) {
+                        pos = it->second.pos.data();
+                        idx = it->second.idx.data();
+                        vCount = static_cast<std::uint32_t>(it->second.pos.size() / 3U);
+                        tCount = static_cast<std::uint32_t>(it->second.idx.size() / 3U);
+                    }
+                }
+                if (pos == nullptr || idx == nullptr || vCount == 0 || tCount == 0) {
+                    return nullptr;
+                }
+                ccl::Mesh* m = scene->create_node<ccl::Mesh>();
+                buildCreaseSplitCyclesMesh(m, pos, vCount, idx, tCount, targetSh ? targetSh : fallbackShader);
+                m->tag_update(scene, true);
+                if (comboHash != 0) {
+                    cachedMeshes.emplace(comboHash, m);
+                }
+                return m;
+            };
 
             // Objects / Instances (reuse existing ccl::Object* slots across frames!)
             if (cachedInstanceObjects.size() > hdr.instanceCount) {
@@ -691,35 +775,186 @@ int main(int argc, char** argv) {
             }
             while (cachedInstanceObjects.size() < hdr.instanceCount) {
                 ccl::Object* obj = scene->create_node<ccl::Object>();
+                obj->set_shadow_terminator_shading_offset(0.05f);
+                obj->set_shadow_terminator_geometry_offset(0.0f);
                 cachedInstanceObjects.push_back(obj);
             }
+            bool anyGeometrySwapped = false;
             for (std::uint32_t ii = 0; ii < hdr.instanceCount; ++ii) {
                 const InstanceRecord& ir = instRecs[ii];
                 ccl::Object* obj = cachedInstanceObjects[ii];
-                if (ir.meshIdx >= meshes.size() || meshes[ir.meshIdx] == nullptr) continue;
-                ccl::Mesh* m = meshes[ir.meshIdx];
+                ccl::Shader* targetSh = (ir.materialIdx < shaders.size()) ? shaders[ir.materialIdx] : fallbackShader;
+                const std::uint64_t shPtrHash = (ir.materialIdx < shaderHashes.size()) ? shaderHashes[ir.materialIdx] : 0ULL;
+                ccl::Mesh* m = getOrCreateMeshForShader(ir.meshIdx, targetSh, shPtrHash);
+                if (m == nullptr) continue;
                 const ccl::Transform newTfm = toCyclesMatrix(ir.modelMatrixCols);
                 bool objChanged = false;
                 if (obj->get_geometry() != m) {
                     obj->set_geometry(m);
                     objChanged = true;
+                    anyGeometrySwapped = true;
                 }
                 if (std::memcmp(&obj->get_tfm(), &newTfm, sizeof(ccl::Transform)) != 0) {
                     obj->set_tfm(newTfm);
                     objChanged = true;
                 }
-                if (ir.materialIdx < shaders.size()) {
-                    ccl::Shader* targetSh = shaders[ir.materialIdx];
-                    if (m->get_used_shaders().empty() || m->get_used_shaders()[0] != targetSh) {
-                        ccl::array<ccl::Node*> used;
-                        used.push_back_slow(targetSh);
-                        m->set_used_shaders(used);
-                        m->tag_update(scene, false);
-                    }
-                }
                 if (objChanged) {
                     obj->tag_update(scene);
                 }
+            }
+            if (anyGeometrySwapped) {
+                scene->geometry_manager->tag_update(scene, ccl::GeometryManager::UPDATE_ALL);
+                scene->object_manager->tag_update(scene, ccl::ObjectManager::UPDATE_ALL);
+            }
+
+            // Volumes (OpenVDB / NVIDIA Flow 3D grids rendered with PrincipledVolumeNode)
+            static ccl::set<ccl::Geometry*> transientVolumes;
+            static ccl::set<ccl::Object*> transientVolumeObjects;
+            static ccl::set<ccl::Shader*> transientVolumeShaders;
+            if (!transientVolumeObjects.empty()) {
+                scene->delete_nodes(transientVolumeObjects);
+                transientVolumeObjects.clear();
+            }
+            if (!transientVolumes.empty()) {
+                scene->delete_nodes(transientVolumes);
+                transientVolumes.clear();
+            }
+            if (!transientVolumeShaders.empty()) {
+                scene->delete_nodes(transientVolumeShaders);
+                transientVolumeShaders.clear();
+            }
+            if (hdr.volumeCount > 0) {
+                std::vector<ccl::Shader*> volShaders;
+                volShaders.reserve(hdr.volumeMaterialCount);
+                for (std::uint32_t vmi = 0; vmi < hdr.volumeMaterialCount; ++vmi) {
+                    const VolumeMaterialRecord& vmr = volMatRecs[vmi];
+                    ccl::Shader* vsh = scene->create_node<ccl::Shader>();
+                    auto graph = std::make_unique<ccl::ShaderGraph>();
+                    auto* pv = graph->create_node<ccl::PrincipledVolumeNode>();
+                    pv->set_color(ccl::make_float3(vmr.scatteringColor[0], vmr.scatteringColor[1], vmr.scatteringColor[2]));
+                    pv->set_density(std::max(0.0f, vmr.densityScale));
+                    pv->set_anisotropy(std::clamp(vmr.anisotropy, -0.95f, 0.95f));
+                    pv->set_emission_strength(std::max(0.0f, vmr.emissionStrength));
+                    pv->set_emission_color(ccl::make_float3(vmr.emissionColor[0], vmr.emissionColor[1], vmr.emissionColor[2]));
+                    pv->set_blackbody_intensity(std::max(0.0f, vmr.blackbodyIntensity));
+                    pv->set_blackbody_tint(ccl::make_float3(vmr.blackbodyTint[0], vmr.blackbodyTint[1], vmr.blackbodyTint[2]));
+                    pv->set_temperature(std::max(0.0f, vmr.temperatureScale));
+                    pv->set_density_attribute(ccl::ustring("density"));
+                    pv->set_temperature_attribute(ccl::ustring("temperature"));
+                    ccl::ShaderNode* out = graph->output();
+                    graph->connect(pv->output("Volume"), out->input("Volume"));
+                    vsh->set_graph(std::move(graph));
+                    vsh->tag_update(scene);
+                    volShaders.push_back(vsh);
+                    transientVolumeShaders.insert(vsh);
+                }
+
+                for (std::uint32_t vi = 0; vi < hdr.volumeCount; ++vi) {
+                    const VolumeRecord& vr = volRecs[vi];
+                    if (vr.width == 0 || vr.height == 0 || vr.depth == 0) continue;
+                    ccl::Volume* vol = scene->create_node<ccl::Volume>();
+                    const ccl::Shader* vsh = (vr.volumeMaterialIdx < volShaders.size())
+                        ? volShaders[vr.volumeMaterialIdx]
+                        : fallbackShader;
+                    const float stepSz = (vr.volumeMaterialIdx < hdr.volumeMaterialCount)
+                        ? std::max(0.005f, volMatRecs[vr.volumeMaterialIdx].stepSize)
+                        : 0.05f;
+                    vol->set_step_size(stepSz);
+                    vol->set_object_space(true);
+                    ccl::array<ccl::Node*> usedShaders;
+                    usedShaders.push_back_slow(const_cast<ccl::Shader*>(vsh));
+                    vol->set_used_shaders(usedShaders);
+
+                    // Bounding box mesh in object space
+                    const float x0 = vr.boundsMin[0], y0 = vr.boundsMin[1], z0 = vr.boundsMin[2];
+                    const float x1 = vr.boundsMax[0], y1 = vr.boundsMax[1], z1 = vr.boundsMax[2];
+                    vol->resize_mesh(8, 12);
+                    ccl::packed_float3* verts = vol->get_position_for_write();
+                    verts[0] = ccl::make_float3(x0, y0, z0);
+                    verts[1] = ccl::make_float3(x1, y0, z0);
+                    verts[2] = ccl::make_float3(x1, y1, z0);
+                    verts[3] = ccl::make_float3(x0, y1, z0);
+                    verts[4] = ccl::make_float3(x0, y0, z1);
+                    verts[5] = ccl::make_float3(x1, y0, z1);
+                    verts[6] = ccl::make_float3(x1, y1, z1);
+                    verts[7] = ccl::make_float3(x0, y1, z1);
+                    const int boxTris[12][3] = {
+                        {0,2,1},{0,3,2}, {4,5,6},{4,6,7},
+                        {0,1,5},{0,5,4}, {2,3,7},{2,7,6},
+                        {0,4,7},{0,7,3}, {1,2,6},{1,6,5}
+                    };
+                    ccl::array<int> tris(12 * 3);
+                    ccl::array<int> shaderIdx(12);
+                    ccl::array<bool> smooth(12);
+                    for (int t = 0; t < 12; ++t) {
+                        tris[t * 3 + 0] = boxTris[t][0];
+                        tris[t * 3 + 1] = boxTris[t][1];
+                        tris[t * 3 + 2] = boxTris[t][2];
+                        shaderIdx[t] = 0;
+                        smooth[t] = false;
+                    }
+                    vol->set_triangles(tris);
+                    vol->set_shader(shaderIdx);
+                    vol->set_smooth(smooth);
+
+                    const ccl::Transform voxTfm = ccl::transform_inverse(
+                        ccl::transform_translate(ccl::make_float3(x0, y0, z0)) *
+                        ccl::transform_scale(std::max(1e-4f, x1 - x0), std::max(1e-4f, y1 - y0), std::max(1e-4f, z1 - z0)));
+                    auto transposeZyxToXyz = [&](const float* srcZyx) {
+                        const std::size_t n = static_cast<std::size_t>(vr.width) * vr.height * vr.depth;
+                        std::vector<float> xyz(n);
+                        for (std::uint32_t x = 0; x < vr.width; ++x) {
+                            for (std::uint32_t y = 0; y < vr.height; ++y) {
+                                for (std::uint32_t z = 0; z < vr.depth; ++z) {
+                                    const std::size_t srcIdx = (static_cast<std::size_t>(z) * vr.height + y) * vr.width + x;
+                                    const std::size_t dstIdx = (static_cast<std::size_t>(x) * vr.height + y) * vr.depth + z;
+                                    xyz[dstIdx] = srcZyx[srcIdx];
+                                }
+                            }
+                        }
+                        return xyz;
+                    };
+
+                    ccl::ImageParams voxParams;
+                    voxParams.extension = ccl::EXTENSION_CLIP;
+                    {
+                        auto dXyz = transposeZyxToXyz(reinterpret_cast<const float*>(basePtr + vr.densityOffset));
+                        auto dLoader = std::make_unique<DenseVdbLoader>(
+                            vr.width, vr.height, vr.depth,
+                            dXyz.data(),
+                            voxTfm, "density");
+                        ccl::Attribute* attr = vol->attributes.add(ccl::ATTR_STD_VOLUME_DENSITY);
+                        attr->data_voxel_for_write() = scene->image_manager->add_image(std::move(dLoader), voxParams);
+                    }
+                    if (vr.hasTemperature) {
+                        auto tXyz = transposeZyxToXyz(reinterpret_cast<const float*>(basePtr + vr.temperatureOffset));
+                        auto tLoader = std::make_unique<DenseVdbLoader>(
+                            vr.width, vr.height, vr.depth,
+                            tXyz.data(),
+                            voxTfm, "temperature");
+                        ccl::Attribute* attr = vol->attributes.add(ccl::ATTR_STD_VOLUME_TEMPERATURE);
+                        attr->data_voxel_for_write() = scene->image_manager->add_image(std::move(tLoader), voxParams);
+                    }
+                    if (vr.hasFlame) {
+                        auto fXyz = transposeZyxToXyz(reinterpret_cast<const float*>(basePtr + vr.flameOffset));
+                        auto fLoader = std::make_unique<DenseVdbLoader>(
+                            vr.width, vr.height, vr.depth,
+                            fXyz.data(),
+                            voxTfm, "flame");
+                        ccl::Attribute* attr = vol->attributes.add(ccl::ATTR_STD_VOLUME_FLAME);
+                        attr->data_voxel_for_write() = scene->image_manager->add_image(std::move(fLoader), voxParams);
+                    }
+                    vol->tag_update(scene, true);
+                    transientVolumes.insert(vol);
+
+                    ccl::Object* vObj = scene->create_node<ccl::Object>();
+                    vObj->set_geometry(vol);
+                    vObj->set_tfm(toCyclesMatrix(vr.modelMatrixCols));
+                    vObj->tag_update(scene);
+                    transientVolumeObjects.insert(vObj);
+                }
+                scene->geometry_manager->tag_update(scene, ccl::GeometryManager::UPDATE_ALL);
+                scene->object_manager->tag_update(scene, ccl::ObjectManager::UPDATE_ALL);
             }
 
             // Lights (cached by lightRecs content hash)

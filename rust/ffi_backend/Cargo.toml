@@ -9,6 +9,8 @@ license = "UNLICENSED"
 crate-type = ["staticlib"]
 
 [dependencies]
+bincode = "1.3.3"
+serde = { version = "1.0", features = ["derive"] }
 usvg = "0.50.0"
 typst = "0.15.1"
 typst-layout = "0.15.1"

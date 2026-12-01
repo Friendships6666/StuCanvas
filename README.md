@@ -23,7 +23,7 @@ StuCanvas-Reborn 是一个面向 **NVIDIA Linux** 平台的 **C++23 模块化（
   * C++23 Modules 编译器：Clang（推荐）或 GCC
   * 构建工具：CMake >= 4.0、Ninja、mold 链接器、Python 3
   * Rust 工具链：`cargo` / `rustc`（用于构建 `rust/ffi_backend`）
-* **系统依赖库**：oneTBB 2023.2.0、OpenCASCADE 7.9.3、CGAL 6.2.1、Manifold 3.4.1、SDL3、FFmpeg（`libavformat`/`libavcodec`/`libavutil`）、Vulkan Loader、Fontconfig、FreeType、ICU、HarfBuzz、libpng、libjpeg、libwebp、zlib、expat、OpenSSL
+* **系统依赖库**：oneTBB 2023.2.0、OpenCASCADE 7.9.3、CGAL 6.2.1、Manifold 3.4.1、SDL3、cpptrace、FFmpeg（`libavformat`/`libavcodec`/`libavutil`）、Vulkan Loader、Fontconfig、FreeType、ICU、HarfBuzz、libpng、libjpeg、libwebp、zlib、expat、OpenSSL
 * **离线构建第三方依赖**（由构建脚本自动拉取与编译）：Vulkan-Headers、VMA、stb、Jolt Physics、Box2D、Slang、`optix-dev`（仅编译期）、Skia、Filament、Cycles
 
 ---

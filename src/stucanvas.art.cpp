@@ -5,9 +5,11 @@ module;
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 module stucanvas.art;
@@ -30,6 +32,14 @@ std::array<std::uint8_t, 4> colorFloatToByte(const std::array<float, 4>& c) noex
 struct ArtStore::Impl {
     std::vector<TextureAsset> textures;
     std::vector<MaterialNode> materials;
+    std::vector<FilamentMaterialNode> filamentMaterials;
+    std::vector<CyclesMaterialNode> cyclesMaterials;
+    std::vector<MaterialNode> cyclesMaterialViews;
+    std::vector<LuisaMaterialNode> luisaMaterials;
+    std::vector<MaterialNode> luisaMaterialViews;
+    std::vector<VolumeMaterialNode> volumeMaterials;
+    std::vector<VectorArtNode> vectorArts;
+    std::vector<CustomShaderArtNode> customShaderArts;
     std::vector<LightNode> lights;
     EnvironmentNode environment{};
     std::unordered_map<std::uint32_t, std::uint32_t> geometryBindings;
@@ -315,8 +325,54 @@ std::uint32_t ArtStore::addMaterial(MaterialNode material) {
         throw std::runtime_error("ArtStore::addMaterial: null store");
     }
     material.id = static_cast<std::uint32_t>(impl_->materials.size() + 1U);
+    impl_->filamentMaterials.push_back(FilamentMaterialNode::fromMaterialNode(material));
     impl_->materials.push_back(std::move(material));
     return impl_->materials.back().id;
+}
+
+std::uint32_t ArtStore::addFilamentMaterial(FilamentMaterialNode material) {
+    if (impl_ == nullptr) {
+        throw std::runtime_error("ArtStore::addFilamentMaterial: null store");
+    }
+    material.id = static_cast<std::uint32_t>(impl_->materials.size() + 1U);
+    impl_->materials.push_back(material.toMaterialNode());
+    impl_->filamentMaterials.push_back(std::move(material));
+    return impl_->materials.back().id;
+}
+
+std::uint32_t ArtStore::addCyclesMaterial(CyclesMaterialNode material) {
+    if (impl_ == nullptr) {
+        throw std::runtime_error("ArtStore::addCyclesMaterial: null store");
+    }
+    const std::uint32_t idx = static_cast<std::uint32_t>(impl_->cyclesMaterials.size() + 1U);
+    const std::uint32_t taggedId = kCyclesArtIdTag | idx;
+    material.id = taggedId;
+    impl_->cyclesMaterialViews.push_back(material.toMaterialNode());
+    impl_->cyclesMaterials.push_back(std::move(material));
+    return taggedId;
+}
+
+std::uint32_t ArtStore::addLuisaMaterial(LuisaMaterialNode material) {
+    if (impl_ == nullptr) {
+        throw std::runtime_error("ArtStore::addLuisaMaterial: null store");
+    }
+    const std::uint32_t idx = static_cast<std::uint32_t>(impl_->luisaMaterials.size() + 1U);
+    const std::uint32_t taggedId = kLuisaArtIdTag | idx;
+    material.id = taggedId;
+    impl_->luisaMaterialViews.push_back(material.toMaterialNode());
+    impl_->luisaMaterials.push_back(std::move(material));
+    return taggedId;
+}
+
+std::uint32_t ArtStore::addVolumeMaterial(VolumeMaterialNode material) {
+    if (impl_ == nullptr) {
+        throw std::runtime_error("ArtStore::addVolumeMaterial: null store");
+    }
+    const std::uint32_t idx = static_cast<std::uint32_t>(impl_->volumeMaterials.size() + 1U);
+    const std::uint32_t taggedId = kVolumeArtIdTag | idx;
+    material.id = taggedId;
+    impl_->volumeMaterials.push_back(std::move(material));
+    return taggedId;
 }
 
 std::uint32_t ArtStore::addLight(LightNode light) {
@@ -369,10 +425,69 @@ const TextureAsset* ArtStore::findTexture(std::uint32_t id) const noexcept {
 }
 
 const MaterialNode* ArtStore::findMaterial(std::uint32_t id) const noexcept {
-    if (impl_ == nullptr || id == 0 || id > impl_->materials.size()) {
+    if (impl_ == nullptr || id == 0) {
+        return nullptr;
+    }
+    if ((id & kCyclesArtIdTag) != 0) {
+        const std::uint32_t idx = id & ~kCyclesArtIdTag;
+        if (idx == 0 || idx > impl_->cyclesMaterialViews.size()) {
+            return nullptr;
+        }
+        return &impl_->cyclesMaterialViews[idx - 1U];
+    }
+    if ((id & kLuisaArtIdTag) != 0) {
+        const std::uint32_t idx = id & ~kLuisaArtIdTag;
+        if (idx == 0 || idx > impl_->luisaMaterialViews.size()) {
+            return nullptr;
+        }
+        return &impl_->luisaMaterialViews[idx - 1U];
+    }
+    if ((id & (kVectorArtIdTag | kCustomShaderArtIdTag)) != 0 || id > impl_->materials.size()) {
         return nullptr;
     }
     return &impl_->materials[id - 1U];
+}
+
+const FilamentMaterialNode* ArtStore::findFilamentMaterial(std::uint32_t id) const noexcept {
+    if (impl_ == nullptr || id == 0 ||
+        (id & (kVectorArtIdTag | kCustomShaderArtIdTag | kCyclesArtIdTag | kLuisaArtIdTag)) != 0 ||
+        id > impl_->filamentMaterials.size()) {
+        return nullptr;
+    }
+    return &impl_->filamentMaterials[id - 1U];
+}
+
+const CyclesMaterialNode* ArtStore::findCyclesMaterial(std::uint32_t id) const noexcept {
+    if (impl_ == nullptr || (id & kCyclesArtIdTag) == 0) {
+        return nullptr;
+    }
+    const std::uint32_t idx = id & ~kCyclesArtIdTag;
+    if (idx == 0 || idx > impl_->cyclesMaterials.size()) {
+        return nullptr;
+    }
+    return &impl_->cyclesMaterials[idx - 1U];
+}
+
+const LuisaMaterialNode* ArtStore::findLuisaMaterial(std::uint32_t id) const noexcept {
+    if (impl_ == nullptr || (id & kLuisaArtIdTag) == 0) {
+        return nullptr;
+    }
+    const std::uint32_t idx = id & ~kLuisaArtIdTag;
+    if (idx == 0 || idx > impl_->luisaMaterials.size()) {
+        return nullptr;
+    }
+    return &impl_->luisaMaterials[idx - 1U];
+}
+
+const VolumeMaterialNode* ArtStore::findVolumeMaterial(std::uint32_t id) const noexcept {
+    if (impl_ == nullptr || (id & kVolumeArtIdTag) == 0) {
+        return nullptr;
+    }
+    const std::uint32_t idx = id & ~kVolumeArtIdTag;
+    if (idx == 0 || idx > impl_->volumeMaterials.size()) {
+        return nullptr;
+    }
+    return &impl_->volumeMaterials[idx - 1U];
 }
 
 const std::vector<LightNode>& ArtStore::lights() const noexcept {
@@ -470,6 +585,103 @@ MaterialNode makeCeramic(std::array<float, 4> baseColor) {
     m.clearCoatRoughness = 0.03f;
     m.reflectance = 0.6f;
     return m;
+}
+
+std::uint32_t ArtStore::addVectorArt(VectorArtNode vectorArt) {
+    impl_->vectorArts.push_back(std::move(vectorArt));
+    return kVectorArtIdTag | static_cast<std::uint32_t>(impl_->vectorArts.size());
+}
+
+std::uint32_t ArtStore::addCustomShaderArt(CustomShaderArtNode customArt) {
+    impl_->customShaderArts.push_back(std::move(customArt));
+    return kCustomShaderArtIdTag | static_cast<std::uint32_t>(impl_->customShaderArts.size());
+}
+
+std::uint32_t ArtStore::addArt(ArtPayload payload) {
+    return std::visit(
+        [this](auto&& node) -> std::uint32_t {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, FilamentMaterialNode>) {
+                return addFilamentMaterial(std::forward<decltype(node)>(node));
+            } else if constexpr (std::is_same_v<T, CyclesMaterialNode>) {
+                return addCyclesMaterial(std::forward<decltype(node)>(node));
+            } else if constexpr (std::is_same_v<T, LuisaMaterialNode>) {
+                return addLuisaMaterial(std::forward<decltype(node)>(node));
+            } else if constexpr (std::is_same_v<T, VolumeMaterialNode>) {
+                return addVolumeMaterial(std::forward<decltype(node)>(node));
+            } else if constexpr (std::is_same_v<T, VectorArtNode>) {
+                return addVectorArt(std::forward<decltype(node)>(node));
+            } else {
+                return addCustomShaderArt(std::forward<decltype(node)>(node));
+            }
+        },
+        std::move(payload));
+}
+
+const VectorArtNode* ArtStore::findVectorArt(std::uint32_t id) const noexcept {
+    if ((id & kVectorArtIdTag) == 0) {
+        return nullptr;
+    }
+    const std::uint32_t idx = id & ~kVectorArtIdTag;
+    if (idx == 0 || idx > impl_->vectorArts.size()) {
+        return nullptr;
+    }
+    return &impl_->vectorArts[idx - 1U];
+}
+
+const CustomShaderArtNode* ArtStore::findCustomShaderArt(std::uint32_t id) const noexcept {
+    if ((id & kCustomShaderArtIdTag) == 0) {
+        return nullptr;
+    }
+    const std::uint32_t idx = id & ~kCustomShaderArtIdTag;
+    if (idx == 0 || idx > impl_->customShaderArts.size()) {
+        return nullptr;
+    }
+    return &impl_->customShaderArts[idx - 1U];
+}
+
+std::optional<ArtPayload> ArtStore::findArt(std::uint32_t id) const {
+    if (id == 0) {
+        return std::nullopt;
+    }
+    if ((id & kVectorArtIdTag) != 0) {
+        if (const auto* va = findVectorArt(id); va != nullptr) {
+            return ArtPayload{*va};
+        }
+        return std::nullopt;
+    }
+    if ((id & kCustomShaderArtIdTag) != 0) {
+        if (const auto* ca = findCustomShaderArt(id); ca != nullptr) {
+            return ArtPayload{*ca};
+        }
+        return std::nullopt;
+    }
+    if ((id & kCyclesArtIdTag) != 0) {
+        if (const auto* cm = findCyclesMaterial(id); cm != nullptr) {
+            return ArtPayload{*cm};
+        }
+        return std::nullopt;
+    }
+    if ((id & kLuisaArtIdTag) != 0) {
+        if (const auto* lm = findLuisaMaterial(id); lm != nullptr) {
+            return ArtPayload{*lm};
+        }
+        return std::nullopt;
+    }
+    if ((id & kVolumeArtIdTag) != 0) {
+        if (const auto* vm = findVolumeMaterial(id); vm != nullptr) {
+            return ArtPayload{*vm};
+        }
+        return std::nullopt;
+    }
+    if (const auto* fm = findFilamentMaterial(id); fm != nullptr) {
+        return ArtPayload{*fm};
+    }
+    return std::nullopt;
+}
+
+std::size_t ArtStore::vectorArtCount() const noexcept {
+    return impl_->vectorArts.size();
 }
 
 void applyThreePointStudioLighting(ArtStore& store) {

@@ -6,17 +6,30 @@
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
+#include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/SoftBody/SoftBodyCreationSettings.h>
+#include <Jolt/Physics/SoftBody/SoftBodyMotionProperties.h>
+#include <Jolt/Physics/SoftBody/SoftBodySharedSettings.h>
 #include <Jolt/RegisterTypes.h>
 
 #include <box2d/box2d.h>
 
+#include <ipc/ipc.hpp>
+
+#include <NvFlowLoader.h>
+#include <nanovdb/NanoVDB.h>
+
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -130,6 +143,10 @@ struct JoltWorldBackend::Impl {
     JPH::PhysicsSystem physicsSystem{};
     std::vector<JPH::BodyID> bodyIds{};
     std::vector<ScBodyState3D> cachedStates{};
+    std::vector<JPH::BodyID> softBodyIds{};
+    std::vector<std::vector<std::uint32_t>> softBodyIndices{};
+    std::vector<std::vector<double>> softBodyVertexPositions{};
+    std::vector<ScSoftBodyState3D> cachedSoftBodyStates{};
     std::uint64_t stepCount{0};
     bool dirtyOptimize{true};
 
@@ -168,6 +185,39 @@ struct JoltWorldBackend::Impl {
             st.angularVelocity[1] = angVel.GetY();
             st.angularVelocity[2] = angVel.GetZ();
             st.sleeping = !bi.IsActive(bid);
+        }
+
+        cachedSoftBodyStates.resize(softBodyIds.size());
+        const auto& lockIf = physicsSystem.GetBodyLockInterfaceNoLock();
+        for (std::size_t i = 0; i < softBodyIds.size(); ++i) {
+            const JPH::BodyID bid = softBodyIds[i];
+            ScSoftBodyState3D& sst = cachedSoftBodyStates[i];
+            sst.id = static_cast<std::uint32_t>(i + 1U);
+            sst.indices = softBodyIndices[i].data();
+            sst.triangleCount = softBodyIndices[i].size() / 3U;
+
+            JPH::BodyLockRead lock(lockIf, bid);
+            if (!lock.Succeeded()) continue;
+            const JPH::Body& body = lock.GetBody();
+            const JPH::RMat44 comTransform = body.GetCenterOfMassTransform();
+            const JPH::RVec3 pos = body.GetPosition();
+            sst.position[0] = pos.GetX();
+            sst.position[1] = pos.GetY();
+            sst.position[2] = pos.GetZ();
+            sst.sleeping = !body.IsActive();
+
+            const auto* mp = static_cast<const JPH::SoftBodyMotionProperties*>(body.GetMotionProperties());
+            const auto& verts = mp->GetVertices();
+            auto& outPos = softBodyVertexPositions[i];
+            outPos.resize(verts.size() * 3U);
+            for (std::size_t vi = 0; vi < verts.size(); ++vi) {
+                const JPH::RVec3 wp = comTransform * verts[vi].mPosition;
+                outPos[vi * 3U + 0U] = wp.GetX();
+                outPos[vi * 3U + 1U] = wp.GetY();
+                outPos[vi * 3U + 2U] = wp.GetZ();
+            }
+            sst.vertexPositions = outPos.data();
+            sst.vertexCount = verts.size();
         }
     }
 };
@@ -226,6 +276,74 @@ std::uint32_t JoltWorldBackend::addBody(const ScBody3DDesc& desc) {
             static_cast<float>(std::max(0.001, desc.halfHeight)),
             static_cast<float>(std::max(0.001, desc.radius)));
         break;
+    case 4: { // ConvexHull
+        if (desc.meshPositions == nullptr || desc.meshVertexCount < 4U) {
+            throw std::invalid_argument("JoltWorldBackend::addBody: ConvexHull requires >= 4 vertices");
+        }
+        JPH::Array<JPH::Vec3> pts;
+        pts.reserve(desc.meshVertexCount);
+        for (std::size_t i = 0; i < desc.meshVertexCount; ++i) {
+            pts.emplace_back(
+                static_cast<float>(desc.meshPositions[i * 3U + 0U] * desc.meshScale[0]),
+                static_cast<float>(desc.meshPositions[i * 3U + 1U] * desc.meshScale[1]),
+                static_cast<float>(desc.meshPositions[i * 3U + 2U] * desc.meshScale[2]));
+        }
+        JPH::ConvexHullShapeSettings hullSettings(
+            pts, static_cast<float>(std::max(0.001, desc.convexRadius)));
+        const auto res = hullSettings.Create();
+        if (res.HasError()) {
+            throw std::runtime_error(std::string("JoltWorldBackend::addBody(ConvexHull): ") + res.GetError().c_str());
+        }
+        shape = res.Get();
+        break;
+    }
+    case 5: { // TriangleMesh (Static)
+        if (desc.motionType != 0) {
+            throw std::invalid_argument(
+                "JoltWorldBackend::addBody: TriangleMesh requires MotionType::Static (use ConvexHull for Dynamic/Kinematic)");
+        }
+        if (desc.meshPositions == nullptr || desc.meshVertexCount < 3U ||
+            desc.meshIndices == nullptr || desc.meshTriangleCount < 1U) {
+            throw std::invalid_argument("JoltWorldBackend::addBody: TriangleMesh requires valid vertices and indices");
+        }
+        JPH::TriangleList tris;
+        tris.reserve(desc.meshTriangleCount);
+        for (std::size_t t = 0; t < desc.meshTriangleCount; ++t) {
+            const std::uint32_t i0 = desc.meshIndices[t * 3U + 0U];
+            const std::uint32_t i1 = desc.meshIndices[t * 3U + 1U];
+            const std::uint32_t i2 = desc.meshIndices[t * 3U + 2U];
+            if (i0 >= desc.meshVertexCount || i1 >= desc.meshVertexCount || i2 >= desc.meshVertexCount) {
+                throw std::out_of_range("JoltWorldBackend::addBody(TriangleMesh): triangle index out of range");
+            }
+            const JPH::Float3 v0(
+                static_cast<float>(desc.meshPositions[i0 * 3U + 0U] * desc.meshScale[0]),
+                static_cast<float>(desc.meshPositions[i0 * 3U + 1U] * desc.meshScale[1]),
+                static_cast<float>(desc.meshPositions[i0 * 3U + 2U] * desc.meshScale[2]));
+            const JPH::Float3 v1(
+                static_cast<float>(desc.meshPositions[i1 * 3U + 0U] * desc.meshScale[0]),
+                static_cast<float>(desc.meshPositions[i1 * 3U + 1U] * desc.meshScale[1]),
+                static_cast<float>(desc.meshPositions[i1 * 3U + 2U] * desc.meshScale[2]));
+            const JPH::Float3 v2(
+                static_cast<float>(desc.meshPositions[i2 * 3U + 0U] * desc.meshScale[0]),
+                static_cast<float>(desc.meshPositions[i2 * 3U + 1U] * desc.meshScale[1]),
+                static_cast<float>(desc.meshPositions[i2 * 3U + 2U] * desc.meshScale[2]));
+            const JPH::Vec3 e1(v1.x - v0.x, v1.y - v0.y, v1.z - v0.z);
+            const JPH::Vec3 e2(v2.x - v0.x, v2.y - v0.y, v2.z - v0.z);
+            if (e1.Cross(e2).LengthSq() > 1e-12f) {
+                tris.emplace_back(v0, v1, v2);
+            }
+        }
+        if (tris.empty()) {
+            throw std::invalid_argument("JoltWorldBackend::addBody(TriangleMesh): all triangles were degenerate");
+        }
+        JPH::MeshShapeSettings meshSettings(std::move(tris));
+        const auto res = meshSettings.Create();
+        if (res.HasError()) {
+            throw std::runtime_error(std::string("JoltWorldBackend::addBody(TriangleMesh): ") + res.GetError().c_str());
+        }
+        shape = res.Get();
+        break;
+    }
     case 0:
     default:
         shape = new JPH::BoxShape(JPH::Vec3(
@@ -280,6 +398,88 @@ std::uint32_t JoltWorldBackend::addBody(const ScBody3DDesc& desc) {
     return static_cast<std::uint32_t>(impl_->bodyIds.size());
 }
 
+std::uint32_t JoltWorldBackend::addSoftBody(const ScSoftBody3DDesc& desc) {
+    if (desc.meshPositions == nullptr || desc.meshVertexCount < 3U ||
+        desc.meshIndices == nullptr || desc.meshTriangleCount < 1U) {
+        throw std::invalid_argument("JoltWorldBackend::addSoftBody: requires valid mesh vertices and triangles");
+    }
+    if (desc.vertexInvMasses != nullptr && desc.vertexInvMassCount != desc.meshVertexCount) {
+        throw std::invalid_argument("JoltWorldBackend::addSoftBody: vertexInvMasses count mismatch");
+    }
+
+    JPH::Ref<JPH::SoftBodySharedSettings> shared = new JPH::SoftBodySharedSettings();
+    shared->mVertices.resize(desc.meshVertexCount);
+    for (std::size_t i = 0; i < desc.meshVertexCount; ++i) {
+        JPH::SoftBodySharedSettings::Vertex v;
+        v.mPosition = JPH::Float3(
+            static_cast<float>(desc.meshPositions[i * 3U + 0U]),
+            static_cast<float>(desc.meshPositions[i * 3U + 1U]),
+            static_cast<float>(desc.meshPositions[i * 3U + 2U]));
+        v.mVelocity = JPH::Float3(0.0f, 0.0f, 0.0f);
+        v.mInvMass = (desc.vertexInvMasses != nullptr)
+            ? static_cast<float>(std::max(0.0, desc.vertexInvMasses[i]))
+            : 1.0f;
+        shared->mVertices[i] = v;
+    }
+
+    shared->mFaces.reserve(desc.meshTriangleCount);
+    std::vector<std::uint32_t> indicesCopy(desc.meshIndices, desc.meshIndices + desc.meshTriangleCount * 3U);
+    for (std::size_t t = 0; t < desc.meshTriangleCount; ++t) {
+        const std::uint32_t i0 = indicesCopy[t * 3U + 0U];
+        const std::uint32_t i1 = indicesCopy[t * 3U + 1U];
+        const std::uint32_t i2 = indicesCopy[t * 3U + 2U];
+        if (i0 >= desc.meshVertexCount || i1 >= desc.meshVertexCount || i2 >= desc.meshVertexCount) {
+            throw std::out_of_range("JoltWorldBackend::addSoftBody: triangle index out of range");
+        }
+        JPH::SoftBodySharedSettings::Face f;
+        f.mVertex[0] = i0;
+        f.mVertex[1] = i1;
+        f.mVertex[2] = i2;
+        f.mMaterialIndex = 0;
+        shared->mFaces.push_back(f);
+    }
+
+    const float comp = static_cast<float>(std::max(0.0, desc.compliance));
+    const float bendComp = static_cast<float>(std::max(0.0, desc.bendCompliance));
+    const JPH::SoftBodySharedSettings::VertexAttributes vAttr(comp, comp, bendComp);
+    shared->CreateConstraints(&vAttr, 1U, JPH::SoftBodySharedSettings::EBendType::Dihedral);
+    shared->Optimize();
+
+    JPH::Quat q(
+        static_cast<float>(desc.rotationQuat[0]),
+        static_cast<float>(desc.rotationQuat[1]),
+        static_cast<float>(desc.rotationQuat[2]),
+        static_cast<float>(desc.rotationQuat[3]));
+    q = (q.LengthSq() < 1e-8f) ? JPH::Quat::sIdentity() : q.Normalized();
+
+    JPH::SoftBodyCreationSettings sbcs(
+        shared,
+        JPH::RVec3(desc.position[0], desc.position[1], desc.position[2]),
+        q,
+        Layers::MOVING);
+    sbcs.mNumIterations = std::max<std::uint32_t>(1U, desc.numIterations);
+    sbcs.mLinearDamping = static_cast<float>(std::max(0.0, desc.linearDamping));
+    sbcs.mRestitution = static_cast<float>(std::clamp(desc.restitution, 0.0, 1.0));
+    sbcs.mFriction = static_cast<float>(std::clamp(desc.friction, 0.0, 2.0));
+    sbcs.mPressure = static_cast<float>(std::max(0.0, desc.pressure));
+    sbcs.mGravityFactor = static_cast<float>(desc.gravityFactor);
+    sbcs.mVertexRadius = static_cast<float>(std::max(0.0, desc.vertexRadius));
+    sbcs.mFacesDoubleSided = desc.facesDoubleSided;
+
+    auto& bi = impl_->physicsSystem.GetBodyInterface();
+    const JPH::BodyID bid = bi.CreateAndAddSoftBody(sbcs, JPH::EActivation::Activate);
+    if (bid.IsInvalid()) {
+        throw std::runtime_error("JoltWorldBackend::addSoftBody: body limit exceeded");
+    }
+
+    impl_->softBodyIds.push_back(bid);
+    impl_->softBodyIndices.push_back(std::move(indicesCopy));
+    impl_->softBodyVertexPositions.emplace_back(desc.meshVertexCount * 3U, 0.0);
+    impl_->dirtyOptimize = true;
+    impl_->syncStates();
+    return static_cast<std::uint32_t>(impl_->softBodyIds.size());
+}
+
 void JoltWorldBackend::setVelocity(std::uint32_t bodyId, const double* linear, const double* angular) {
     if (bodyId == 0 || bodyId > impl_->bodyIds.size()) {
         throw std::out_of_range("PhysicsWorld3D::setVelocity: invalid body id");
@@ -332,6 +532,14 @@ const ScBodyState3D* JoltWorldBackend::statesData() const noexcept {
 
 std::uint32_t JoltWorldBackend::bodyCount() const noexcept {
     return static_cast<std::uint32_t>(impl_->bodyIds.size());
+}
+
+const ScSoftBodyState3D* JoltWorldBackend::softBodyStatesData() const noexcept {
+    return impl_->cachedSoftBodyStates.data();
+}
+
+std::uint32_t JoltWorldBackend::softBodyCount() const noexcept {
+    return static_cast<std::uint32_t>(impl_->softBodyIds.size());
 }
 
 std::uint64_t JoltWorldBackend::stepCount() const noexcept {
@@ -494,6 +702,451 @@ std::uint32_t Box2dWorldBackend::bodyCount() const noexcept {
 
 std::uint64_t Box2dWorldBackend::stepCount() const noexcept {
     return impl_->stepCount;
+}
+
+bool scIpcIsStepCollisionFree(const double* verticesT0,
+                              const double* verticesT1,
+                              std::size_t vertexCount,
+                              const std::uint32_t* triangleIndices,
+                              std::size_t triangleCount,
+                              double minDistance) {
+    if (verticesT0 == nullptr || verticesT1 == nullptr || triangleIndices == nullptr ||
+        vertexCount < 3U || triangleCount < 1U) {
+        return true;
+    }
+    Eigen::MatrixXd V0(static_cast<Eigen::Index>(vertexCount), 3);
+    Eigen::MatrixXd V1(static_cast<Eigen::Index>(vertexCount), 3);
+    for (std::size_t i = 0; i < vertexCount; ++i) {
+        const auto row = static_cast<Eigen::Index>(i);
+        V0(row, 0) = verticesT0[i * 3U + 0U];
+        V0(row, 1) = verticesT0[i * 3U + 1U];
+        V0(row, 2) = verticesT0[i * 3U + 2U];
+        V1(row, 0) = verticesT1[i * 3U + 0U];
+        V1(row, 1) = verticesT1[i * 3U + 1U];
+        V1(row, 2) = verticesT1[i * 3U + 2U];
+    }
+    Eigen::MatrixXi F(static_cast<Eigen::Index>(triangleCount), 3);
+    for (std::size_t t = 0; t < triangleCount; ++t) {
+        const auto row = static_cast<Eigen::Index>(t);
+        F(row, 0) = static_cast<int>(triangleIndices[t * 3U + 0U]);
+        F(row, 1) = static_cast<int>(triangleIndices[t * 3U + 1U]);
+        F(row, 2) = static_cast<int>(triangleIndices[t * 3U + 2U]);
+    }
+    Eigen::MatrixXi E(static_cast<Eigen::Index>(triangleCount) * 3, 2);
+    for (std::size_t t = 0; t < triangleCount; ++t) {
+        const auto r = static_cast<Eigen::Index>(t);
+        E(r * 3 + 0, 0) = F(r, 0); E(r * 3 + 0, 1) = F(r, 1);
+        E(r * 3 + 1, 0) = F(r, 1); E(r * 3 + 1, 1) = F(r, 2);
+        E(r * 3 + 2, 0) = F(r, 2); E(r * 3 + 2, 1) = F(r, 0);
+    }
+    const ipc::CollisionMesh mesh(V0, E, F);
+    return ipc::is_step_collision_free(mesh, V0, V1, minDistance);
+}
+
+// ============================================================================
+// NVIDIA Flow 2 Backend
+// ============================================================================
+
+namespace {
+void nvFlowPrintError(const char* str, void* /*userdata*/) {
+    if (str && str[0] != '\0') {
+        // Keep stderr clean on expected probe fallback; errors throw std::runtime_error if fatal
+    }
+}
+void nvFlowLogPrint(NvFlowLogLevel /*level*/, const char* /*format*/, ...) {}
+} // namespace
+
+struct NvFlowWorldBackend::Impl {
+    ScFluidWorld3DConfig cfg{};
+    NvFlowLoader loader{};
+    NvFlowDeviceManager* deviceManager{nullptr};
+    NvFlowDevice* device{nullptr};
+    NvFlowDeviceQueue* deviceQueue{nullptr};
+    NvFlowContextInterface contextInterface{};
+    NvFlowGrid* grid{nullptr};
+    NvFlowGridParamsNamed* gridParamsNamed{nullptr};
+    bool gpuBackend{false};
+
+    double simTime{0.0};
+    NvFlowUint64 version{1ULL};
+
+    std::vector<NvFlowGridEmitterSphereParams> sphereEmitters;
+    std::vector<NvFlowGridEmitterBoxParams> boxEmitters;
+
+    // Latest NanoVDB readback snapshots (raw NanoVDB bytes)
+    std::vector<std::uint8_t> smokeNanoVdb;
+    std::vector<std::uint8_t> temperatureNanoVdb;
+    std::vector<std::uint8_t> burnNanoVdb;
+    std::vector<std::uint8_t> fuelNanoVdb;
+
+    // Scratch buffers returned by readbackVoxelGrid()
+    mutable std::vector<float> denseSmoke;
+    mutable std::vector<float> denseTemperature;
+    mutable std::vector<float> denseBurn;
+    mutable std::vector<float> denseFuel;
+
+    ~Impl() {
+        if (gridParamsNamed && loader.gridParamsInterface.destroyGridParamsNamed) {
+            loader.gridParamsInterface.destroyGridParamsNamed(gridParamsNamed);
+            gridParamsNamed = nullptr;
+        }
+        if (grid && deviceQueue && loader.gridInterface.destroyGrid && loader.deviceInterface.getContext) {
+            NvFlowContext* ctx = loader.deviceInterface.getContext(deviceQueue);
+            loader.gridInterface.destroyGrid(ctx, grid);
+            grid = nullptr;
+        }
+        if (device && deviceManager && loader.deviceInterface.destroyDevice) {
+            if (deviceQueue && loader.deviceInterface.waitIdle) {
+                loader.deviceInterface.waitIdle(deviceQueue);
+            }
+            loader.deviceInterface.destroyDevice(deviceManager, device);
+            device = nullptr;
+        }
+        if (deviceManager && loader.deviceInterface.destroyDeviceManager) {
+            loader.deviceInterface.destroyDeviceManager(deviceManager);
+            deviceManager = nullptr;
+        }
+        NvFlowLoaderDestroy(&loader);
+    }
+};
+
+NvFlowWorldBackend::NvFlowWorldBackend(const ScFluidWorld3DConfig& cfg)
+    : impl_(new Impl()) {
+    impl_->cfg = cfg;
+    const std::string flowLib = std::string(STUCANVAS_NVFLOW_LIB_DIR) + "/libnvflow.so";
+    const std::string extLib = std::string(STUCANVAS_NVFLOW_LIB_DIR) + "/libnvflowext.so";
+
+    auto tryInitApi = [&](NvFlowContextApi api) -> bool {
+        if (impl_->loader.module_nvflow || impl_->loader.module_nvflowext) {
+            NvFlowLoaderDestroy(&impl_->loader);
+        }
+        std::memset(&impl_->loader, 0, sizeof(impl_->loader));
+        NvFlowLoaderInitDeviceAPICustom(
+            &impl_->loader,
+            nvFlowPrintError,
+            nullptr,
+            api,
+            nullptr,
+            flowLib.c_str(),
+            nullptr,
+            extLib.c_str());
+        if (!impl_->loader.module_nvflow || !impl_->loader.module_nvflowext) {
+            return false;
+        }
+        impl_->deviceManager = impl_->loader.deviceInterface.createDeviceManager(NV_FLOW_FALSE, nullptr, 0U);
+        if (!impl_->deviceManager) {
+            return false;
+        }
+        NvFlowDeviceDesc devDesc = {};
+        devDesc.deviceIndex = 0U;
+        devDesc.enableExternalUsage = NV_FLOW_FALSE;
+        devDesc.logPrint = nvFlowLogPrint;
+        impl_->device = impl_->loader.deviceInterface.createDevice(impl_->deviceManager, &devDesc);
+        if (!impl_->device) {
+            impl_->loader.deviceInterface.destroyDeviceManager(impl_->deviceManager);
+            impl_->deviceManager = nullptr;
+            return false;
+        }
+        impl_->deviceQueue = impl_->loader.deviceInterface.getDeviceQueue(impl_->device);
+        NvFlowContextInterface_duplicate(
+            &impl_->contextInterface,
+            impl_->loader.deviceInterface.getContextInterface(impl_->deviceQueue));
+        NvFlowContext* ctx = impl_->loader.deviceInterface.getContext(impl_->deviceQueue);
+
+        NvFlowGridDesc gridDesc = NvFlowGridDesc_default;
+        gridDesc.maxLocations = std::max<NvFlowUint>(256U, cfg.maxBlocks);
+        impl_->grid = impl_->loader.gridInterface.createGrid(
+            &impl_->contextInterface,
+            ctx,
+            impl_->loader.opList_orig,
+            impl_->loader.extOpList_orig,
+            &gridDesc);
+        if (!impl_->grid) {
+            return false;
+        }
+        impl_->gridParamsNamed = impl_->loader.gridParamsInterface.createGridParamsNamed("stucanvasFlow");
+        impl_->gpuBackend = (api == eNvFlowContextApi_vulkan);
+        return true;
+    };
+
+    bool ok = false;
+    if (cfg.preferGpu) {
+        ok = tryInitApi(eNvFlowContextApi_vulkan);
+    }
+    if (!ok) {
+        ok = tryInitApi(eNvFlowContextApi_cpu);
+    }
+    if (!ok) {
+        delete impl_;
+        impl_ = nullptr;
+        throw std::runtime_error("NvFlowWorldBackend: failed to initialize NVIDIA Flow 2 (Vulkan and CPU)");
+    }
+}
+
+NvFlowWorldBackend::~NvFlowWorldBackend() {
+    delete impl_;
+    impl_ = nullptr;
+}
+
+static NvFlowGridEmitterSphereParams makeFlowSphereEmitter(const ScFluidSphereEmitterDesc& d, NvFlowUint64 luid) {
+    NvFlowGridEmitterSphereParams p = NvFlowEmitterSphereParams_default;
+    p.luid = luid;
+    p.enabled = d.enabled ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    p.position = {static_cast<float>(d.position[0]), static_cast<float>(d.position[1]), static_cast<float>(d.position[2])};
+    p.radius = static_cast<float>(std::max(1e-4, d.radius));
+    p.radiusIsWorldSpace = NV_FLOW_TRUE;
+    p.velocity = {static_cast<float>(d.velocity[0]), static_cast<float>(d.velocity[1]), static_cast<float>(d.velocity[2])};
+    p.velocityIsWorldSpace = NV_FLOW_TRUE;
+    p.temperature = static_cast<float>(d.temperature);
+    p.fuel = static_cast<float>(d.fuel);
+    p.smoke = static_cast<float>(d.smoke);
+    p.coupleRateVelocity = static_cast<float>(d.coupleRateVelocity);
+    p.coupleRateTemperature = static_cast<float>(d.coupleRateTemperature);
+    p.coupleRateFuel = static_cast<float>(d.coupleRateFuel);
+    p.coupleRateSmoke = static_cast<float>(d.coupleRateSmoke);
+    return p;
+}
+
+static NvFlowGridEmitterBoxParams makeFlowBoxEmitter(const ScFluidBoxEmitterDesc& d, NvFlowUint64 luid) {
+    NvFlowGridEmitterBoxParams p = NvFlowEmitterBoxParams_default;
+    p.luid = luid;
+    p.enabled = d.enabled ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    p.position = {static_cast<float>(d.position[0]), static_cast<float>(d.position[1]), static_cast<float>(d.position[2])};
+    p.halfSize = {static_cast<float>(std::max(1e-4, d.halfSize[0])),
+                  static_cast<float>(std::max(1e-4, d.halfSize[1])),
+                  static_cast<float>(std::max(1e-4, d.halfSize[2]))};
+    p.velocity = {static_cast<float>(d.velocity[0]), static_cast<float>(d.velocity[1]), static_cast<float>(d.velocity[2])};
+    p.velocityIsWorldSpace = NV_FLOW_TRUE;
+    p.temperature = static_cast<float>(d.temperature);
+    p.fuel = static_cast<float>(d.fuel);
+    p.smoke = static_cast<float>(d.smoke);
+    p.coupleRateVelocity = static_cast<float>(d.coupleRateVelocity);
+    p.coupleRateTemperature = static_cast<float>(d.coupleRateTemperature);
+    p.coupleRateFuel = static_cast<float>(d.coupleRateFuel);
+    p.coupleRateSmoke = static_cast<float>(d.coupleRateSmoke);
+    return p;
+}
+
+std::uint32_t NvFlowWorldBackend::addSphereEmitter(const ScFluidSphereEmitterDesc& desc) {
+    const std::uint32_t idx = static_cast<std::uint32_t>(impl_->sphereEmitters.size());
+    impl_->sphereEmitters.push_back(makeFlowSphereEmitter(desc, 1000ULL + idx));
+    return idx;
+}
+
+std::uint32_t NvFlowWorldBackend::addBoxEmitter(const ScFluidBoxEmitterDesc& desc) {
+    const std::uint32_t idx = static_cast<std::uint32_t>(impl_->boxEmitters.size());
+    impl_->boxEmitters.push_back(makeFlowBoxEmitter(desc, 20000ULL + idx));
+    return idx;
+}
+
+void NvFlowWorldBackend::updateSphereEmitter(std::uint32_t emitterId, const ScFluidSphereEmitterDesc& desc) {
+    if (emitterId >= impl_->sphereEmitters.size()) {
+        throw std::out_of_range("NvFlowWorldBackend::updateSphereEmitter: invalid emitter id");
+    }
+    impl_->sphereEmitters[emitterId] = makeFlowSphereEmitter(desc, 1000ULL + emitterId);
+}
+
+void NvFlowWorldBackend::updateBoxEmitter(std::uint32_t emitterId, const ScFluidBoxEmitterDesc& desc) {
+    if (emitterId >= impl_->boxEmitters.size()) {
+        throw std::out_of_range("NvFlowWorldBackend::updateBoxEmitter: invalid emitter id");
+    }
+    impl_->boxEmitters[emitterId] = makeFlowBoxEmitter(desc, 20000ULL + emitterId);
+}
+
+void NvFlowWorldBackend::step(double dt) {
+    const float clampedDt = static_cast<float>(std::clamp(dt, 1e-4, 0.1));
+    NvFlowGridSimulateLayerParams simParams = NvFlowGridSimulateLayerParams_default;
+    simParams.densityCellSize = static_cast<float>(std::max(1e-3, impl_->cfg.cellSize));
+    simParams.advection.combustionEnabled = impl_->cfg.combustionEnabled ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    simParams.advection.buoyancyPerTemp = static_cast<float>(impl_->cfg.buoyancyPerTemp);
+    simParams.advection.buoyancyPerSmoke = static_cast<float>(impl_->cfg.buoyancyPerSmoke);
+    simParams.advection.coolingRate = static_cast<float>(impl_->cfg.coolingRate);
+    simParams.advection.ignitionTemp = static_cast<float>(impl_->cfg.ignitionTemp);
+    simParams.advection.burnPerTemp = static_cast<float>(impl_->cfg.burnPerTemp);
+    simParams.advection.fuelPerBurn = static_cast<float>(impl_->cfg.fuelPerBurn);
+    simParams.advection.tempPerBurn = static_cast<float>(impl_->cfg.tempPerBurn);
+    simParams.advection.smokePerBurn = static_cast<float>(impl_->cfg.smokePerBurn);
+    simParams.advection.divergencePerBurn = static_cast<float>(impl_->cfg.divergencePerBurn);
+    simParams.advection.gravity = {
+        static_cast<float>(impl_->cfg.gravity[0]),
+        static_cast<float>(impl_->cfg.gravity[1]),
+        static_cast<float>(impl_->cfg.gravity[2])};
+    simParams.vorticity.enabled = (impl_->cfg.vorticityStrength > 0.0) ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    simParams.vorticity.forceScale = static_cast<float>(impl_->cfg.vorticityStrength);
+    simParams.nanoVdbExport.enabled = NV_FLOW_TRUE;
+    simParams.nanoVdbExport.readbackEnabled = NV_FLOW_TRUE;
+
+    NvFlowGridSimulateLayerParams* pSim = &simParams;
+    std::vector<NvFlowGridEmitterSphereParams*> spherePtrs;
+    spherePtrs.reserve(impl_->sphereEmitters.size());
+    for (auto& s : impl_->sphereEmitters) spherePtrs.push_back(&s);
+    std::vector<NvFlowGridEmitterBoxParams*> boxPtrs;
+    boxPtrs.reserve(impl_->boxEmitters.size());
+    for (auto& b : impl_->boxEmitters) boxPtrs.push_back(&b);
+
+    std::vector<NvFlowDatabaseTypeSnapshot> typeSnapshots;
+    typeSnapshots.push_back({impl_->version, &NvFlowGridSimulateLayerParams_NvFlowReflectDataType, reinterpret_cast<NvFlowUint8**>(&pSim), 1ULL});
+    if (!spherePtrs.empty()) {
+        typeSnapshots.push_back({impl_->version, &NvFlowGridEmitterSphereParams_NvFlowReflectDataType, reinterpret_cast<NvFlowUint8**>(spherePtrs.data()), spherePtrs.size()});
+    }
+    if (!boxPtrs.empty()) {
+        typeSnapshots.push_back({impl_->version, &NvFlowGridEmitterBoxParams_NvFlowReflectDataType, reinterpret_cast<NvFlowUint8**>(boxPtrs.data()), boxPtrs.size()});
+    }
+
+    NvFlowDatabaseSnapshot dbSnap{impl_->version, typeSnapshots.data(), typeSnapshots.size()};
+    NvFlowGridParamsDescSnapshot commitSnap{dbSnap, impl_->simTime, clampedDt, NV_FLOW_FALSE, nullptr, 0ULL};
+
+    NvFlowGridParams* gridParams = impl_->loader.gridParamsInterface.mapGridParamsNamed(impl_->gridParamsNamed);
+    impl_->loader.gridParamsInterface.commitParams(gridParams, &commitSnap);
+
+    NvFlowGridParamsDesc gridParamsDesc = {};
+    NvFlowGridParamsSnapshot* paramsSnapshot = impl_->loader.gridParamsInterface.getParamsSnapshot(gridParams, impl_->simTime, 0ULL);
+    if (paramsSnapshot != nullptr && impl_->loader.gridParamsInterface.mapParamsDesc(gridParams, paramsSnapshot, &gridParamsDesc)) {
+        NvFlowContext* ctx = impl_->loader.deviceInterface.getContext(impl_->deviceQueue);
+        impl_->loader.gridInterface.simulate(ctx, impl_->grid, &gridParamsDesc, NV_FLOW_FALSE);
+
+        NvFlowGridRenderData renderData = {};
+        impl_->loader.gridInterface.getRenderData(ctx, impl_->grid, &renderData);
+
+        NvFlowUint64 flushedFrameId = 0ULL;
+        impl_->loader.deviceInterface.flush(impl_->deviceQueue, &flushedFrameId, nullptr, nullptr);
+        impl_->loader.deviceInterface.waitForFrame(impl_->deviceQueue, flushedFrameId);
+
+        auto copyReadback = [](const NvFlowUint8* src, NvFlowUint64 sz, std::vector<std::uint8_t>& dst) {
+            if (src != nullptr && sz > 0ULL) {
+                dst.assign(src, src + sz);
+            }
+        };
+        if (renderData.nanoVdb.readbacks != nullptr && renderData.nanoVdb.readbackCount > 0ULL) {
+            const auto& rb = renderData.nanoVdb.readbacks[renderData.nanoVdb.readbackCount - 1ULL];
+            copyReadback(rb.smokeNanoVdbReadback, rb.smokeNanoVdbReadbackSize, impl_->smokeNanoVdb);
+            copyReadback(rb.temperatureNanoVdbReadback, rb.temperatureNanoVdbReadbackSize, impl_->temperatureNanoVdb);
+            copyReadback(rb.burnNanoVdbReadback, rb.burnNanoVdbReadbackSize, impl_->burnNanoVdb);
+            copyReadback(rb.fuelNanoVdbReadback, rb.fuelNanoVdbReadbackSize, impl_->fuelNanoVdb);
+        }
+        impl_->loader.gridParamsInterface.unmapParamsDesc(gridParams, paramsSnapshot);
+    } else {
+        std::fprintf(stderr, "[NvFlow] mapParamsDesc failed: snap=%p\n", (void*)paramsSnapshot);
+    }
+    impl_->simTime += static_cast<double>(clampedDt);
+    impl_->version++;
+}
+
+ScFluidVoxelGrid NvFlowWorldBackend::readbackVoxelGrid(std::uint32_t maxDim) const {
+    ScFluidVoxelGrid out{};
+    out.cellSize = impl_->cfg.cellSize;
+    out.activeBlockCount = activeBlockCount();
+
+    auto asGrid = [](const std::vector<std::uint8_t>& bytes) -> const nanovdb::FloatGrid* {
+        if (bytes.size() < sizeof(nanovdb::GridData)) return nullptr;
+        const auto* g = reinterpret_cast<const nanovdb::FloatGrid*>(bytes.data());
+        if (!g->isValid()) return nullptr;
+        return g;
+    };
+    const nanovdb::FloatGrid* gSmoke = asGrid(impl_->smokeNanoVdb);
+    const nanovdb::FloatGrid* gTemp = asGrid(impl_->temperatureNanoVdb);
+    const nanovdb::FloatGrid* gBurn = asGrid(impl_->burnNanoVdb);
+    const nanovdb::FloatGrid* gFuel = asGrid(impl_->fuelNanoVdb);
+
+    bool hasBounds = false;
+    nanovdb::Vec3d bMin(0.0), bMax(0.0);
+    auto accumBounds = [&](const nanovdb::FloatGrid* g) {
+        if (!g) return;
+        const auto wb = g->worldBBox();
+        if (wb.empty()) return;
+        if (!hasBounds) {
+            bMin = wb.min();
+            bMax = wb.max();
+            hasBounds = true;
+        } else {
+            for (int k = 0; k < 3; ++k) {
+                bMin[k] = std::min(bMin[k], wb.min()[k]);
+                bMax[k] = std::max(bMax[k], wb.max()[k]);
+            }
+        }
+    };
+    accumBounds(gSmoke);
+    accumBounds(gTemp);
+    accumBounds(gBurn);
+    accumBounds(gFuel);
+
+    if (!hasBounds) {
+        return out;
+    }
+
+    const double cs = std::max(1e-4, impl_->cfg.cellSize);
+    const double spanX = std::max(cs, bMax[0] - bMin[0]);
+    const double spanY = std::max(cs, bMax[1] - bMin[1]);
+    const double spanZ = std::max(cs, bMax[2] - bMin[2]);
+    std::uint32_t nx = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(std::ceil(spanX / cs)));
+    std::uint32_t ny = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(std::ceil(spanY / cs)));
+    std::uint32_t nz = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(std::ceil(spanZ / cs)));
+
+    const std::uint32_t clampedMax = std::max<std::uint32_t>(8U, maxDim);
+    const std::uint32_t peak = std::max({nx, ny, nz});
+    if (peak > clampedMax) {
+        const double s = static_cast<double>(clampedMax) / static_cast<double>(peak);
+        nx = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(std::round(nx * s)));
+        ny = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(std::round(ny * s)));
+        nz = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(std::round(nz * s)));
+    }
+
+    const std::size_t total = static_cast<std::size_t>(nx) * ny * nz;
+    impl_->denseSmoke.assign(total, 0.0f);
+    impl_->denseTemperature.assign(total, 0.0f);
+    impl_->denseBurn.assign(total, 0.0f);
+    impl_->denseFuel.assign(total, 0.0f);
+
+    auto sampleChannel = [&](const nanovdb::FloatGrid* g, std::vector<float>& dst) {
+        if (!g) return;
+        auto acc = g->getAccessor();
+        for (std::uint32_t z = 0; z < nz; ++z) {
+            const double wz = bMin[2] + (static_cast<double>(z) + 0.5) * spanZ / nz;
+            for (std::uint32_t y = 0; y < ny; ++y) {
+                const double wy = bMin[1] + (static_cast<double>(y) + 0.5) * spanY / ny;
+                for (std::uint32_t x = 0; x < nx; ++x) {
+                    const double wx = bMin[0] + (static_cast<double>(x) + 0.5) * spanX / nx;
+                    const nanovdb::Vec3d idxPos = g->worldToIndex(nanovdb::Vec3d(wx, wy, wz));
+                    const nanovdb::Coord c(
+                        static_cast<int>(std::llround(idxPos[0])),
+                        static_cast<int>(std::llround(idxPos[1])),
+                        static_cast<int>(std::llround(idxPos[2])));
+                    const std::size_t flat = (static_cast<std::size_t>(z) * ny + y) * nx + x;
+                    dst[flat] = std::max(0.0f, acc.getValue(c));
+                }
+            }
+        }
+    };
+
+    sampleChannel(gSmoke, impl_->denseSmoke);
+    sampleChannel(gTemp, impl_->denseTemperature);
+    sampleChannel(gBurn, impl_->denseBurn);
+    sampleChannel(gFuel, impl_->denseFuel);
+
+    out.width = nx;
+    out.height = ny;
+    out.depth = nz;
+    for (int k = 0; k < 3; ++k) {
+        out.boundsMin[k] = bMin[k];
+        out.boundsMax[k] = bMax[k];
+    }
+    out.voxelCount = total;
+    out.smoke = impl_->denseSmoke.data();
+    out.temperature = impl_->denseTemperature.data();
+    out.burn = impl_->denseBurn.data();
+    out.fuel = impl_->denseFuel.data();
+    return out;
+}
+
+std::uint32_t NvFlowWorldBackend::activeBlockCount() const noexcept {
+    if (!impl_ || !impl_->grid || !impl_->loader.gridInterface.getActiveBlockCount) {
+        return 0U;
+    }
+    return impl_->loader.gridInterface.getActiveBlockCount(impl_->grid);
+}
+
+bool NvFlowWorldBackend::usingGpuBackend() const noexcept {
+    return impl_ != nullptr && impl_->gpuBackend;
 }
 
 } // namespace stucanvas::physics::detail

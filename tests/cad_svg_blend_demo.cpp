@@ -56,26 +56,25 @@ int main(int argc, char** argv) {
     GeometryGraph geom(64);
 
     // CAD 1: OCCT BRep Box cut by Cylinder + Filleted edges -> Tessellated
-    const std::uint32_t boxBrep = geom.createBoxBrep3({-1.2, -0.8, -1.0}, {1.2, 0.8, 1.0});
-    const std::uint32_t cylBrep = geom.createBrepPrimitive(
-        GeometryNodeKind::CylinderBrep3, {0.0, -1.2, 0.0}, 0.55, 2.4);
-    const std::uint32_t cutBrep = geom.createBrepBoolean3(boxBrep, cylBrep, BooleanOperation::Difference);
-    const std::uint32_t filletBrep = geom.createBrepEdgeFeature(cutBrep, GeometryNodeKind::FilletBrep3, 0.12);
-    const std::uint32_t cad1MeshNode = geom.createTessellateBrep3(filletBrep, 0.02, 0.35);
-    geom.evaluateNode(cad1MeshNode);
+    const std::uint32_t boxBrep = geom.createBoxBrep3({.minimum = {-1.2, -0.8, -1.0}, .maximum = {1.2, 0.8, 1.0}});
+    const std::uint32_t cylBrep = geom.createBrepPrimitive({.kind = GeometryNodeKind::CylinderBrep3, .origin = {0.0, -1.2, 0.0}, .a = 0.55, .b = 2.4});
+    const std::uint32_t cutBrep = geom.createBrepBoolean3({.a = boxBrep, .b = cylBrep, .operation = BooleanOperation::Difference});
+    const std::uint32_t filletBrep = geom.createBrepEdgeFeature({.brep = cutBrep, .kind = GeometryNodeKind::FilletBrep3, .amount = 0.12});
+    const std::uint32_t cad1MeshNode = geom.createTessellateBrep3({.brep = filletBrep, .linearTolerance = 0.02, .angularTolerance = 0.35});
+    geom.evaluate(cad1MeshNode);
 
     // CAD 2: OCCT BRep Torus -> Tessellated
-    const std::uint32_t torusBrep = geom.createTorusBrep3({0.0, 0.0, 0.0}, 1.25, 0.38);
-    const std::uint32_t cad2MeshNode = geom.createTessellateBrep3(torusBrep, 0.015, 0.3);
-    geom.evaluateNode(cad2MeshNode);
+    const std::uint32_t torusBrep = geom.createTorusBrep3({.origin = {0.0, 0.0, 0.0}, .majorRadius = 1.25, .minorRadius = 0.38});
+    const std::uint32_t cad2MeshNode = geom.createTessellateBrep3({.brep = torusBrep, .linearTolerance = 0.015, .angularTolerance = 0.3});
+    geom.evaluate(cad2MeshNode);
 
     // CAD 3: Manifold CSG (Sphere & Box intersection, cut by Cylinder)
-    const std::uint32_t sphMesh = geom.createSphereMesh3(1.15, 48);
-    const std::uint32_t bxMesh = geom.createBoxMesh3({1.7, 1.7, 1.7}, true);
-    const std::uint32_t interMesh = geom.createMeshBoolean3(sphMesh, bxMesh, BooleanOperation::Intersection);
-    const std::uint32_t holeMesh = geom.createCylinderMesh3(2.5, 0.55, 0.55, 48, true);
-    const std::uint32_t cad3MeshNode = geom.createMeshBoolean3(interMesh, holeMesh, BooleanOperation::Difference);
-    geom.evaluateNode(cad3MeshNode);
+    const std::uint32_t sphMesh = geom.createSphereMesh3({.radius = 1.15, .circularSegments = 48});
+    const std::uint32_t bxMesh = geom.createBoxMesh3({.size = {1.7, 1.7, 1.7}, .centered = true});
+    const std::uint32_t interMesh = geom.createMeshBoolean3({.a = sphMesh, .b = bxMesh, .operation = BooleanOperation::Intersection});
+    const std::uint32_t holeMesh = geom.createCylinderMesh3({.height = 2.5, .radiusLow = 0.55, .radiusHigh = 0.55, .circularSegments = 48, .centered = true});
+    const std::uint32_t cad3MeshNode = geom.createMeshBoolean3({.a = interMesh, .b = holeMesh, .operation = BooleanOperation::Difference});
+    geom.evaluate(cad3MeshNode);
 
     // 2. Mount Blender-style ART Shader Node Graphs, Presets, Normal Maps & 3-Point Studio Lighting onto all 3 CAD objects
     stucanvas::art::ArtStore art;
@@ -110,7 +109,7 @@ int main(int argc, char** argv) {
         g1.connect(map1, stucanvas::art::ArtSocket::Output, brushedTex, stucanvas::art::ArtSocket::UV);
         g1.connect(brushedTex, stucanvas::art::ArtSocket::Output, bsdf1, stucanvas::art::ArtSocket::BaseColor);
         g1.connect(brushedNorm, stucanvas::art::ArtSocket::Output, bsdf1, stucanvas::art::ArtSocket::Normal);
-        geom.setMaterial(cad1MeshNode, g1.compileToMaterial(art, bsdf1, 128));
+        geom.modifyMaterial(cad1MeshNode, g1.compileToMaterial(art, bsdf1, 128));
     }
 
     // CAD 2 Material: Anodized Copper Preset + Procedural HexGrid Normal Map + ClearCoat
@@ -120,7 +119,7 @@ int main(int argc, char** argv) {
         auto copper = stucanvas::art::makeAnodizedCopper(hexNorm);
         copper.uvScaleX = 2.0f;
         copper.uvScaleY = 2.0f;
-        geom.setMaterial(cad2MeshNode, art.addMaterial(copper));
+        geom.modifyMaterial(cad2MeshNode, art.addMaterial(copper));
     }
 
     // CAD 3 Material: ArtNodeGraph (CheckerTexture + Knurled NormalMap + CarPaint ClearCoat)
@@ -146,7 +145,7 @@ int main(int argc, char** argv) {
         });
         g3.connect(checker3, stucanvas::art::ArtSocket::Output, bsdf3, stucanvas::art::ArtSocket::BaseColor);
         g3.connect(knurl3, stucanvas::art::ArtSocket::Output, bsdf3, stucanvas::art::ArtSocket::Normal);
-        geom.setMaterial(cad3MeshNode, g3.compileToMaterial(art, bsdf3, 128));
+        geom.modifyMaterial(cad3MeshNode, g3.compileToMaterial(art, bsdf3, 128));
     }
 
     // 3. Render CAD objects with GeometryNode + ART + Filament PBR + MSAA=4 into orthogonal GpuImageHandles
@@ -156,7 +155,6 @@ int main(int argc, char** argv) {
         ArtScene3DConfig cfg{};
         cfg.msaaSamples = 4;
         cfg.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-        cfg.enableGlobalNormalization = true;
         cfg.camera.projection = CameraProjection::Perspective;
         cfg.camera.eye = eye;
         cfg.camera.target = {0.0, 0.0, 0.0};
@@ -262,7 +260,7 @@ int main(int argc, char** argv) {
     });
 
     const GpuImageHandle finalImg = hub.reduceCompositeDag(dag, 7);
-    const GpuTimelineSync batchSync = hub.submit();
+    const GpuTimelineSync batchSync = hub.submitAndReclaim();
     hub.waitTimeline(batchSync.timelineValue);
 
     const fs::path finalPng = outDir / "05_cad_svg_composite.png";

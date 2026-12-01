@@ -24,59 +24,46 @@ int main(int argc, char** argv) {
     GeometryGraph geom(128);
 
     // 01: OCCT Filleted Box - Cylinder
-    const std::uint32_t b1 = geom.createBoxBrep3({-1.1, -0.75, -0.9}, {1.1, 0.75, 0.9});
-    const std::uint32_t c1 = geom.createBrepPrimitive(GeometryNodeKind::CylinderBrep3, {0.0, -1.1, 0.0}, 0.5, 2.2);
-    const std::uint32_t f1 = geom.createBrepEdgeFeature(
-        geom.createBrepBoolean3(b1, c1, BooleanOperation::Difference), GeometryNodeKind::FilletBrep3, 0.10);
-    const std::uint32_t obj1 = geom.createTessellateBrep3(f1, 0.02, 0.35);
+    const std::uint32_t b1 = geom.createBoxBrep3({.minimum = {-1.1, -0.75, -0.9}, .maximum = {1.1, 0.75, 0.9}});
+    const std::uint32_t c1 = geom.createBrepPrimitive({.kind = GeometryNodeKind::CylinderBrep3, .origin = {0.0, -1.1, 0.0}, .a = 0.5, .b = 2.2});
+    const std::uint32_t f1 = geom.createBrepEdgeFeature({.brep = geom.createBrepBoolean3({.a = b1, .b = c1, .operation = BooleanOperation::Difference}), .kind = GeometryNodeKind::FilletBrep3, .amount = 0.10});
+    const std::uint32_t obj1 = geom.createTessellateBrep3({.brep = f1, .linearTolerance = 0.02, .angularTolerance = 0.35});
 
     // 02: OCCT Torus
-    const std::uint32_t obj2 = geom.createTessellateBrep3(
-        geom.createTorusBrep3({0.0, 0.0, 0.0}, 1.2, 0.38), 0.015, 0.3);
+    const std::uint32_t obj2 = geom.createTessellateBrep3({.brep = geom.createTorusBrep3({.origin = {0.0, 0.0, 0.0}, .majorRadius = 1.2, .minorRadius = 0.38}), .linearTolerance = 0.015, .angularTolerance = 0.3});
 
     // 03: Manifold Sphere & Box Intersection - Cylinder Bore
-    const std::uint32_t obj3 = geom.createMeshBoolean3(
-        geom.createMeshBoolean3(geom.createSphereMesh3(1.15, 48), geom.createBoxMesh3({1.7, 1.7, 1.7}, true), BooleanOperation::Intersection),
-        geom.createCylinderMesh3(2.4, 0.52, 0.52, 48, true),
-        BooleanOperation::Difference);
+    const std::uint32_t obj3 = geom.createMeshBoolean3({.a = geom.createMeshBoolean3({.a = geom.createSphereMesh3({.radius = 1.15, .circularSegments = 48}), .b = geom.createBoxMesh3({.size = {1.7, 1.7, 1.7}, .centered = true}), .operation = BooleanOperation::Intersection}), .b = geom.createCylinderMesh3({.height = 2.4, .radiusLow = 0.52, .radiusHigh = 0.52, .circularSegments = 48, .centered = true}), .operation = BooleanOperation::Difference});
 
     // 04: OCCT Chamfered Wedge
-    const std::uint32_t w4 = geom.createWedgeBrep3(1.8, 1.4, 1.6, 0.55);
-    const std::uint32_t obj4 = geom.createTessellateBrep3(
-        geom.createBrepEdgeFeature(w4, GeometryNodeKind::ChamferBrep3, 0.08), 0.02, 0.35);
+    const std::uint32_t w4 = geom.createWedgeBrep3({.dx = 1.8, .dy = 1.4, .dz = 1.6, .ltx = 0.55});
+    const std::uint32_t obj4 = geom.createTessellateBrep3({.brep = geom.createBrepEdgeFeature({.brep = w4, .kind = GeometryNodeKind::ChamferBrep3, .amount = 0.08}), .linearTolerance = 0.02, .angularTolerance = 0.35});
 
     // 05: OCCT Lofted Cone Frustum (Circle -> Circle)
-    const std::uint32_t circA = geom.createCircle2({0.0, 0.0}, 1.15);
-    const std::uint32_t circB = geom.createCircle2({0.0, 0.0}, 0.48);
-    const std::uint32_t obj5 = geom.createTessellateBrep3(
-        geom.createLoftCirclesBrep3(circA, -0.9, circB, 0.9), 0.02, 0.35);
+    const std::uint32_t circA = geom.createCircle2({.centerPointId = geom.createPoint2({0.0, 0.0}), .radius = 1.15});
+    const std::uint32_t circB = geom.createCircle2({.centerPointId = geom.createPoint2({0.0, 0.0}), .radius = 0.48});
+    const std::uint32_t obj5 = geom.createTessellateBrep3({.brep = geom.createLoftCirclesBrep3({.circle0 = circA, .z0 = -0.9, .circle1 = circB, .z1 = 0.9}), .linearTolerance = 0.02, .angularTolerance = 0.35});
 
     // 06: OCCT Lofted Tapered Tower (Rect -> Rect)
-    const std::uint32_t rectA = geom.createRectangle2({-1.0, -1.0}, {1.0, 1.0});
-    const std::uint32_t rectB = geom.createRectangle2({-0.45, -0.45}, {0.45, 0.45});
-    const std::uint32_t obj6 = geom.createTessellateBrep3(
-        geom.createLoftRectanglesBrep3(rectA, -0.95, rectB, 0.95), 0.02, 0.35);
+    const std::uint32_t rectA = geom.createRectangle2({.minimum = {-1.0, -1.0}, .maximum = {1.0, 1.0}});
+    const std::uint32_t rectB = geom.createRectangle2({.minimum = {-0.45, -0.45}, .maximum = {0.45, 0.45}});
+    const std::uint32_t obj6 = geom.createTessellateBrep3({.brep = geom.createLoftRectanglesBrep3({.rect0 = rectA, .z0 = -0.95, .rect1 = rectB, .z1 = 0.95}), .linearTolerance = 0.02, .angularTolerance = 0.35});
 
     // 07: OCCT Revolved Ring (270 deg)
-    const std::uint32_t revCirc = geom.createCircle2({1.05, 0.0}, 0.36);
-    const std::uint32_t obj7 = geom.createTessellateBrep3(
-        geom.createRevolveCircleBrep3(revCirc, 4.71238898), 0.02, 0.35);
+    const std::uint32_t revCirc = geom.createCircle2({.centerPointId = geom.createPoint2({1.05, 0.0}), .radius = 0.36});
+    const std::uint32_t obj7 = geom.createTessellateBrep3({.brep = geom.createRevolveCircleBrep3({.circle = revCirc, .angleRadians = 4.71238898}), .linearTolerance = 0.02, .angularTolerance = 0.35});
 
     // 08: OCCT Shelled Hollow Box
-    const std::uint32_t box8 = geom.createBoxBrep3({-0.95, -0.95, -0.95}, {0.95, 0.95, 0.95});
-    const std::uint32_t obj8 = geom.createTessellateBrep3(
-        geom.createShellBrep3(box8, 5, 0.16), 0.02, 0.35);
+    const std::uint32_t box8 = geom.createBoxBrep3({.minimum = {-0.95, -0.95, -0.95}, .maximum = {0.95, 0.95, 0.95}});
+    const std::uint32_t obj8 = geom.createTessellateBrep3({.brep = geom.createShellBrep3({.brep = box8, .faceIndex = 5, .thickness = 0.16}), .linearTolerance = 0.02, .angularTolerance = 0.35});
 
     // 09: Manifold Smooth-Refined Torus
-    const std::uint32_t obj9 = geom.createSmoothRefineMesh3(
-        geom.createTorusMesh3(1.15, 0.36, 36), 60.0, 0.0, 2);
+    const std::uint32_t obj9 = geom.createSmoothRefineMesh3({.meshNode = geom.createTorusMesh3({.majorRadius = 1.15, .minorRadius = 0.36, .circularSegments = 36}), .minSharpAngleDeg = 60.0, .minSmoothness = 0.0, .subdivisions = 2});
 
     // 10: Manifold Cross-Cylinder Union
-    const std::uint32_t cylA = geom.createCylinderMesh3(2.2, 0.62, 0.62, 40, true);
-    const std::uint32_t cylB = geom.createTransformMesh3(
-        geom.createCylinderMesh3(2.2, 0.62, 0.62, 40, true),
-        {0.0, 0.0, 0.0}, {90.0, 0.0, 0.0});
-    const std::uint32_t obj10 = geom.createMeshBoolean3(cylA, cylB, BooleanOperation::Union);
+    const std::uint32_t cylA = geom.createCylinderMesh3({.height = 2.2, .radiusLow = 0.62, .radiusHigh = 0.62, .circularSegments = 40, .centered = true});
+    const std::uint32_t cylB = geom.createTransformMesh3({.meshNode = geom.createCylinderMesh3({.height = 2.2, .radiusLow = 0.62, .radiusHigh = 0.62, .circularSegments = 40, .centered = true}), .translation = {0.0, 0.0, 0.0}, .rotationDegrees = {90.0, 0.0, 0.0}});
+    const std::uint32_t obj10 = geom.createMeshBoolean3({.a = cylA, .b = cylB, .operation = BooleanOperation::Union});
 
     const std::array<std::uint32_t, 10> objNodes = {
         obj1, obj2, obj3, obj4, obj5, obj6, obj7, obj8, obj9, obj10};
@@ -93,7 +80,7 @@ int main(int argc, char** argv) {
         "10_mixcolor_ripple_cross.png"};
 
     for (std::uint32_t id : objNodes) {
-        geom.evaluateNode(id);
+        geom.evaluate(id);
     }
 
     // 2. Build 10 distinct ArtStores (different lights, environments, materials, textures, and ArtNodeGraphs)
@@ -112,7 +99,7 @@ int main(int argc, char** argv) {
         g.connect(m, ArtSocket::Output, t, ArtSocket::UV);
         g.connect(t, ArtSocket::Output, b, ArtSocket::BaseColor);
         g.connect(n, ArtSocket::Output, b, ArtSocket::Normal);
-        geom.setMaterial(objNodes[0], g.compileToMaterial(artStores[0], b, 128));
+        geom.modifyMaterial(objNodes[0], g.compileToMaterial(artStores[0], b, 128));
     }
 
     // 02: Outdoor Sun Lighting + Anodized Copper + HexGrid Normal
@@ -122,7 +109,7 @@ int main(int argc, char** argv) {
         auto mat = makeAnodizedCopper(hexNorm);
         mat.uvScaleX = 2.0f;
         mat.uvScaleY = 2.0f;
-        geom.setMaterial(objNodes[1], artStores[1].addMaterial(mat));
+        geom.modifyMaterial(objNodes[1], artStores[1].addMaterial(mat));
     }
 
     // 03: Studio Lighting + CarPaint ClearCoat + CheckerTexture + Knurled Normal
@@ -134,7 +121,7 @@ int main(int argc, char** argv) {
         const auto b = g.addNode(ArtShaderNode{.kind = ArtShaderNodeKind::PrincipledBSDF, .baseMaterial = makeCarPaint({1.0f, 1.0f, 1.0f, 1.0f})});
         g.connect(chk, ArtSocket::Output, b, ArtSocket::BaseColor);
         g.connect(kn, ArtSocket::Output, b, ArtSocket::Normal);
-        geom.setMaterial(objNodes[2], g.compileToMaterial(artStores[2], b, 128));
+        geom.modifyMaterial(objNodes[2], g.compileToMaterial(artStores[2], b, 128));
     }
 
     // 04: Warm Sunset Directional + Cool Sky SH IBL + Ceramic + GradientTexture + Ripple Normal
@@ -146,7 +133,7 @@ int main(int argc, char** argv) {
         auto mat = makeCeramic({1.0f, 1.0f, 1.0f, 1.0f});
         mat.baseColorMapId = grad;
         mat.normalMapId = rip;
-        geom.setMaterial(objNodes[3], artStores[3].addMaterial(mat));
+        geom.modifyMaterial(objNodes[3], artStores[3].addMaterial(mat));
     }
 
     // 05: Dark Cyberpunk Dual-Point Neon Lighting + EmissiveNeon + GridTexture
@@ -161,7 +148,7 @@ int main(int argc, char** argv) {
         mat.uvScaleX = 2.0f;
         mat.baseColorMapId = grid;
         mat.emissiveMapId = grid;
-        geom.setMaterial(objNodes[4], artStores[4].addMaterial(mat));
+        geom.modifyMaterial(objNodes[4], artStores[4].addMaterial(mat));
     }
 
     // 06: Top-Down Spot Light + Matte Plastic + Rotated Checker
@@ -173,7 +160,7 @@ int main(int argc, char** argv) {
         mat.mappingMode = TextureMappingMode::BoxSmart;
         mat.baseColorMapId = chk;
         mat.uvRotationRad = 0.55f;
-        geom.setMaterial(objNodes[5], artStores[5].addMaterial(mat));
+        geom.modifyMaterial(objNodes[5], artStores[5].addMaterial(mat));
     }
 
     // 07: Dramatic Rim + Warm Key + Rubber with Sheen + Knurled Normal
@@ -186,7 +173,7 @@ int main(int argc, char** argv) {
         mat.sheenColor = {0.55f, 0.65f, 0.85f};
         mat.sheenRoughness = 0.45f;
         mat.normalMapId = knurl;
-        geom.setMaterial(objNodes[6], artStores[6].addMaterial(mat));
+        geom.modifyMaterial(objNodes[6], artStores[6].addMaterial(mat));
     }
 
     // 08: Studio Lighting + Ruby Red CarPaint + Radial Gradient
@@ -197,7 +184,7 @@ int main(int argc, char** argv) {
         mat.baseColorMapId = rad;
         mat.clearCoat = 1.0f;
         mat.clearCoatRoughness = 0.02f;
-        geom.setMaterial(objNodes[7], artStores[7].addMaterial(mat));
+        geom.modifyMaterial(objNodes[7], artStores[7].addMaterial(mat));
     }
 
     // 09: Golden Hour Directional + Brushed Gold Metal + HexGrid Normal
@@ -211,7 +198,7 @@ int main(int argc, char** argv) {
         mat.baseColorMapId = brushedGold;
         mat.baseColor = {1.0f, 1.0f, 1.0f, 1.0f};
         mat.roughness = 0.20f;
-        geom.setMaterial(objNodes[8], artStores[8].addMaterial(mat));
+        geom.modifyMaterial(objNodes[8], artStores[8].addMaterial(mat));
     }
 
     // 10: Studio Lighting + ArtNodeGraph MixColor + Ripple Normal
@@ -225,7 +212,7 @@ int main(int argc, char** argv) {
         const auto b = g.addNode(ArtShaderNode{.kind = ArtShaderNodeKind::PrincipledBSDF, .baseMaterial = base});
         g.connect(mix, ArtSocket::Output, b, ArtSocket::BaseColor);
         g.connect(rip, ArtSocket::Output, b, ArtSocket::Normal);
-        geom.setMaterial(objNodes[9], g.compileToMaterial(artStores[9], b, 128));
+        geom.modifyMaterial(objNodes[9], g.compileToMaterial(artStores[9], b, 128));
     }
 
     // 3. Render all 10 objects asynchronously into orthogonal GpuImageHandles
@@ -237,7 +224,6 @@ int main(int argc, char** argv) {
         ArtScene3DConfig cfg{};
         cfg.msaaSamples = 4;
         cfg.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-        cfg.enableGlobalNormalization = true;
         cfg.camera.projection = CameraProjection::Perspective;
         cfg.camera.eye = {2.55, 2.05, 2.85};
         cfg.camera.target = {0.0, 0.0, 0.0};
@@ -302,7 +288,7 @@ int main(int argc, char** argv) {
     });
 
     const GpuImageHandle finalImg = hub.reduceCompositeDag(dag, 12);
-    const GpuTimelineSync sync = hub.submit();
+    const GpuTimelineSync sync = hub.submitAndReclaim();
     hub.waitTimeline(sync.timelineValue);
 
     const fs::path showcasePath = outDir / "11_showcase_10_objects.png";

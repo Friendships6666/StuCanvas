@@ -39,6 +39,9 @@ int sc_manifold_extrude_square(double size_x, double size_y, double height,
 int sc_manifold_revolve_circle(double center_x, double center_y, double radius,
                                std::int32_t circular_segments,
                                double revolve_degrees, ScMeshBuffer* out_mesh);
+int sc_manifold_revolve_rectangle(double min_x, double min_y, double max_x, double max_y,
+                                  std::int32_t circular_segments,
+                                  double revolve_degrees, ScMeshBuffer* out_mesh);
 
 // Mesh3 transforms and features via Manifold.
 int sc_manifold_transform_mesh3(
@@ -75,6 +78,29 @@ int sc_manifold_smooth_refine_mesh3(
     double min_sharp_angle_deg, double min_smoothness, std::int32_t subdivisions,
     ScMeshBuffer* out_mesh);
 
+int sc_manifold_extrude_polygon2(
+    const double* xy_points, std::uint64_t point_count,
+    double height, std::uint8_t centered, ScMeshBuffer* out_mesh);
+
+// 2D closed contour morphing via uniform arc-length resampling + optimal cyclic
+// vertex alignment (minimum squared chord distance), extruded via Manifold.
+int sc_manifold_morph_polygon2_extrude(
+    const double* a_xy_points, std::uint64_t a_point_count,
+    const double* b_xy_points, std::uint64_t b_point_count,
+    double t, double height, std::uint32_t resample_count,
+    std::uint8_t centered, ScMeshBuffer* out_mesh);
+
+int sc_manifold_implicit_contour_2d(
+    double (*eval_fn)(double x, double y, void* user), void* user,
+    double x_min, double x_max, double y_min, double y_max,
+    double edge_length, double iso_level, ScPointListBuffer* out_segments_xyxy);
+
+int sc_manifold_implicit_surface_mesh3(
+    double (*eval_fn)(double x, double y, double z, void* user), void* user,
+    double x_min, double x_max, double y_min, double y_max, double z_min, double z_max,
+    double edge_length, double iso_level, double tolerance, ScMeshBuffer* out_mesh);
+
 void sc_manifold_ops_release_mesh(ScMeshBuffer* mesh);
+void sc_manifold_ops_release_points(ScPointListBuffer* buf);
 
 }

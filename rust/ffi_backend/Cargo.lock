@@ -2240,6 +2240,8 @@ dependencies = [
 name = "stucanvas_backend_ffi"
 version = "0.1.0"
 dependencies = [
+ "bincode",
+ "serde",
  "typst",
  "typst-kit",
  "typst-layout",

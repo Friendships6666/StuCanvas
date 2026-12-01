@@ -24,7 +24,10 @@ find_package(TBB 2023.2.0 EXACT CONFIG REQUIRED COMPONENTS tbb)
 find_package(OpenCASCADE 7.9.3 EXACT CONFIG REQUIRED COMPONENTS FoundationClasses ModelingData ModelingAlgorithms)
 find_package(CGAL 6.2.1 EXACT CONFIG REQUIRED)
 find_package(manifold 3.4.1 EXACT CONFIG REQUIRED)
+list(APPEND CMAKE_MODULE_PATH "/usr/lib/cmake/OpenVDB")
+find_package(OpenVDB REQUIRED)
 find_package(SDL3 REQUIRED)
+find_package(cpptrace CONFIG REQUIRED)
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     add_compile_options(-O3 $<$<COMPILE_LANGUAGE:CXX>:-flto=full>)
@@ -55,6 +58,20 @@ set(BOX2D_VALIDATE OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/box2d EXCLUDE_FROM_ALL)
 set_target_properties(box2d PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 
+# Third-party IPC contact/cloth toolkit (MIT): isolated behind stucanvas_physics_backends (PRIVATE)
+# with Abseil/CUDA/Tests/Python disabled to avoid ABI or symbol conflicts.
+set(_SC_SAVED_SCAN_MODULES ${CMAKE_CXX_SCAN_FOR_MODULES})
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+set(IPC_TOOLKIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(IPC_TOOLKIT_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
+set(IPC_TOOLKIT_WITH_CUDA OFF CACHE BOOL "" FORCE)
+set(IPC_TOOLKIT_WITH_ABSEIL OFF CACHE BOOL "" FORCE)
+set(IPC_TOOLKIT_WITH_FILIB OFF CACHE BOOL "" FORCE)
+set(IPC_TOOLKIT_WITH_MESHFEM_SPARSE OFF CACHE BOOL "" FORCE)
+set(IPC_TOOLKIT_WITH_CCACHE OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/ipc-toolkit EXCLUDE_FROM_ALL)
+set(CMAKE_CXX_SCAN_FOR_MODULES ${_SC_SAVED_SCAN_MODULES})
+
 add_compile_options(
     -ffile-prefix-map=${CMAKE_SOURCE_DIR}=.
     -fdebug-prefix-map=${CMAKE_SOURCE_DIR}=.
@@ -64,16 +81,24 @@ add_compile_options(
 add_library(stucanvas_physics_backends STATIC
     src/physics_backends.cpp
 )
-target_link_libraries(stucanvas_physics_backends PRIVATE Jolt box2d)
+target_include_directories(stucanvas_physics_backends PRIVATE
+    "${CMAKE_SOURCE_DIR}/third_party/nvflow/flow/include/nvflow"
+    "${CMAKE_SOURCE_DIR}/third_party/nvflow/flow/include/nvflowext"
+)
+target_compile_definitions(stucanvas_physics_backends PRIVATE
+    STUCANVAS_NVFLOW_LIB_DIR="${CMAKE_SOURCE_DIR}/third_party/nvflow/flow/_build/linux-x86_64/release"
+)
+target_link_libraries(stucanvas_physics_backends PRIVATE Jolt box2d ipc::toolkit ${CMAKE_DL_LIBS})
 
 add_library(stucanvas_geometry_backends STATIC
     src/geometry_occt.cpp
     src/geometry_cgal_ops.cpp
     src/geometry_manifold_ops.cpp
+    src/geometry_openvdb_ops.cpp
 )
 target_include_directories(stucanvas_geometry_backends PRIVATE ${OpenCASCADE_INCLUDE_DIR})
 target_link_libraries(stucanvas_geometry_backends PRIVATE
-    TBB::tbb CGAL::CGAL manifold::manifold
+    TBB::tbb CGAL::CGAL manifold::manifold OpenVDB::openvdb
     ${OpenCASCADE_FoundationClasses_LIBRARIES}
     ${OpenCASCADE_ModelingData_LIBRARIES}
     ${OpenCASCADE_ModelingAlgorithms_LIBRARIES}
@@ -87,6 +112,29 @@ set(STUCANVAS_BLEND_HDR "${CMAKE_BINARY_DIR}/generated/image_blend_spv.h")
 set(STUCANVAS_NV12_SLANG "${CMAKE_SOURCE_DIR}/src/shaders/rgba_to_nv12.slang")
 set(STUCANVAS_NV12_SPV "${CMAKE_BINARY_DIR}/generated/rgba_to_nv12.spv")
 set(STUCANVAS_NV12_HDR "${CMAKE_BINARY_DIR}/generated/rgba_to_nv12_spv.h")
+
+set(STUCANVAS_EXTRA_SHADER_HDRS "")
+function(stucanvas_add_slang_stage SLANG_FILE STAGE ENTRY OUT_BASE SYMBOL_NAME)
+    set(SPV_OUT "${CMAKE_BINARY_DIR}/generated/${OUT_BASE}.spv")
+    set(HDR_OUT "${CMAKE_BINARY_DIR}/generated/${OUT_BASE}_spv.h")
+    add_custom_command(
+        OUTPUT "${SPV_OUT}" "${HDR_OUT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/generated"
+        COMMAND ${STUCANVAS_SLANGC} "${CMAKE_SOURCE_DIR}/${SLANG_FILE}" -target spirv -profile spirv_1_5 -entry ${ENTRY} -stage ${STAGE} -o "${SPV_OUT}"
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/cmake/spv_to_header.py" "${SPV_OUT}" "${HDR_OUT}" "${SYMBOL_NAME}"
+        DEPENDS "${CMAKE_SOURCE_DIR}/${SLANG_FILE}" "${CMAKE_SOURCE_DIR}/cmake/spv_to_header.py"
+        VERBATIM
+    )
+    list(APPEND STUCANVAS_EXTRA_SHADER_HDRS "${HDR_OUT}")
+    set(STUCANVAS_EXTRA_SHADER_HDRS "${STUCANVAS_EXTRA_SHADER_HDRS}" PARENT_SCOPE)
+endfunction()
+
+stucanvas_add_slang_stage("src/shaders/scanvas_sdf_points.slang" vertex vertexMain scanvas_sdf_points_vert kScanvasSdfPointsVertSpirv)
+stucanvas_add_slang_stage("src/shaders/scanvas_sdf_points.slang" fragment fragmentMain scanvas_sdf_points_frag kScanvasSdfPointsFragSpirv)
+stucanvas_add_slang_stage("src/shaders/scanvas_sdf_lines.slang" vertex vertexMain scanvas_sdf_lines_vert kScanvasSdfLinesVertSpirv)
+stucanvas_add_slang_stage("src/shaders/scanvas_sdf_lines.slang" fragment fragmentMain scanvas_sdf_lines_frag kScanvasSdfLinesFragSpirv)
+stucanvas_add_slang_stage("src/shaders/scanvas_mesh.slang" vertex vertexMain scanvas_mesh_vert kScanvasMeshVertSpirv)
+stucanvas_add_slang_stage("src/shaders/scanvas_mesh.slang" fragment fragmentMain scanvas_mesh_frag kScanvasMeshFragSpirv)
 
 add_custom_command(
     OUTPUT ${STUCANVAS_BLEND_SPV} ${STUCANVAS_BLEND_HDR}
@@ -104,7 +152,7 @@ add_custom_command(
     DEPENDS ${STUCANVAS_NV12_SLANG} ${CMAKE_SOURCE_DIR}/cmake/spv_to_header.py
     VERBATIM
 )
-add_custom_target(stucanvas_slang_shaders DEPENDS ${STUCANVAS_BLEND_HDR} ${STUCANVAS_NV12_HDR})
+add_custom_target(stucanvas_slang_shaders DEPENDS ${STUCANVAS_BLEND_HDR} ${STUCANVAS_NV12_HDR} ${STUCANVAS_EXTRA_SHADER_HDRS})
 
 add_library(stucanvas_backend
     src/stucanvas.backend.cpp
@@ -134,22 +182,51 @@ target_sources(stucanvas_backend
 )
 set_source_files_properties(src/stucanvas.filament_impl.cpp PROPERTIES COMPILE_FLAGS "-fno-rtti")
 set_target_properties(stucanvas_backend PROPERTIES CXX_SCAN_FOR_MODULES ON)
-target_include_directories(stucanvas_backend PRIVATE
-    ${CMAKE_SOURCE_DIR}/third_party/skia
-    ${CMAKE_SOURCE_DIR}/third_party/vulkan-headers/include
-    ${CMAKE_SOURCE_DIR}/third_party/vma/include
-    ${CMAKE_SOURCE_DIR}/third_party/stb
-    ${CMAKE_SOURCE_DIR}/third_party/filament/out/install/include
-    ${CMAKE_SOURCE_DIR}/third_party/filament/libs/bluevk/include
-    ${CMAKE_BINARY_DIR}/generated
+target_include_directories(stucanvas_backend
+    PUBLIC
+        ${CMAKE_SOURCE_DIR}/third_party/StuPlot/include
+    PRIVATE
+        ${CMAKE_SOURCE_DIR}/third_party/skia
+        ${CMAKE_SOURCE_DIR}/third_party/vulkan-headers/include
+        ${CMAKE_SOURCE_DIR}/third_party/vma/include
+        ${CMAKE_SOURCE_DIR}/third_party/stb
+        ${CMAKE_SOURCE_DIR}/third_party/filament/out/install/include
+        ${CMAKE_SOURCE_DIR}/third_party/filament/libs/bluevk/include
+        ${CMAKE_BINARY_DIR}/generated
 )
-target_compile_definitions(stucanvas_backend PRIVATE SK_GANESH SK_VULKAN)
+target_compile_definitions(stucanvas_backend PRIVATE
+    SK_GANESH
+    SK_VULKAN
+    STUCANVAS_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
 
 set(STUCANVAS_SKIA_OUT "${CMAKE_SOURCE_DIR}/third_party/skia/out/Release")
 set(STUCANVAS_FILAMENT_LIB "${CMAKE_SOURCE_DIR}/third_party/filament/out/install/lib/x86_64")
+add_library(stucanvas_imgui STATIC
+    ${CMAKE_SOURCE_DIR}/third_party/imgui/imgui.cpp
+    ${CMAKE_SOURCE_DIR}/third_party/imgui/imgui_draw.cpp
+    ${CMAKE_SOURCE_DIR}/third_party/imgui/imgui_tables.cpp
+    ${CMAKE_SOURCE_DIR}/third_party/imgui/imgui_widgets.cpp
+    ${CMAKE_SOURCE_DIR}/third_party/imgui/backends/imgui_impl_sdl3.cpp
+    ${CMAKE_SOURCE_DIR}/third_party/imgui/backends/imgui_impl_vulkan.cpp
+)
+target_include_directories(stucanvas_imgui
+    PUBLIC
+        ${CMAKE_SOURCE_DIR}/third_party/imgui
+        ${CMAKE_SOURCE_DIR}/third_party/imgui/backends
+        ${CMAKE_SOURCE_DIR}/third_party/vulkan-headers/include
+)
+target_link_libraries(stucanvas_imgui
+    PUBLIC
+        SDL3::SDL3
+        vulkan
+)
+
 target_link_libraries(stucanvas_backend
     PUBLIC
         TBB::tbb
+        cpptrace::cpptrace
+        stucanvas_imgui
     PRIVATE
         stucanvas_geometry_backends
         stucanvas_physics_backends
@@ -254,4 +331,37 @@ if(STUCANVAS_BUILD_TESTS)
 
     add_executable(stucanvas_cycles_zerocopy_demo tests/cycles_zerocopy_demo.cpp)
     target_link_libraries(stucanvas_cycles_zerocopy_demo PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_steel_cube_to_sphere_morph_video tests/steel_cube_to_sphere_morph_video.cpp)
+    target_link_libraries(stucanvas_steel_cube_to_sphere_morph_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_extreme_world_video_demo tests/extreme_world_video_demo.cpp)
+    target_link_libraries(stucanvas_extreme_world_video_demo PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_geogebra_dag_animation_video tests/geogebra_dag_animation_video.cpp)
+    target_link_libraries(stucanvas_geogebra_dag_animation_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_ssd_transistor_video tests/ssd_transistor_video.cpp)
+    target_link_libraries(stucanvas_ssd_transistor_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_gear_reducer_video tests/gear_reducer_video.cpp)
+    target_link_libraries(stucanvas_gear_reducer_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_scanvas_vector_preview tests/scanvas_vector_preview.cpp)
+    target_link_libraries(stucanvas_scanvas_vector_preview PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_svgx_write_preview tests/svgx_write_preview.cpp)
+    target_link_libraries(stucanvas_svgx_write_preview PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_riemann_hypothesis_video tests/riemann_hypothesis_video.cpp)
+    target_link_libraries(stucanvas_riemann_hypothesis_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_luisa_glass_morph_preview tests/luisa_glass_morph_preview.cpp)
+    target_link_libraries(stucanvas_luisa_glass_morph_preview PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_luisa_showcase_export tests/luisa_showcase_export.cpp)
+    target_link_libraries(stucanvas_luisa_showcase_export PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_cloth_cycles_preview tests/cloth_cycles_preview.cpp)
+    target_link_libraries(stucanvas_cloth_cycles_preview PRIVATE stucanvas_backend)
 endif()

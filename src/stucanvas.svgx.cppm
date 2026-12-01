@@ -6,6 +6,7 @@ module;
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 export module stucanvas.svgx;
@@ -56,7 +57,7 @@ enum class SvgXPaintOrder : std::uint8_t { FillAndStroke = 0, StrokeAndFill = 1 
 enum class SvgXShapeRendering : std::uint8_t { OptimizeSpeed = 0, CrispEdges = 1, GeometricPrecision = 2 };
 enum class SvgXImageKind : std::uint8_t { Png = 0, Jpeg = 1, Gif = 2, Webp = 3, Svg = 4 };
 enum class SvgXMaskKind : std::uint8_t { Luminance = 0, Alpha = 1 };
-enum class SvgXPathVerb : std::uint8_t { MoveTo = 0, LineTo = 1, QuadTo = 2, CubicTo = 3, Close = 4 };
+enum class SvgXPathVerb : std::uint8_t { MoveTo = 0, LineTo = 1, QuadTo = 2, CubicTo = 3, Close = 4, ConicTo = 5 };
 enum class SvgXNodeKind : std::uint8_t { Group = 0, Path = 1, Image = 2, Text = 3 };
 
 // Full Skia / SVG blend modes (matches SkBlendMode ordering).
@@ -185,6 +186,7 @@ struct SvgXTrimPathEffect {
     double startT{0.0};
     double stopT{1.0};
     bool inverted{false};
+    bool strokeOnly{false};
 };
 
 struct SvgXPerlinNoise {
@@ -257,11 +259,13 @@ struct SvgXSkiaAttrs {
     SvgXDiscretePathEffect discretePath{};
     SvgXTrimPathEffect trimPath{};
 
-    // Shaders & Gradients
-    std::string skslShader{};
-    std::vector<float> skslUniforms{};
-    SvgXPerlinNoise perlinNoise{};
-    SvgXSweepGradient sweepGradient{};
+    // Shaders & Gradients (mutually exclusive custom shader payload)
+    struct SvgXSkSLShader {
+        std::string source{};
+        std::vector<float> uniforms{};
+    };
+    using SvgXCustomShader = std::variant<std::monostate, SvgXSweepGradient, SvgXPerlinNoise, SvgXSkSLShader>;
+    SvgXCustomShader customShader{};
     SvgXGradientColorSpace gradientColorSpace{SvgXGradientColorSpace::Destination};
     bool gradientInPremul{false};
 
@@ -332,6 +336,7 @@ struct SvgXPathSegment {
     double y1{0.0};
     double x2{0.0};
     double y2{0.0};
+    double weight{1.0}; // rational weight for ConicTo
 };
 
 struct SvgXPath {
@@ -622,15 +627,37 @@ struct SvgXText {
     SvgXGroup flattened;
 };
 
+using SvgXNodePayload = std::variant<SvgXGroup, SvgXPath, SvgXImage, SvgXText>;
+
 struct SvgXNode {
     std::string id{};
-    SvgXNodeKind kind{SvgXNodeKind::Group};
     SvgXTransform absTransform{};
     SvgXSkiaAttrs skia{};
-    SvgXGroup group{};
-    SvgXPath path{};
-    SvgXImage image{};
-    SvgXText text{};
+    SvgXNodePayload payload{SvgXGroup{}};
+
+    [[nodiscard]] SvgXNodeKind kind() const noexcept {
+        return static_cast<SvgXNodeKind>(payload.index());
+    }
+    [[nodiscard]] bool isGroup() const noexcept { return std::holds_alternative<SvgXGroup>(payload); }
+    [[nodiscard]] bool isPath() const noexcept { return std::holds_alternative<SvgXPath>(payload); }
+    [[nodiscard]] bool isImage() const noexcept { return std::holds_alternative<SvgXImage>(payload); }
+    [[nodiscard]] bool isText() const noexcept { return std::holds_alternative<SvgXText>(payload); }
+    [[nodiscard]] SvgXGroup& asGroup() { return std::get<SvgXGroup>(payload); }
+    [[nodiscard]] const SvgXGroup& asGroup() const { return std::get<SvgXGroup>(payload); }
+    [[nodiscard]] SvgXPath& asPath() { return std::get<SvgXPath>(payload); }
+    [[nodiscard]] const SvgXPath& asPath() const { return std::get<SvgXPath>(payload); }
+    [[nodiscard]] SvgXImage& asImage() { return std::get<SvgXImage>(payload); }
+    [[nodiscard]] const SvgXImage& asImage() const { return std::get<SvgXImage>(payload); }
+    [[nodiscard]] SvgXText& asText() { return std::get<SvgXText>(payload); }
+    [[nodiscard]] const SvgXText& asText() const { return std::get<SvgXText>(payload); }
+    [[nodiscard]] SvgXGroup* tryGroup() noexcept { return std::get_if<SvgXGroup>(&payload); }
+    [[nodiscard]] const SvgXGroup* tryGroup() const noexcept { return std::get_if<SvgXGroup>(&payload); }
+    [[nodiscard]] SvgXPath* tryPath() noexcept { return std::get_if<SvgXPath>(&payload); }
+    [[nodiscard]] const SvgXPath* tryPath() const noexcept { return std::get_if<SvgXPath>(&payload); }
+    [[nodiscard]] SvgXImage* tryImage() noexcept { return std::get_if<SvgXImage>(&payload); }
+    [[nodiscard]] const SvgXImage* tryImage() const noexcept { return std::get_if<SvgXImage>(&payload); }
+    [[nodiscard]] SvgXText* tryText() noexcept { return std::get_if<SvgXText>(&payload); }
+    [[nodiscard]] const SvgXText* tryText() const noexcept { return std::get_if<SvgXText>(&payload); }
 };
 
 struct SvgXDocument {
@@ -653,5 +680,68 @@ struct SvgXDocument {
 void setSvgXNodeTransform(SvgXNode& node, const SvgXTransform& transform) noexcept;
 void setSvgXNodeOpacity(SvgXNode& node, double opacity) noexcept;
 void setSvgXNodeTrimPath(SvgXNode& node, double startT, double stopT, bool inverted = false) noexcept;
+
+enum class SvgXWriteEasing : std::uint8_t {
+    Linear = 0,
+    SmoothStep = 1,
+    EaseInOutCubic = 2,
+    EaseOutCubic = 3,
+    EaseInOutQuad = 4
+};
+
+enum class SvgXWriteOrder : std::uint8_t {
+    Sequential = 0,
+    Staggered = 1,
+    Simultaneous = 2
+};
+
+struct SvgXWriteAnimationConfig {
+    double strokeRatio{0.68};
+    double fillStartRatio{0.68}; // >= strokeRatio -> strict stroke-then-fill; < strokeRatio -> smooth overlap
+    SvgXWriteOrder order{SvgXWriteOrder::Staggered};
+    double lagRatio{0.25};       // 0.0 = simultaneous, 1.0 = strict sequential
+    SvgXWriteEasing strokeEasing{SvgXWriteEasing::EaseInOutCubic};
+    SvgXWriteEasing fillEasing{SvgXWriteEasing::SmoothStep};
+
+    // Synthesize a temporary outline stroke for fill-only paths (e.g. Typst formulas / text glyphs)
+    bool synthesizeStrokeIfMissing{true};
+    bool inheritFillColorForSynthesizedStroke{true};
+    SvgXColor synthesizedStrokeColor{255, 255, 255, 255};
+    double synthesizedStrokeWidth{1.8};
+    bool fadeOutSynthesizedStrokeAfterFill{true};
+
+    // Optional stroke style overrides
+    std::optional<SvgXColor> overrideStrokeColor{};
+    std::optional<double> overrideStrokeWidth{};
+    SvgXLineCap strokeCap{SvgXLineCap::Round};
+    SvgXLineJoin strokeJoin{SvgXLineJoin::Round};
+
+    // Optional writing glow around active stroke
+    bool enableStrokeGlow{false};
+    double strokeGlowSigma{2.5};
+    SvgXColor strokeGlowColor{80, 220, 255, 220};
+
+    bool reverse{false};
+};
+
+class SvgXWriteAnimationFactory {
+public:
+    explicit SvgXWriteAnimationFactory(SvgXDocument sourceDoc, SvgXWriteAnimationConfig config = {});
+
+    [[nodiscard]] std::size_t pathCount() const noexcept { return pathCount_; }
+    [[nodiscard]] const SvgXWriteAnimationConfig& config() const noexcept { return config_; }
+    void setConfig(SvgXWriteAnimationConfig config) noexcept { config_ = std::move(config); }
+
+    [[nodiscard]] SvgXDocument sampleAt(double progress) const;
+
+private:
+    SvgXDocument sourceDoc_{};
+    SvgXWriteAnimationConfig config_{};
+    std::size_t pathCount_{0};
+};
+
+[[nodiscard]] SvgXDocument applySvgXWriteAnimation(const SvgXDocument& sourceDoc,
+                                                   double progress,
+                                                   const SvgXWriteAnimationConfig& config = {});
 
 } // namespace stucanvas::svgx

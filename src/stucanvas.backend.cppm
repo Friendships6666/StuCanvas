@@ -3,6 +3,9 @@ module;
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -304,5 +307,55 @@ private:
     std::unordered_map<NodeId, DagNode> nodes_;
     std::unordered_map<NodeId, std::vector<NodeId>> dependents_;
 };
+
+// =========================================================================
+// Structured Bilingual Diagnostics & Stacktrace (cpptrace)
+// =========================================================================
+
+enum class DiagnosticLanguage : std::uint8_t { Auto, English, Chinese };
+
+[[nodiscard]] bool isChineseLocale() noexcept;
+void setDiagnosticLanguage(DiagnosticLanguage lang) noexcept;
+[[nodiscard]] DiagnosticLanguage diagnosticLanguage() noexcept;
+
+class StuCanvasError : public std::runtime_error {
+public:
+    StuCanvasError(std::string formattedReport,
+                   std::string subsystem,
+                   std::string enTitle,
+                   std::string zhTitle);
+
+    [[nodiscard]] const std::string& subsystem() const noexcept { return subsystem_; }
+    [[nodiscard]] const std::string& enTitle() const noexcept { return enTitle_; }
+    [[nodiscard]] const std::string& zhTitle() const noexcept { return zhTitle_; }
+
+private:
+    std::string subsystem_;
+    std::string enTitle_;
+    std::string zhTitle_;
+};
+
+[[nodiscard]] std::string formatTracedError(
+    std::string_view subsystem,
+    std::string_view enTitle,
+    std::string_view zhTitle,
+    std::string_view enDetail,
+    std::string_view zhDetail,
+    std::string_view enHint = {},
+    std::string_view zhHint = {},
+    std::size_t skipFrames = 1,
+    DiagnosticLanguage langOverride = DiagnosticLanguage::Auto);
+
+[[noreturn]] void throwTracedError(
+    std::string_view subsystem,
+    std::string_view enTitle,
+    std::string_view zhTitle,
+    std::string_view enDetail,
+    std::string_view zhDetail,
+    std::string_view enHint = {},
+    std::string_view zhHint = {},
+    std::size_t skipFrames = 1);
+
+void installTerminateHandler() noexcept;
 
 } // namespace stucanvas::backend

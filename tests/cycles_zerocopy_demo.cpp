@@ -15,11 +15,11 @@ int main() {
     GraphicsHub hub(cfg);
 
     GeometryGraph geom;
-    const std::uint32_t floorId = geom.createBoxMesh3(Point3d{14.0, 0.2, 14.0}, true);
-    const std::uint32_t sphereId = geom.createSphereMesh3(1.1, 48);
-    const std::uint32_t torusId = geom.createTorusMesh3(1.4, 0.35, 64);
+    const std::uint32_t floorId = geom.createBoxMesh3({.size = Point3d{14.0, 0.2, 14.0}, .centered = true});
+    const std::uint32_t sphereId = geom.createSphereMesh3({.radius = 1.1, .circularSegments = 48});
+    const std::uint32_t torusId = geom.createTorusMesh3({.majorRadius = 1.4, .minorRadius = 0.35, .circularSegments = 64});
     for (const std::uint32_t id : {floorId, sphereId, torusId}) {
-        geom.evaluateNode(id);
+        geom.evaluate(id);
     }
 
     ArtStore art;
@@ -63,7 +63,6 @@ int main() {
     ArtScene3DConfig sceneCfg{};
     sceneCfg.msaaSamples = 4;
     sceneCfg.clearColor = {0.20f, 0.32f, 0.52f, 1.0f};
-    sceneCfg.enableGlobalNormalization = false;
     sceneCfg.camera.eye = {3.8, 2.6, 4.6};
     sceneCfg.camera.target = {0.0, 0.85, 0.0};
     sceneCfg.camera.fovDegrees = 38.0;
@@ -82,7 +81,7 @@ int main() {
     sceneCfg.backend = Scene3DBackend::Filament;
     const GpuImageHandle filamentImg = hub.drawScene3D(1280, 720, geom, art, sceneCfg);
 
-    static_cast<void>(hub.submit());
+    static_cast<void>(hub.submitAndReclaim());
     hub.exportPng(cyclesImg, "export/cycles_zerocopy_optix_test.png");
     hub.exportPng(filamentImg, "export/filament_unified_draw_test.png");
     hub.waitIdle();

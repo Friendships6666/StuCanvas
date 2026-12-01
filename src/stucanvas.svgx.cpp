@@ -3,6 +3,7 @@ module;
 #include "svg_usvg_ffi.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -427,19 +428,21 @@ SvgXMask toMask(const ScSvgXMask& m) {
 SvgXNode toNode(const ScSvgXNode& n) {
     SvgXNode out;
     out.id = toStr(n.id);
-    out.kind = static_cast<SvgXNodeKind>(n.kind);
     out.absTransform = toTransform(n.abs_transform);
-    if (out.kind == SvgXNodeKind::Group) {
-        out.group = toGroup(n.group);
-        out.skia.blendMode = out.group.blendMode;
-        out.skia.saveLayer = out.group.shouldIsolate;
-    } else if (out.kind == SvgXNodeKind::Path) {
-        out.path = toPath(n.path);
-        out.skia.antiAlias = (out.path.renderingMode == SvgXShapeRendering::GeometricPrecision);
-    } else if (out.kind == SvgXNodeKind::Image) {
-        out.image = toImage(n.image);
-    } else if (out.kind == SvgXNodeKind::Text) {
-        out.text = toText(n.text);
+    const auto k = static_cast<SvgXNodeKind>(n.kind);
+    if (k == SvgXNodeKind::Group) {
+        SvgXGroup g = toGroup(n.group);
+        out.skia.blendMode = g.blendMode;
+        out.skia.saveLayer = g.shouldIsolate;
+        out.payload = std::move(g);
+    } else if (k == SvgXNodeKind::Path) {
+        SvgXPath p = toPath(n.path);
+        out.skia.antiAlias = (p.renderingMode == SvgXShapeRendering::GeometricPrecision);
+        out.payload = std::move(p);
+    } else if (k == SvgXNodeKind::Image) {
+        out.payload = toImage(n.image);
+    } else if (k == SvgXNodeKind::Text) {
+        out.payload = toText(n.text);
     }
     return out;
 }
@@ -612,22 +615,22 @@ SvgXDocument createSVGXFromTypstFile(std::string_view filePath, int pageIndex) {
 
 std::size_t countSvgXNodes(const SvgXNode& node) noexcept {
     std::size_t count = 1;
-    if (node.kind == SvgXNodeKind::Group) {
-        for (const auto& child : node.group.children) count += countSvgXNodes(child);
-    } else if (node.kind == SvgXNodeKind::Text) {
-        for (const auto& child : node.text.flattened.children) count += countSvgXNodes(child);
+    if (const auto* g = node.tryGroup()) {
+        for (const auto& child : g->children) count += countSvgXNodes(child);
+    } else if (const auto* t = node.tryText()) {
+        for (const auto& child : t->flattened.children) count += countSvgXNodes(child);
     }
     return count;
 }
 
 SvgXNode* findSvgXNodeById(SvgXNode& node, std::string_view id) noexcept {
     if (!id.empty() && node.id == id) return &node;
-    if (node.kind == SvgXNodeKind::Group) {
-        for (auto& child : node.group.children) {
+    if (auto* g = node.tryGroup()) {
+        for (auto& child : g->children) {
             if (auto* found = findSvgXNodeById(child, id)) return found;
         }
-    } else if (node.kind == SvgXNodeKind::Text) {
-        for (auto& child : node.text.flattened.children) {
+    } else if (auto* t = node.tryText()) {
+        for (auto& child : t->flattened.children) {
             if (auto* found = findSvgXNodeById(child, id)) return found;
         }
     }
@@ -639,22 +642,22 @@ const SvgXNode* findSvgXNodeById(const SvgXNode& node, std::string_view id) noex
 }
 
 void setSvgXNodeTransform(SvgXNode& node, const SvgXTransform& transform) noexcept {
-    if (node.kind == SvgXNodeKind::Group) {
-        node.group.transform = transform;
-    } else if (node.kind == SvgXNodeKind::Text) {
-        node.text.flattened.transform = transform;
+    if (auto* g = node.tryGroup()) {
+        g->transform = transform;
+    } else if (auto* t = node.tryText()) {
+        t->flattened.transform = transform;
     }
 }
 
 void setSvgXNodeOpacity(SvgXNode& node, double opacity) noexcept {
     const double clamped = std::clamp(opacity, 0.0, 1.0);
-    if (node.kind == SvgXNodeKind::Group) {
-        node.group.opacity = clamped;
-    } else if (node.kind == SvgXNodeKind::Path) {
-        node.path.fill.opacity = clamped;
-        node.path.stroke.opacity = clamped;
-    } else if (node.kind == SvgXNodeKind::Text) {
-        node.text.flattened.opacity = clamped;
+    if (auto* g = node.tryGroup()) {
+        g->opacity = clamped;
+    } else if (auto* p = node.tryPath()) {
+        p->fill.opacity = clamped;
+        p->stroke.opacity = clamped;
+    } else if (auto* t = node.tryText()) {
+        t->flattened.opacity = clamped;
     }
 }
 
@@ -665,15 +668,185 @@ void setSvgXNodeTrimPath(SvgXNode& node, double startT, double stopT, bool inver
     node.skia.trimPath.startT = s;
     node.skia.trimPath.stopT = e;
     node.skia.trimPath.inverted = inverted;
-    if (node.kind == SvgXNodeKind::Group) {
-        for (auto& child : node.group.children) {
+    if (auto* g = node.tryGroup()) {
+        for (auto& child : g->children) {
             setSvgXNodeTrimPath(child, s, e, inverted);
         }
-    } else if (node.kind == SvgXNodeKind::Text) {
-        for (auto& child : node.text.flattened.children) {
+    } else if (auto* t = node.tryText()) {
+        for (auto& child : t->flattened.children) {
             setSvgXNodeTrimPath(child, s, e, inverted);
         }
     }
+}
+
+namespace {
+
+double evalWriteEasing(SvgXWriteEasing easing, double t) noexcept {
+    t = std::clamp(t, 0.0, 1.0);
+    switch (easing) {
+        case SvgXWriteEasing::Linear:
+            return t;
+        case SvgXWriteEasing::SmoothStep:
+            return t * t * (3.0 - 2.0 * t);
+        case SvgXWriteEasing::EaseInOutCubic:
+            return (t < 0.5) ? (4.0 * t * t * t) : (1.0 - std::pow(-2.0 * t + 2.0, 3.0) * 0.5);
+        case SvgXWriteEasing::EaseOutCubic: {
+            const double inv = 1.0 - t;
+            return 1.0 - inv * inv * inv;
+        }
+        case SvgXWriteEasing::EaseInOutQuad:
+            return (t < 0.5) ? (2.0 * t * t) : (1.0 - std::pow(-2.0 * t + 2.0, 2.0) * 0.5);
+    }
+    return t;
+}
+
+std::size_t countWritePaths(const SvgXNode& node) noexcept {
+    if (const auto* p = node.tryPath()) {
+        return (p->visible && !p->segments.empty()) ? 1U : 0U;
+    }
+    std::size_t total = 0U;
+    if (const auto* g = node.tryGroup()) {
+        for (const auto& c : g->children) total += countWritePaths(c);
+    } else if (const auto* t = node.tryText()) {
+        for (const auto& c : t->flattened.children) total += countWritePaths(c);
+    }
+    return total;
+}
+
+void applyWriteToNode(SvgXNode& node,
+                      double globalP,
+                      const SvgXWriteAnimationConfig& cfg,
+                      std::size_t totalPaths,
+                      std::size_t& cursor) {
+    if (auto* g = node.tryGroup()) {
+        for (auto& c : g->children) {
+            applyWriteToNode(c, globalP, cfg, totalPaths, cursor);
+        }
+        return;
+    }
+    if (auto* t = node.tryText()) {
+        for (auto& c : t->flattened.children) {
+            applyWriteToNode(c, globalP, cfg, totalPaths, cursor);
+        }
+        return;
+    }
+    auto* pathPtr = node.tryPath();
+    if (pathPtr == nullptr || !pathPtr->visible || pathPtr->segments.empty()) {
+        return;
+    }
+
+    const std::size_t idx = cursor++;
+    double localT = globalP;
+    if (totalPaths > 1U) {
+        if (cfg.order == SvgXWriteOrder::Sequential) {
+            localT = std::clamp(globalP * static_cast<double>(totalPaths) - static_cast<double>(idx), 0.0, 1.0);
+        } else if (cfg.order == SvgXWriteOrder::Staggered) {
+            const double lag = std::clamp(cfg.lagRatio, 0.0, 1.0);
+            if (lag > 1e-6) {
+                const double span = 1.0 / (1.0 + lag * static_cast<double>(totalPaths - 1U));
+                const double start = static_cast<double>(idx) * lag * span;
+                localT = std::clamp((globalP - start) / std::max(1e-6, span), 0.0, 1.0);
+            }
+        }
+    }
+
+    const double strokeRatio = std::clamp(cfg.strokeRatio, 0.01, 1.0);
+    const double fillStart = std::clamp(cfg.fillStartRatio, 0.0, 0.999);
+    const double strokeT = evalWriteEasing(cfg.strokeEasing, std::clamp(localT / strokeRatio, 0.0, 1.0));
+    const double fillT = evalWriteEasing(cfg.fillEasing, std::clamp((localT - fillStart) / std::max(1e-4, 1.0 - fillStart), 0.0, 1.0));
+
+    auto& path = *pathPtr;
+    const bool wasStrokePresent = path.stroke.present &&
+                                  path.stroke.paint.kind != SvgXPaintKind::None &&
+                                  path.stroke.width > 0.0;
+    bool synthesized = false;
+    if (!wasStrokePresent && cfg.synthesizeStrokeIfMissing) {
+        synthesized = true;
+        path.stroke.present = true;
+        path.stroke.width = cfg.synthesizedStrokeWidth;
+        path.stroke.lineCap = cfg.strokeCap;
+        path.stroke.lineJoin = cfg.strokeJoin;
+        path.stroke.opacity = 1.0;
+        if (cfg.inheritFillColorForSynthesizedStroke &&
+            path.fill.present &&
+            path.fill.paint.kind != SvgXPaintKind::None) {
+            path.stroke.paint = path.fill.paint;
+            path.stroke.opacity = path.fill.opacity;
+        } else {
+            path.stroke.paint = SvgXPaint{};
+            path.stroke.paint.kind = SvgXPaintKind::Color;
+            path.stroke.paint.color = cfg.synthesizedStrokeColor;
+            path.stroke.paint.opacity = 1.0;
+        }
+    }
+
+    if (path.stroke.present) {
+        if (cfg.overrideStrokeColor.has_value()) {
+            path.stroke.paint.kind = SvgXPaintKind::Color;
+            path.stroke.paint.color = *cfg.overrideStrokeColor;
+            path.stroke.paint.opacity = 1.0;
+        }
+        if (cfg.overrideStrokeWidth.has_value()) {
+            path.stroke.width = *cfg.overrideStrokeWidth;
+        }
+        if (synthesized && cfg.fadeOutSynthesizedStrokeAfterFill) {
+            path.stroke.opacity *= std::clamp(1.0 - fillT, 0.0, 1.0);
+        }
+        if (strokeT <= 1e-4 || path.stroke.opacity <= 1e-4) {
+            path.stroke.present = false;
+        } else if (strokeT < 0.9999) {
+            node.skia.trimPath.enabled = true;
+            node.skia.trimPath.startT = 0.0;
+            node.skia.trimPath.stopT = strokeT;
+            node.skia.trimPath.inverted = false;
+            node.skia.trimPath.strokeOnly = true;
+        } else {
+            node.skia.trimPath.enabled = false;
+        }
+    }
+
+    if (path.fill.present) {
+        if (fillT <= 1e-4) {
+            path.fill.present = false;
+        } else {
+            path.fill.opacity *= fillT;
+        }
+    }
+
+    if (cfg.enableStrokeGlow && path.stroke.present && strokeT > 1e-4) {
+        node.skia.dropShadow.enabled = true;
+        node.skia.dropShadow.shadowOnly = false;
+        node.skia.dropShadow.dx = 0.0;
+        node.skia.dropShadow.dy = 0.0;
+        node.skia.dropShadow.sigmaX = cfg.strokeGlowSigma;
+        node.skia.dropShadow.sigmaY = cfg.strokeGlowSigma;
+        node.skia.dropShadow.color = cfg.strokeGlowColor;
+    }
+}
+
+} // namespace
+
+SvgXWriteAnimationFactory::SvgXWriteAnimationFactory(SvgXDocument sourceDoc, SvgXWriteAnimationConfig config)
+    : sourceDoc_(std::move(sourceDoc)),
+      config_(std::move(config)),
+      pathCount_(countWritePaths(sourceDoc_.root)) {}
+
+SvgXDocument SvgXWriteAnimationFactory::sampleAt(double progress) const {
+    SvgXDocument out = sourceDoc_;
+    double p = std::clamp(progress, 0.0, 1.0);
+    if (config_.reverse) {
+        p = 1.0 - p;
+    }
+    std::size_t cursor = 0U;
+    applyWriteToNode(out.root, p, config_, pathCount_, cursor);
+    return out;
+}
+
+SvgXDocument applySvgXWriteAnimation(const SvgXDocument& sourceDoc,
+                                     double progress,
+                                     const SvgXWriteAnimationConfig& config) {
+    SvgXWriteAnimationFactory factory(sourceDoc, config);
+    return factory.sampleAt(progress);
 }
 
 } // namespace stucanvas::svgx

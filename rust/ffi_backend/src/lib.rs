@@ -1699,9 +1699,9 @@ fn convert_node(arena: &mut SvgXArena, node: &usvg::Node) -> ScSvgXNode {
         },
         usvg::Node::Text(t) => ScSvgXNode {
             id: arena.alloc_str(t.id()),
-            kind: 3,
+            kind: 0,
             abs_transform: convert_transform(t.abs_transform()),
-            text: convert_text(arena, t),
+            group: convert_group(arena, t.flattened()),
             ..Default::default()
         },
     }
@@ -1741,15 +1741,20 @@ pub unsafe extern "C" fn sc_usvg_parse_str(
         return 2;
     };
     let mut opt = usvg::Options::default();
+    static EMPTY_FONT_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     static FONT_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    let db = FONT_DB.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        db.set_sans_serif_family("DejaVu Sans");
-        db.set_serif_family("DejaVu Serif");
-        db.set_monospace_family("DejaVu Sans Mono");
-        Arc::new(db)
-    });
+    let db = if svg_str.contains("<text") || svg_str.contains("<tspan") {
+        FONT_DB.get_or_init(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            db.set_sans_serif_family("DejaVu Sans");
+            db.set_serif_family("DejaVu Serif");
+            db.set_monospace_family("DejaVu Sans Mono");
+            Arc::new(db)
+        })
+    } else {
+        EMPTY_FONT_DB.get_or_init(|| Arc::new(usvg::fontdb::Database::new()))
+    };
     opt.fontdb = Arc::clone(db);
     let Ok(tree) = usvg::Tree::from_str(svg_str, &opt) else {
         return 3;

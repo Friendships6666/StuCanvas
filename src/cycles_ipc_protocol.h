@@ -49,7 +49,8 @@ struct RenderRequestHeader {
     std::uint32_t meshCount{0};
     std::uint32_t instanceCount{0};
     std::uint32_t lightCount{0};
-    std::uint32_t pad0{0};
+    std::uint32_t volumeMaterialCount{0};
+    std::uint32_t volumeCount{0};
 
     std::uint64_t sceneMemfdBytes{0};
     std::uint64_t outputMemfdBytes{0};
@@ -111,6 +112,40 @@ struct LightRecord {
     float intensity{1.0f};
     float spotInnerConeRad{0.35f};
     float spotOuterConeRad{0.65f};
+};
+
+struct VolumeMaterialRecord {
+    float scatteringColor[4]{0.85f, 0.87f, 0.92f, 1.0f};
+    float absorptionColor[3]{0.15f, 0.15f, 0.18f};
+    float densityScale{1.5f};
+    float anisotropy{0.25f};
+    float emissionStrength{0.0f};
+    float emissionColor[3]{1.0f, 0.55f, 0.12f};
+    float blackbodyIntensity{1.0f};
+    float blackbodyTint[3]{1.0f, 0.90f, 0.78f};
+    float temperatureScale{1400.0f};
+    float stepSize{0.05f};
+};
+
+struct VolumeRecord {
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t depth{0};
+    std::uint32_t volumeMaterialIdx{0};
+    float boundsMin[3]{-1.0f, -1.0f, -1.0f};
+    float boundsMax[3]{1.0f, 1.0f, 1.0f};
+    float modelMatrixCols[16]{
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f};
+    std::uint8_t hasTemperature{0};
+    std::uint8_t hasFlame{0};
+    std::uint8_t pad[2]{0, 0};
+    std::uint64_t contentHash{0};
+    std::uint64_t densityOffset{0};
+    std::uint64_t temperatureOffset{0};
+    std::uint64_t flameOffset{0};
 };
 
 struct RenderReply {

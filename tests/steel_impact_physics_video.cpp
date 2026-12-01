@@ -438,11 +438,11 @@ int main() {
     // 3. Build 3D Geometry Assets
     // =========================================================================
     GeometryGraph geom;
-    const std::uint32_t floorMeshId = geom.createBoxMesh3(Point3d{90.0, 1.0, 90.0}, true);
-    const std::uint32_t cubeMeshId = geom.createBoxMesh3(Point3d{kCubeSize, kCubeSize, kCubeSize}, true);
-    const std::uint32_t sphereMeshId = geom.createSphereMesh3(kSphereRadius, 48);
+    const std::uint32_t floorMeshId = geom.createBoxMesh3({.size = Point3d{90.0, 1.0, 90.0}, .centered = true});
+    const std::uint32_t cubeMeshId = geom.createBoxMesh3({.size = Point3d{kCubeSize, kCubeSize, kCubeSize}, .centered = true});
+    const std::uint32_t sphereMeshId = geom.createSphereMesh3({.radius = kSphereRadius, .circularSegments = 48});
     for (const std::uint32_t id : {floorMeshId, cubeMeshId, sphereMeshId}) {
-        geom.evaluateNode(id);
+        geom.evaluate(id);
     }
 
     // Continuous fractional step lookup with linear/slerp interpolation
@@ -509,15 +509,13 @@ int main() {
         return simT * kSimHz;
     };
 
-    NormalizationFrame3D lockedNorm{};
     {
         ArtScene3DConfig initCfg{};
         initCfg.msaaSamples = 4;
         initCfg.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-        initCfg.enableGlobalNormalization = true;
         buildItemsForContinuousStep(0.0, initCfg.items);
-        static_cast<void>(hub.renderGeometryScene3D(1300, 1180, geom, art, initCfg, &lockedNorm));
-        static_cast<void>(hub.submit());
+        static_cast<void>(hub.renderGeometryScene3D(1300, 1180, geom, art, initCfg));
+        static_cast<void>(hub.submitAndReclaim());
     }
 
     const std::array<SvgXDocument, 4> typstCards{
@@ -576,9 +574,6 @@ int main() {
         ArtScene3DConfig scCfg{};
         scCfg.msaaSamples = 4;
         scCfg.clearColor = {0.07f, 0.11f, 0.18f, 1.0f};
-        scCfg.enableGlobalNormalization = true;
-        scCfg.useLockedNormalization = true;
-        scCfg.lockedNormalization = lockedNorm;
 
         const double orbit = 0.62 + t * 0.095;
         const double camRadius = 18.5 + 4.5 * smoothstep01((t - 25.0) / 20.0);
@@ -608,7 +603,7 @@ int main() {
 
         const GpuImageHandle finalFrame = hub.blendImages(bgCanvas, {typLayerDesc, threeDDesc});
         hub.encodeVideoFrame(enc, finalFrame, static_cast<std::int64_t>(f));
-        static_cast<void>(hub.submit());
+        static_cast<void>(hub.submitAndReclaim());
 
         if (f == 120) {
             hub.exportPng(finalFrame, "export/steel_impact_ch1.png");

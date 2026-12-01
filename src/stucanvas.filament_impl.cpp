@@ -355,6 +355,7 @@ struct CachedMeshEntry {
     filament::VertexBuffer* vb{nullptr};
     filament::IndexBuffer* ib{nullptr};
     filament::math::double3 localCenter{0.0, 0.0, 0.0};
+    double localScale{1.0};
     filament::math::float3 boxCenter{0.0f, 0.0f, 0.0f};
     filament::math::float3 boxHalf{1.0f, 1.0f, 1.0f};
 };
@@ -654,12 +655,12 @@ bool FilamentContext::hasCachedTexture(std::uint64_t contentHash) const noexcept
     return impl_->textureCache.find(contentHash) != impl_->textureCache.end();
 }
 
-FilamentNormalizationResult FilamentContext::render(const FilamentRenderRequest& req) {
+void FilamentContext::render(const FilamentRenderRequest& req) {
     if (impl_ == nullptr || impl_->engine == nullptr || req.width == 0 || req.height == 0) {
         throw std::runtime_error("FilamentContext::render: invalid request");
     }
 
-    // 1. f64 -> f32 Global Similarity Normalization
+    // 1. Automatic f64 -> f32 Global Similarity Normalization (maps arbitrary f64 world bounds to [-1, 1] without fixed-AABB API)
     filament::math::double3 minPt{
         std::numeric_limits<double>::infinity(),
         std::numeric_limits<double>::infinity(),
@@ -690,20 +691,14 @@ FilamentNormalizationResult FilamentContext::render(const FilamentRenderRequest&
         }
     }
 
-    FilamentNormalizationResult norm{};
-    if (req.useLockedNormalization) {
-        norm.center = req.lockedCenter;
-        norm.scale = req.lockedScale > 0.0 ? req.lockedScale : 1.0;
-    } else if (req.enableGlobalNormalization && hasAnyVertex) {
-        const filament::math::double3 center = 0.5 * (minPt + maxPt);
+    filament::math::double3 normCenter{0.0, 0.0, 0.0};
+    double normScale = 1.0;
+    if (hasAnyVertex) {
+        normCenter = 0.5 * (minPt + maxPt);
         const filament::math::double3 halfExt = 0.5 * (maxPt - minPt);
         const double maxHalf = std::max({halfExt.x, halfExt.y, halfExt.z, 1e-12});
-        norm.center = {center.x, center.y, center.z};
-        norm.scale = 1.0 / maxHalf;
+        normScale = 1.0 / maxHalf;
     }
-
-    const filament::math::double3 normCenter{norm.center[0], norm.center[1], norm.center[2]};
-    const double normScale = norm.scale;
 
     // 2. Environment IBL (3-band Hemisphere SH irradiance + prefiltered reflection cubemap)
     std::uint64_t envKey = fnv1aHashBytes(&req.environment.skyColor, sizeof(req.environment.skyColor));
@@ -978,11 +973,11 @@ FilamentNormalizationResult FilamentContext::render(const FilamentRenderRequest&
                     mesh.positions[srcIdx * 3 + 0],
                     mesh.positions[srcIdx * 3 + 1],
                     mesh.positions[srcIdx * 3 + 2]};
-                const filament::math::double3 lpRel = lpRaw - lCenter;
+                const filament::math::double3 lpNorm = (lpRaw - lCenter) * lScale;
                 const filament::math::float3 fp{
-                    static_cast<float>(lpRel.x),
-                    static_cast<float>(lpRel.y),
-                    static_cast<float>(lpRel.z)};
+                    static_cast<float>(lpNorm.x),
+                    static_cast<float>(lpNorm.y),
+                    static_cast<float>(lpNorm.z)};
                 posData->push_back(fp);
 
                 const filament::math::float3 fn{
@@ -997,7 +992,6 @@ FilamentNormalizationResult FilamentContext::render(const FilamentRenderRequest&
                 tanData->push_back(filament::math::mat3f::packTangentFrame(
                     filament::math::mat3f{tangent, bitangent, fn}, sizeof(float)));
 
-                const auto lpNorm = lpRel * lScale;
                 if (mesh.uvs != nullptr) {
                     uv0Data->push_back({mesh.uvs[srcIdx * 2 + 0], mesh.uvs[srcIdx * 2 + 1]});
                 } else {
@@ -1160,6 +1154,7 @@ FilamentNormalizationResult FilamentContext::render(const FilamentRenderRequest&
             cached.vb = vb;
             cached.ib = ib;
             cached.localCenter = lCenter;
+            cached.localScale = lScale;
             cached.boxCenter = 0.5f * (bmin + bmax);
             cached.boxHalf = max(0.5f * (bmax - bmin), filament::math::float3{1e-4f});
             impl_->meshCache.emplace(meshKey, cached);
@@ -1231,7 +1226,8 @@ FilamentNormalizationResult FilamentContext::render(const FilamentRenderRequest&
             filament::math::mat4::scaling(normScale) *
             filament::math::mat4::translation(-normCenter) *
             modelD *
-            filament::math::mat4::translation(cached.localCenter);
+            filament::math::mat4::translation(cached.localCenter) *
+            filament::math::mat4::scaling(1.0 / cached.localScale);
         const filament::math::mat4f normXformF(normXform);
         auto ti = tcm.getInstance(ent);
         if (!ti.isValid()) {
@@ -1271,8 +1267,6 @@ FilamentNormalizationResult FilamentContext::render(const FilamentRenderRequest&
         em.destroy(le);
     }
     impl_->engine->destroy(swapChain);
-
-    return norm;
 }
 
 } // namespace stucanvas::graphics::filament_bridge

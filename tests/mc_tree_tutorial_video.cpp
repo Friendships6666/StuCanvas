@@ -403,14 +403,14 @@ int main() {
     std::vector<std::uint32_t> mcIdx;
     std::vector<float> mcUvs;
     buildMcCube24(mcPos, mcIdx, mcUvs);
-    const std::uint32_t mcCubeId = geom.createMesh3(mcPos.data(), 24, mcIdx.data(), mcIdx.size() / 3U);
-    const std::uint32_t cubeId = geom.createBoxMesh3({1.0, 1.0, 1.0}, true);
-    const std::uint32_t axeHandleId = geom.createBoxMesh3({0.14, 1.05, 0.14}, true);
-    const std::uint32_t axeBladeId = geom.createBoxMesh3({0.58, 0.42, 0.12}, true);
-    geom.evaluateNode(mcCubeId);
-    geom.evaluateNode(cubeId);
-    geom.evaluateNode(axeHandleId);
-    geom.evaluateNode(axeBladeId);
+    const std::uint32_t mcCubeId = geom.createMesh3({.positions = mcPos.data(), .vertexCount = 24, .indices = mcIdx.data(), .triangleCount = mcIdx.size() / 3U});
+    const std::uint32_t cubeId = geom.createBoxMesh3({.size = {1.0, 1.0, 1.0}, .centered = true});
+    const std::uint32_t axeHandleId = geom.createBoxMesh3({.size = {0.14, 1.05, 0.14}, .centered = true});
+    const std::uint32_t axeBladeId = geom.createBoxMesh3({.size = {0.58, 0.42, 0.12}, .centered = true});
+    geom.evaluate(mcCubeId);
+    geom.evaluate(cubeId);
+    geom.evaluate(axeHandleId);
+    geom.evaluate(axeBladeId);
 
     // Leaf positions (relative to center (0,0), y = 4..6)
     std::vector<std::array<double, 3>> leafCoords;
@@ -578,15 +578,13 @@ int main() {
     });
 
     // Lock normalization on frame 0 (full intact tree + ground)
-    NormalizationFrame3D lockedNorm{};
     {
         ArtScene3DConfig initCfg{};
         initCfg.msaaSamples = 4;
         initCfg.clearColor = {0.0f, 0.0f, 0.0f, 0.0f};
-        initCfg.enableGlobalNormalization = true;
         buildSceneItems(0.0, initCfg.items);
-        static_cast<void>(hub.renderGeometryScene3D(1300, 1180, geom, art, initCfg, &lockedNorm));
-        static_cast<void>(hub.submit());
+        static_cast<void>(hub.renderGeometryScene3D(1300, 1180, geom, art, initCfg));
+        static_cast<void>(hub.submitAndReclaim());
     }
 
     SvgXDocument bgDoc = buildStaticBackgroundSvg();
@@ -613,9 +611,6 @@ int main() {
         ArtScene3DConfig scCfg{};
         scCfg.msaaSamples = 4;
         scCfg.clearColor = {0.09f, 0.14f, 0.24f, 1.0f};
-        scCfg.enableGlobalNormalization = true;
-        scCfg.useLockedNormalization = true;
-        scCfg.lockedNormalization = lockedNorm;
 
         const double orbitAng = 0.65 + t * 0.28;
         const double camRadius = 11.2;
@@ -643,7 +638,7 @@ int main() {
 
         const GpuImageHandle finalFrame = hub.blendImages(bgCanvas, {typLayerDesc, threeDDesc});
         hub.encodeVideoFrame(enc, finalFrame, static_cast<std::int64_t>(f));
-        static_cast<void>(hub.submit());
+        static_cast<void>(hub.submitAndReclaim());
 
         if (f == 150) {
             hub.exportPng(finalFrame, "export/mc_tree_preview_ch1.png");

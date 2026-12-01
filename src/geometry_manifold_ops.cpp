@@ -240,6 +240,23 @@ extern "C" int sc_manifold_revolve_circle(double centerX, double centerY, double
     } catch (...) { clear(out); return 2; }
 }
 
+extern "C" int sc_manifold_revolve_rectangle(double minX, double minY, double maxX, double maxY,
+                                               std::int32_t segments, double degrees,
+                                               ScMeshBuffer* out) {
+    if (!out || !std::isfinite(minX) || !std::isfinite(minY) ||
+        !std::isfinite(maxX) || !std::isfinite(maxY) || !std::isfinite(degrees) ||
+        maxX <= minX || maxY <= minY || segments < 0 || degrees <= 0.0) {
+        return 1;
+    }
+    *out = ScMeshBuffer{};
+    try {
+        const double sx = maxX - minX;
+        const double sy = maxY - minY;
+        const auto section = CrossSection::Square(vec2(sx, sy), false).Translate(vec2(minX, minY));
+        return exportManifold(Manifold::Revolve(section.ToPolygons(), segments, degrees), out);
+    } catch (...) { clear(out); return 2; }
+}
+
 extern "C" int sc_manifold_transform_mesh3(
     const double* positions, std::uint64_t vertexCount,
     const std::uint32_t* indices, std::uint64_t triangleCount,
@@ -341,4 +358,196 @@ extern "C" int sc_manifold_smooth_refine_mesh3(
     } catch (...) { clear(out); return 3; }
 }
 
+extern "C" int sc_manifold_extrude_polygon2(
+    const double* xyPoints, std::uint64_t pointCount,
+    double height, std::uint8_t centered, ScMeshBuffer* out) {
+    if (!out || !xyPoints || pointCount < 3 || !std::isfinite(height) || height <= 0.0) return 1;
+    *out = ScMeshBuffer{};
+    try {
+        manifold::SimplePolygon poly;
+        poly.reserve(static_cast<std::size_t>(pointCount));
+        for (std::uint64_t i = 0; i < pointCount; ++i) {
+            const double x = xyPoints[i * 2U + 0];
+            const double y = xyPoints[i * 2U + 1];
+            if (!std::isfinite(x) || !std::isfinite(y)) return 1;
+            poly.emplace_back(x, y);
+        }
+        const CrossSection cs({poly});
+        Manifold m = Manifold::Extrude(cs.ToPolygons(), height);
+        if (centered != 0) m = m.Translate(manifold::vec3(0.0, 0.0, -0.5 * height));
+        return exportManifold(m, out);
+    } catch (...) { clear(out); return 2; }
+}
+
+extern "C" int sc_manifold_morph_polygon2_extrude(
+    const double* aXy, std::uint64_t aCount,
+    const double* bXy, std::uint64_t bCount,
+    double t, double height, std::uint32_t resampleCount,
+    std::uint8_t centered, ScMeshBuffer* out) {
+    if (!out || !aXy || !bXy || aCount < 3 || bCount < 3 ||
+        !std::isfinite(t) || !std::isfinite(height) || height <= 0.0) {
+        return 1;
+    }
+    *out = ScMeshBuffer{};
+    const double alpha = std::clamp(t, 0.0, 1.0);
+    const std::size_t N = std::clamp<std::size_t>(resampleCount, 16U, 1024U);
+
+    auto normalizeAndResample = [&](const double* ptr, std::uint64_t cnt) {
+        std::vector<vec2> pts(static_cast<std::size_t>(cnt));
+        for (std::uint64_t i = 0; i < cnt; ++i) {
+            pts[i] = vec2(ptr[i * 2U + 0], ptr[i * 2U + 1]);
+        }
+        // Ensure CCW winding via signed shoelace area
+        double area2 = 0.0;
+        for (std::size_t i = 0; i < pts.size(); ++i) {
+            const vec2& p0 = pts[i];
+            const vec2& p1 = pts[(i + 1) % pts.size()];
+            area2 += p0.x * p1.y - p1.x * p0.y;
+        }
+        if (area2 < 0.0) std::reverse(pts.begin(), pts.end());
+
+        std::vector<double> cum(pts.size() + 1, 0.0);
+        for (std::size_t i = 0; i < pts.size(); ++i) {
+            const vec2 d = pts[(i + 1) % pts.size()] - pts[i];
+            cum[i + 1] = cum[i] + std::hypot(d.x, d.y);
+        }
+        const double perim = cum.back();
+        std::vector<vec2> res(N);
+        if (perim <= 1e-12) {
+            std::fill(res.begin(), res.end(), pts[0]);
+            return res;
+        }
+        std::size_t seg = 0;
+        for (std::size_t k = 0; k < N; ++k) {
+            const double target = (static_cast<double>(k) / static_cast<double>(N)) * perim;
+            while (seg + 1 < pts.size() && cum[seg + 1] < target) ++seg;
+            const double segLen = std::max(1e-12, cum[seg + 1] - cum[seg]);
+            const double f = std::clamp((target - cum[seg]) / segLen, 0.0, 1.0);
+            const vec2& p0 = pts[seg];
+            const vec2& p1 = pts[(seg + 1) % pts.size()];
+            res[k] = vec2(p0.x + f * (p1.x - p0.x), p0.y + f * (p1.y - p0.y));
+        }
+        return res;
+    };
+
+    try {
+        const std::vector<vec2> rA = normalizeAndResample(aXy, aCount);
+        const std::vector<vec2> rB = normalizeAndResample(bXy, bCount);
+
+        // Optimal cyclic alignment minimizing sum of squared chord distances
+        std::size_t bestShift = 0;
+        double bestErr = std::numeric_limits<double>::infinity();
+        for (std::size_t shift = 0; shift < N; ++shift) {
+            double err = 0.0;
+            for (std::size_t i = 0; i < N; ++i) {
+                const vec2 d = rA[i] - rB[(i + shift) % N];
+                err += d.x * d.x + d.y * d.y;
+            }
+            if (err < bestErr) {
+                bestErr = err;
+                bestShift = shift;
+            }
+        }
+
+        manifold::SimplePolygon blended;
+        blended.reserve(N);
+        for (std::size_t i = 0; i < N; ++i) {
+            const vec2& pa = rA[i];
+            const vec2& pb = rB[(i + bestShift) % N];
+            blended.emplace_back((1.0 - alpha) * pa.x + alpha * pb.x,
+                                 (1.0 - alpha) * pa.y + alpha * pb.y);
+        }
+        const CrossSection cs({blended});
+        Manifold m = Manifold::Extrude(cs.ToPolygons(), height);
+        if (centered != 0) m = m.Translate(manifold::vec3(0.0, 0.0, -0.5 * height));
+        return exportManifold(m, out);
+    } catch (...) { clear(out); return 2; }
+}
+
+extern "C" int sc_manifold_implicit_contour_2d(
+    double (*eval_fn)(double x, double y, void* user), void* user,
+    double x_min, double x_max, double y_min, double y_max,
+    double edge_length, double iso_level, ScPointListBuffer* out_segments_xyxy) {
+    if (!eval_fn || !out_segments_xyxy) return 1;
+    *out_segments_xyxy = ScPointListBuffer{};
+    if (!(edge_length > 0.0) || x_max <= x_min || y_max <= y_min) return 1;
+    try {
+        const double halfZ = edge_length;
+        const manifold::Box bounds(
+            manifold::vec3(x_min, y_min, -halfZ),
+            manifold::vec3(x_max, y_max, halfZ));
+        const Manifold m = Manifold::LevelSet(
+            [&](manifold::vec3 p) -> double {
+                const double v = eval_fn(p.x, p.y, user) - iso_level;
+                return std::isfinite(v) ? -v : -1.0;
+            },
+            bounds, edge_length, 0.0, -1.0, true);
+        if (m.Status() != Manifold::Error::NoError || m.NumTri() == 0) return 0;
+
+        const Polygons polys = m.Slice(0.0);
+        const double eps = std::max(1e-6, edge_length * 1e-4);
+        auto onBoxBorder = [&](const vec2& a, const vec2& b) {
+            return (std::abs(a.x - x_min) <= eps && std::abs(b.x - x_min) <= eps) ||
+                   (std::abs(a.x - x_max) <= eps && std::abs(b.x - x_max) <= eps) ||
+                   (std::abs(a.y - y_min) <= eps && std::abs(b.y - y_min) <= eps) ||
+                   (std::abs(a.y - y_max) <= eps && std::abs(b.y - y_max) <= eps);
+        };
+
+        std::vector<double> segs;
+        for (const auto& ring : polys) {
+            if (ring.size() < 2) continue;
+            for (std::size_t i = 0; i < ring.size(); ++i) {
+                const vec2& a = ring[i];
+                const vec2& b = ring[(i + 1) % ring.size()];
+                if (onBoxBorder(a, b)) continue;
+                segs.push_back(a.x);
+                segs.push_back(a.y);
+                segs.push_back(b.x);
+                segs.push_back(b.y);
+            }
+        }
+        if (segs.empty()) return 0;
+        double* buf = new (std::nothrow) double[segs.size()];
+        if (!buf) return 3;
+        std::copy(segs.begin(), segs.end(), buf);
+        out_segments_xyxy->coords = buf;
+        out_segments_xyxy->count = static_cast<std::uint64_t>(segs.size() / 4);
+        return 0;
+    } catch (...) {
+        delete[] out_segments_xyxy->coords;
+        *out_segments_xyxy = ScPointListBuffer{};
+        return 2;
+    }
+}
+
+extern "C" int sc_manifold_implicit_surface_mesh3(
+    double (*eval_fn)(double x, double y, double z, void* user), void* user,
+    double x_min, double x_max, double y_min, double y_max, double z_min, double z_max,
+    double edge_length, double iso_level, double tolerance, ScMeshBuffer* out_mesh) {
+    if (!eval_fn || !out_mesh) return 1;
+    clear(out_mesh);
+    if (!(edge_length > 0.0) || x_max <= x_min || y_max <= y_min || z_max <= z_min) return 1;
+    try {
+        const manifold::Box bounds(
+            manifold::vec3(x_min, y_min, z_min),
+            manifold::vec3(x_max, y_max, z_max));
+        const Manifold m = Manifold::LevelSet(
+            [&](manifold::vec3 p) -> double {
+                const double v = eval_fn(p.x, p.y, p.z, user) - iso_level;
+                return std::isfinite(v) ? -v : -1.0;
+            },
+            bounds, edge_length, 0.0, tolerance, true);
+        return exportManifold(m, out_mesh);
+    } catch (...) {
+        clear(out_mesh);
+        return 2;
+    }
+}
+
 extern "C" void sc_manifold_ops_release_mesh(ScMeshBuffer* mesh) { clear(mesh); }
+
+extern "C" void sc_manifold_ops_release_points(ScPointListBuffer* buf) {
+    if (!buf) return;
+    delete[] buf->coords;
+    *buf = ScPointListBuffer{};
+}

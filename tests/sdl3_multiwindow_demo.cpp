@@ -90,8 +90,8 @@ int main(int argc, char** argv) {
 
     // Geometry + ART for Window 1 (Torus)
     GeometryGraph geom1(16);
-    const std::uint32_t torusId = geom1.createTorusMesh3(1.15, 0.42, 48);
-    geom1.evaluateNode(torusId);
+    const std::uint32_t torusId = geom1.createTorusMesh3({.majorRadius = 1.15, .minorRadius = 0.42, .circularSegments = 48});
+    geom1.evaluate(torusId);
 
     ArtStore art1;
     applyThreePointStudioLighting(art1);
@@ -100,12 +100,12 @@ int main(int argc, char** argv) {
     copper.metallic = 0.92f;
     copper.roughness = 0.22f;
     const std::uint32_t copperMatId = art1.addMaterial(copper);
-    geom1.setMaterial(torusId, copperMatId);
+    geom1.modifyMaterial(torusId, copperMatId);
 
     // Geometry + ART for Window 2 (Rotating Cube)
     GeometryGraph geom2(16);
-    const std::uint32_t boxId = geom2.createBoxMesh3({1.8, 1.8, 1.8}, true);
-    geom2.evaluateNode(boxId);
+    const std::uint32_t boxId = geom2.createBoxMesh3({.size = {1.8, 1.8, 1.8}, .centered = true});
+    geom2.evaluate(boxId);
 
     ArtStore art2;
     applyThreePointStudioLighting(art2);
@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
     cobalt.metallic = 0.55f;
     cobalt.roughness = 0.28f;
     const std::uint32_t cobaltMatId = art2.addMaterial(cobalt);
-    geom2.setMaterial(boxId, cobaltMatId);
+    geom2.modifyMaterial(boxId, cobaltMatId);
 
     const SvgXDocument bgSvg = parseSvgX(
         "<svg viewBox='0 0 800 600'>"
@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
             static_cast<void>(hub.reduceCompositeDag(dag2, 4));
         }
 
-        static_cast<void>(hub.submit());
+        static_cast<void>(hub.submitAndReclaim());
         ++frame;
     }
 

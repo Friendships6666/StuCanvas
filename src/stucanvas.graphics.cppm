@@ -2,8 +2,11 @@ module;
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 export module stucanvas.graphics;
@@ -19,6 +22,9 @@ struct GraphicsHubConfig {
     bool enableShaderBinaryCache{true};
     bool enableWindowPresentation{false};
     std::uint32_t vulkanApiVersion{0}; // 0 -> auto up to VK_API_VERSION_1_4
+    std::string cyclesWorkerPath{};
+    std::string luisaBridgePath{};
+    std::string cacheDirectory{};
 };
 
 struct VramStats {
@@ -33,7 +39,13 @@ struct VramStats {
 
 struct GpuImageHandle {
     std::uint32_t slot{0};
-    friend bool operator==(GpuImageHandle a, GpuImageHandle b) noexcept { return a.slot == b.slot; }
+    std::uint32_t generation{0};
+    std::shared_ptr<const void> owner{};
+
+    explicit operator bool() const noexcept { return slot != 0 && owner != nullptr; }
+    friend bool operator==(const GpuImageHandle& a, const GpuImageHandle& b) noexcept {
+        return a.slot == b.slot && a.generation == b.generation;
+    }
 };
 
 struct Vec3d {
@@ -102,26 +114,28 @@ struct DirectionalLight3D {
     float intensity{100000.0f};
 };
 
-struct NormalizationFrame3D {
-    Vec3d center{};
-    double scale{1.0};
-};
-
 struct Scene3DConfig {
     Camera3DConfig camera{};
     std::vector<Mesh3DInstance> meshes{};
     DirectionalLight3D sunLight{};
     std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 0.0f};
     std::uint8_t msaaSamples{0}; // 0 -> inherit target GpuImageHandle msaaSamples
-    bool enableGlobalNormalization{true};
-    bool useLockedNormalization{false};
-    NormalizationFrame3D lockedNormalization{};
+};
+
+enum class RenderPayloadFormat : std::uint8_t {
+    Auto = 0,
+    Mesh3d = 1,
+    Volume3d = 2,
+    Brep3d = 3,
+    PointCloud3d = 4,
+    Polyline3d = 5
 };
 
 struct GeometryRenderItem {
     std::uint32_t geometryNodeId{0};
     Mat4d modelMatrix{Mat4d::identity()};
     std::uint32_t overrideMaterialId{0}; // 0 -> use GeometryNode.artMaterialId or ArtStore binding
+    RenderPayloadFormat formatHint{RenderPayloadFormat::Auto};
     bool castShadows{true};
     bool receiveShadows{true};
     std::vector<float> customUvs{};
@@ -129,7 +143,8 @@ struct GeometryRenderItem {
 
 enum class Scene3DBackend : std::uint8_t {
     Filament = 0,
-    Cycles = 1
+    Cycles = 1,
+    LuisaRender = 2
 };
 
 struct ArtScene3DConfig {
@@ -137,9 +152,6 @@ struct ArtScene3DConfig {
     std::vector<GeometryRenderItem> items{};
     std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 0.0f};
     std::uint8_t msaaSamples{0};
-    bool enableGlobalNormalization{true};
-    bool useLockedNormalization{false};
-    NormalizationFrame3D lockedNormalization{};
     Scene3DBackend backend{Scene3DBackend::Filament};
     std::uint32_t rayTraceSamples{32};
     std::uint32_t rayTraceMaxBounces{6};
@@ -223,13 +235,45 @@ struct WindowEvent {
     std::uint32_t height{0};
 };
 
+struct VectorScene3DItem {
+    std::uint32_t geometryNodeId{0};
+    Mat4d modelMatrix{Mat4d::identity()};
+    std::uint32_t overrideVectorArtId{0}; // 0 -> use GeometryNode::vectorArtId
+};
+
+enum class VectorLightKind : std::uint8_t {
+    Directional = 0,
+    Point = 1,
+};
+
+struct VectorLight {
+    VectorLightKind kind{VectorLightKind::Directional};
+    Vec3d position{0.0, 4.0, 4.0};
+    Vec3d direction{-0.45, -0.80, -0.45};
+    std::array<float, 3> color{1.0f, 0.98f, 0.95f};
+    float intensity{1.0f};
+    float range{12.0f};
+};
+
+struct VectorScene3DConfig {
+    Mat4d viewProjectionMatrix{Mat4d::identity()};
+    Vec3d cameraPosition{0.0, 2.0, 5.0};
+    Vec3d lightDirection{-0.45, -0.80, -0.45};
+    std::array<float, 3> ambientColor{0.25f, 0.30f, 0.42f};
+    float ambientIntensity{1.0f};
+    std::vector<VectorLight> lights{};
+    std::array<float, 4> clearColor{0.03f, 0.05f, 0.10f, 1.0f};
+    std::vector<VectorScene3DItem> items{};
+};
+
 enum class CompositeOpKind : std::uint8_t {
     LeafImage = 0,
     Blend = 1,
     DrawSvgX = 2,
     DrawGeometry3D = 3,
     VideoEncode = 4,
-    PresentWindow = 5
+    PresentWindow = 5,
+    DrawImGui = 6
 };
 
 struct CompositeNode {
@@ -251,6 +295,50 @@ struct CompositeNode {
     PresentWindowHandle presentWindow{};
 };
 
+struct DrawSvgXDesc {
+    stucanvas::svgx::SvgXDocument doc{};
+    Mat4d perspectiveMatrix{Mat4d::identity()};
+    std::uint8_t msaaSamples{1};
+};
+
+struct DrawGeometryItem {
+    std::uint32_t geometryNodeId{0};
+    Mat4d modelMatrix{Mat4d::identity()};
+    std::uint32_t overrideArtId{0}; // 0 -> GeometryNode's bound ArtId (Material or VectorArt)
+    RenderPayloadFormat formatHint{RenderPayloadFormat::Auto};
+    bool castShadows{true};
+    bool receiveShadows{true};
+    std::vector<float> customUvs{};
+};
+
+struct DrawGeometryDesc {
+    const stucanvas::geometry::GeometryGraph* geometry{nullptr};
+    const stucanvas::art::ArtStore* art{nullptr};
+    std::vector<DrawGeometryItem> items{};
+
+    Camera3DConfig camera{};
+    Mat4d viewProjectionMatrix{Mat4d::identity()};
+    bool useExplicitViewProjection{false};
+    Vec3d lightDirection{-0.45, -0.80, -0.45};
+    std::array<float, 3> ambientColor{0.25f, 0.30f, 0.42f};
+    float ambientIntensity{1.0f};
+    std::vector<VectorLight> vectorLights{};
+    std::array<float, 4> clearColor{0.03f, 0.05f, 0.10f, 1.0f};
+
+    Scene3DBackend pbrBackend{Scene3DBackend::Filament};
+    std::uint32_t rayTraceSamples{64};
+    std::uint32_t rayTraceMaxBounces{6};
+    bool rayTraceDenoise{true};
+};
+
+using DrawDesc = std::variant<DrawSvgXDesc, DrawGeometryDesc>;
+
+struct DrawRequest {
+    std::uint32_t width{1280};
+    std::uint32_t height{720};
+    DrawDesc desc{};
+};
+
 class GraphicsHub {
 public:
     explicit GraphicsHub(GraphicsHubConfig config = {});
@@ -268,31 +356,55 @@ public:
     [[nodiscard]] std::string_view shaderCacheDir() const noexcept;
     [[nodiscard]] VramStats vramStats() const;
 
+    [[nodiscard]] GpuImageHandle draw(const DrawRequest& request);
+
     [[nodiscard]] GpuImageHandle renderSvgX(std::uint32_t width,
                                             std::uint32_t height,
                                             const stucanvas::svgx::SvgXDocument& doc,
-                                            std::uint8_t msaaSamples = 1);
+                                            std::uint8_t msaaSamples = 1,
+                                            const Mat4d& perspectiveMatrix = Mat4d::identity());
+    [[nodiscard]] GpuImageHandle drawSvgX(std::uint32_t width,
+                                          std::uint32_t height,
+                                          const stucanvas::svgx::SvgXDocument& doc,
+                                          const Mat4d& perspectiveMatrix = Mat4d::identity(),
+                                          std::uint8_t msaaSamples = 1);
     [[nodiscard]] GpuImageHandle renderScene3D(std::uint32_t width,
                                                std::uint32_t height,
-                                               const Scene3DConfig& scene,
-                                               NormalizationFrame3D* outNormalization = nullptr);
+                                               const Scene3DConfig& scene);
     [[nodiscard]] GpuImageHandle renderGeometryScene3D(
         std::uint32_t width,
         std::uint32_t height,
         const stucanvas::geometry::GeometryGraph& geometry,
         const stucanvas::art::ArtStore& art,
-        const ArtScene3DConfig& config,
-        NormalizationFrame3D* outNormalization = nullptr);
+        const ArtScene3DConfig& config);
     [[nodiscard]] GpuImageHandle drawScene3D(
         std::uint32_t width,
         std::uint32_t height,
         const stucanvas::geometry::GeometryGraph& geometry,
         const stucanvas::art::ArtStore& art,
-        const ArtScene3DConfig& config,
-        NormalizationFrame3D* outNormalization = nullptr);
+        const ArtScene3DConfig& config);
+    [[nodiscard]] GpuImageHandle drawVector3D(
+        std::uint32_t width,
+        std::uint32_t height,
+        const stucanvas::geometry::GeometryGraph& geometry,
+        const stucanvas::art::ArtStore& art,
+        const VectorScene3DConfig& config);
+    [[nodiscard]] GpuImageHandle drawVector3D(
+        std::uint32_t width,
+        std::uint32_t height,
+        const stucanvas::geometry::GeometryGraph& geometry,
+        const stucanvas::art::ArtStore& art,
+        std::uint32_t geometryNodeId,
+        const Mat4d& viewProjectionMatrix,
+        const Mat4d& modelMatrix = Mat4d::identity(),
+        std::uint32_t overrideVectorArtId = 0,
+        std::array<float, 4> clearColor = {0.03f, 0.05f, 0.10f, 1.0f});
 
     [[nodiscard]] std::size_t pendingTaskCount() const noexcept;
-    GpuTimelineSync submit();
+    // Submit all queued GPU work AND run frame-epoch garbage collection to reclaim
+    // unused transient GpuImageHandles back into the hub's internal pool.
+    // Call once per frame in render loops to prevent unbounded GPU memory growth.
+    GpuTimelineSync submitAndReclaim();
     void waitIdle();
 
     [[nodiscard]] std::uint64_t currentTimelineValue() const noexcept;
@@ -316,6 +428,10 @@ public:
     [[nodiscard]] bool presentWindowAlive(PresentWindowHandle window) const noexcept;
     [[nodiscard]] std::vector<WindowEvent> pollWindowEvents();
     void presentImage(PresentWindowHandle window, GpuImageHandle image);
+    [[nodiscard]] GpuImageHandle drawImGui(PresentWindowHandle window,
+                                           std::uint32_t width,
+                                           std::uint32_t height,
+                                           std::function<void()> uiCallback);
 
     [[nodiscard]] std::vector<std::uint8_t> readbackRgba(GpuImageHandle target);
     void exportPng(GpuImageHandle target, std::string_view filePath);
@@ -326,7 +442,7 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_{nullptr};
+    std::shared_ptr<Impl> impl_{};
 };
 
 } // namespace stucanvas::graphics

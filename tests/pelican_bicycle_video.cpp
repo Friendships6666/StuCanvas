@@ -348,7 +348,7 @@ int main() {
         const SvgXDocument doc = parseSvgX(buildPelicanFrameSvg(f));
         const GpuImageHandle frameImg = hub.renderSvgX(kWidth, kHeight, doc);
         hub.encodeVideoFrame(enc, frameImg, static_cast<std::int64_t>(f));
-        static_cast<void>(hub.submit());
+        static_cast<void>(hub.submitAndReclaim());
 
         if (f == 150) {
             hub.exportPng(frameImg, "export/pelican_preview_t05.png");
