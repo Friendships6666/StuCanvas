@@ -4,7 +4,6 @@ module;
 #include "utils/cow_pool.hpp"
 #include "utils/pinned_vector.hpp"
 #include "stucanvas.stb_impl.h"
-#include "stucanvas.filament_impl.h"
 #include "stucanvas.ffmpeg_impl.h"
 #include "cycles_ipc_protocol.h"
 #include "cycles_graph_wire.h"
@@ -1188,7 +1187,6 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
     struct PendingTask {
         enum class Kind : std::uint8_t {
             RenderSvgX,
-            RenderScene3D,
             RenderCycles3D,
             BlendImages,
             EncodeVideoFrame,
@@ -1222,12 +1220,6 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
         StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument> svgDoc{};
         Mat4dColMajor svgPerspective{Mat4dColMajor::identity()};
         bool hasSvgPerspective{false};
-        Scene3DConfig scene3d{};
-        std::vector<filament_bridge::FilamentTextureInput> artTextures{};
-        std::vector<filament_bridge::FilamentLightInput> artLights{};
-        filament_bridge::FilamentEnvironmentInput artEnvironment{};
-        std::vector<filament_bridge::FilamentMaterialInput> artMeshMaterials{};
-        bool hasArtData{false};
         std::vector<BlendLayer> blendLayers{};
         std::optional<BlendCustomShader> blendCustomShader{};
         VideoEncoderHandle videoEncoder{};
@@ -1285,7 +1277,6 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
     skgpu::VulkanExtensions vkExtensions;
     sk_sp<SkiaVmaAllocator> skiaAllocator;
     sk_sp<GrDirectContext> grContext;
-    std::unique_ptr<filament_bridge::FilamentContext> filamentCtx;
     std::unique_ptr<ffmpeg_bridge::FfmpegVulkanEncoderContext> ffmpegCtx;
     std::atomic<bool> imguiInitialized{false};
     SDL_Window* imguiWindow{nullptr};
@@ -3114,8 +3105,6 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             }
             batchSyncCv.notify_all();
         }
-        // Filament requires Engine::shutdown() on the exact thread that called Engine::create().
-        filamentCtx.reset();
     }
 
     void executeBatch(SubmittedBatch& batch);
@@ -3124,7 +3113,6 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         stopGpuWorker();
         pendingTasks.clear();
         if (ffmpegCtx) ffmpegCtx->drainAndStopWorkers();
-        filamentCtx.reset();
         if (device != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(device);
         }
@@ -4806,7 +4794,7 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
         stucanvas::geometry::DagEvaluationAccess::evaluateTargets(dag, evalTargets);
     }
 
-    enum class TargetEngine : std::uint8_t { Unset, SvgX, Cycles, Filament, SCanvasVector };
+    enum class TargetEngine : std::uint8_t { Unset, SvgX, Cycles, SCanvasVector };
     TargetEngine chosenEngine = TargetEngine::Unset;
     auto bindEngine = [&](TargetEngine eng) {
         if (chosenEngine == TargetEngine::Unset) {
@@ -4886,21 +4874,6 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
                         .objectPassId = item.objectPassId,
                         .objectRandomId = item.objectRandomId,
                     });
-                } else {
-                    if (fmt == RenderPayloadFormat::Volume3d) {
-                        throw std::invalid_argument(
-                            "GraphicsHub::draw: Volume3d node requires VolumeMaterialNode (Cycles)");
-                    }
-                    bindEngine(TargetEngine::Filament);
-                    pbrItems.push_back(GeometryRenderItem{
-                        .geometryNodeId = item.nodeId,
-                        .modelMatrixColMajor = item.modelMatrixColMajor,
-                        .overrideMaterialId = artId,
-                        .formatHint = fmt,
-                        .castShadows = item.castShadows && artVal.castShadows,
-                        .receiveShadows = item.receiveShadows && artVal.receiveShadows,
-                        .customUvs = item.customUvs,
-                    });
                 }
             },
             *artOpt);
@@ -4953,7 +4926,7 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
     }
 
     ArtScene3DConfig pbrCfg{};
-    pbrCfg.backend = (chosenEngine == TargetEngine::Cycles) ? Scene3DBackend::Cycles : Scene3DBackend::Filament;
+    pbrCfg.backend = Scene3DBackend::Cycles;
     pbrCfg.camera = request.camera;
     pbrCfg.clearColor = request.clearColor;
     pbrCfg.rayTraceSamples = request.rayTraceSamples;
@@ -5008,22 +4981,10 @@ GpuImageHandle GraphicsHub::drawSvgX(std::uint32_t width,
     return renderSvgX(width, height, doc, msaaSamples, perspectiveMatrixColMajor);
 }
 
-GpuImageHandle GraphicsHub::renderScene3D(std::uint32_t width,
-                                            std::uint32_t height,
-                                            const Scene3DConfig& scene) {
-    if (impl_ == nullptr) {
-        throw std::runtime_error("GraphicsHub::renderScene3D: null hub");
-    }
-    const GpuImageHandle target =
-        impl_->acquirePooledImage(width, height, scene.msaaSamples);
-
-    Impl::PendingTask task{};
-    task.kind = Impl::PendingTask::Kind::RenderScene3D;
-    task.target = target;
-    task.scene3d = scene;
-    task.assignedTimeline = ++impl_->nextTimelineVal;
-    impl_->pendingTasks.push_back(std::move(task));
-    return target;
+GpuImageHandle GraphicsHub::renderScene3D(std::uint32_t /*width*/,
+                                            std::uint32_t /*height*/,
+                                            const Scene3DConfig& /*scene*/) {
+    throw std::runtime_error("GraphicsHub::renderScene3D: Filament backend has been removed; use Cycles via cmdDraw/drawScene3D");
 }
 
 GpuImageHandle GraphicsHub::drawScene3D(
@@ -5044,395 +5005,7 @@ GpuImageHandle GraphicsHub::renderGeometryScene3D(
     if (impl_ == nullptr) {
         throw std::runtime_error("GraphicsHub::renderGeometryScene3D: null hub");
     }
-    if (config.backend == Scene3DBackend::Cycles) {
-        return impl_->dispatchCyclesScene3D(width, height, geometry, art, config);
-    }
-    const GpuImageHandle target =
-        impl_->acquirePooledImage(width, height, config.msaaSamples);
-
-    Scene3DConfig scene{};
-    scene.camera = config.camera;
-    scene.clearColor = config.clearColor;
-    scene.msaaSamples = config.msaaSamples;
-
-    Impl::PendingTask task{};
-    task.kind = Impl::PendingTask::Kind::RenderScene3D;
-    task.target = target;
-    task.hasArtData = true;
-    task.assignedTimeline = ++impl_->nextTimelineVal;
-
-    std::unordered_map<std::uint32_t, std::int32_t> textureIdToIdx;
-    auto resolveTexture = [&](std::uint32_t texId) -> std::int32_t {
-        if (texId == 0) {
-            return -1;
-        }
-        if (auto it = textureIdToIdx.find(texId); it != textureIdToIdx.end()) {
-            return it->second;
-        }
-        const stucanvas::art::TextureAsset* tex = art.findTexture(texId);
-        if (tex == nullptr) {
-            throw std::runtime_error("GraphicsHub::renderGeometryScene3D: unknown texture id");
-        }
-        const auto idx = static_cast<std::int32_t>(task.artTextures.size());
-        filament_bridge::FilamentTextureInput ti{};
-        ti.width = tex->width;
-        ti.height = tex->height;
-        ti.format = static_cast<std::uint8_t>(tex->format);
-        ti.wrapU = static_cast<std::uint8_t>(tex->wrapU);
-        ti.wrapV = static_cast<std::uint8_t>(tex->wrapV);
-        ti.minFilter = static_cast<std::uint8_t>(tex->minFilter);
-        ti.magFilter = static_cast<std::uint8_t>(tex->magFilter);
-        ti.contentHash = tex->contentHash;
-        // Earlier queued frames can evict this texture before this frame is submitted.
-        ti.rgbaBytes = tex->rgbaBytes;
-        ti.floatPixels = tex->floatPixels;
-        task.artTextures.push_back(std::move(ti));
-        textureIdToIdx.emplace(texId, idx);
-        return idx;
-    };
-
-    {
-        std::vector<std::uint32_t> evalTargets;
-        evalTargets.reserve(config.items.size());
-        for (const auto& item : config.items) {
-            evalTargets.push_back(item.geometryNodeId);
-        }
-        stucanvas::geometry::DagEvaluationAccess::evaluateTargets(geometry, evalTargets);
-    }
-    const auto& assets = geometry.assets();
-    scene.meshes.reserve(config.items.size());
-    task.artMeshMaterials.reserve(config.items.size());
-
-    for (const auto& item : config.items) {
-        const auto& gnode = geometry.node(item.geometryNodeId);
-        std::uint32_t matId = item.overrideMaterialId;
-        if (matId == 0) {
-            matId = gnode.artMaterialId;
-        }
-        if (matId == 0) {
-            matId = art.boundMaterialForGeometry(item.geometryNodeId);
-        }
-
-        const stucanvas::art::MaterialNode* mnode = nullptr;
-        filament_bridge::FilamentMaterialInput matInput{};
-        if (matId != 0) {
-            mnode = art.findMaterial(matId);
-            if (mnode == nullptr) {
-                throw std::runtime_error("GraphicsHub::renderGeometryScene3D: unknown material id");
-            }
-            matInput.baseColor = mnode->baseColor;
-            matInput.metallic = mnode->metallic;
-            matInput.roughness = mnode->roughness;
-            matInput.reflectance = mnode->reflectance;
-            matInput.emissive = mnode->emissive;
-            matInput.emissiveIntensity = mnode->emissiveIntensity;
-            matInput.normalScale = mnode->normalScale;
-            matInput.clearCoat = mnode->clearCoat;
-            matInput.clearCoatRoughness = mnode->clearCoatRoughness;
-            matInput.sheenColor = mnode->sheenColor;
-            matInput.sheenRoughness = mnode->sheenRoughness;
-            matInput.anisotropy = mnode->anisotropy;
-            matInput.anisotropyDirection = mnode->anisotropyDirection;
-            matInput.ior = mnode->ior;
-            matInput.uvScaleX = mnode->uvScaleX;
-            matInput.uvScaleY = mnode->uvScaleY;
-            matInput.uvOffsetX = mnode->uvOffsetX;
-            matInput.uvOffsetY = mnode->uvOffsetY;
-            matInput.uvRotationRad = mnode->uvRotationRad;
-            matInput.mappingMode = static_cast<std::uint8_t>(mnode->mappingMode);
-            matInput.triplanarSharpness = mnode->triplanarSharpness;
-            matInput.baseColorMapIdx = resolveTexture(mnode->baseColorMapId);
-            matInput.normalMapIdx = resolveTexture(mnode->normalMapId);
-            matInput.metallicRoughnessMapIdx = resolveTexture(mnode->metallicRoughnessMapId);
-            matInput.aoMapIdx = resolveTexture(mnode->aoMapId);
-            matInput.emissiveMapIdx = resolveTexture(mnode->emissiveMapId);
-        }
-
-        Mesh3DInstance mi{};
-        mi.modelMatrixColMajor = item.modelMatrixColMajor;
-        mi.castShadows = item.castShadows;
-        mi.receiveShadows = item.receiveShadows;
-        if (!item.customUvs.empty()) {
-            mi.uvs = item.customUvs;
-        }
-        if (mnode != nullptr) {
-            mi.baseColor = mnode->baseColor;
-            mi.metallic = mnode->metallic;
-            mi.roughness = mnode->roughness;
-        }
-
-        const auto assetKind = assets.record(gnode.output).kind;
-        auto appendTubeSegment = [&](const std::array<double, 3>& a, const std::array<double, 3>& b, double r) {
-            const double dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
-            const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (len <= 1e-12) return;
-            const std::array<double, 3> dir{dx / len, dy / len, dz / len};
-            const std::array<double, 3> ref = std::abs(dir[2]) < 0.9 ? std::array<double, 3>{0.0, 0.0, 1.0}
-                                                                    : std::array<double, 3>{1.0, 0.0, 0.0};
-            std::array<double, 3> u{
-                ref[1] * dir[2] - ref[2] * dir[1],
-                ref[2] * dir[0] - ref[0] * dir[2],
-                ref[0] * dir[1] - ref[1] * dir[0]};
-            const double ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-            u = {u[0] / ul, u[1] / ul, u[2] / ul};
-            const std::array<double, 3> v{
-                dir[1] * u[2] - dir[2] * u[1],
-                dir[2] * u[0] - dir[0] * u[2],
-                dir[0] * u[1] - dir[1] * u[0]};
-            constexpr int kSides = 8;
-            const std::uint32_t base = static_cast<std::uint32_t>(mi.positions.size() / 3U);
-            for (int ring = 0; ring < 2; ++ring) {
-                const auto& c = (ring == 0) ? a : b;
-                for (int s = 0; s < kSides; ++s) {
-                    const double ang = 6.283185307179586 * static_cast<double>(s) / kSides;
-                    const double cs = std::cos(ang), sn = std::sin(ang);
-                    mi.positions.push_back(c[0] + r * (cs * u[0] + sn * v[0]));
-                    mi.positions.push_back(c[1] + r * (cs * u[1] + sn * v[1]));
-                    mi.positions.push_back(c[2] + r * (cs * u[2] + sn * v[2]));
-                }
-            }
-            for (int s = 0; s < kSides; ++s) {
-                const std::uint32_t n = static_cast<std::uint32_t>((s + 1) % kSides);
-                const std::uint32_t i0 = base + static_cast<std::uint32_t>(s);
-                const std::uint32_t i1 = base + n;
-                const std::uint32_t i2 = base + kSides + static_cast<std::uint32_t>(s);
-                const std::uint32_t i3 = base + kSides + n;
-                mi.indices.insert(mi.indices.end(), {i0, i1, i3, i0, i3, i2});
-            }
-        };
-        auto appendSphere = [&](const std::array<double, 3>& c, double r, int rings, int sectors) {
-            const std::uint32_t base = static_cast<std::uint32_t>(mi.positions.size() / 3U);
-            constexpr double kPi = 3.14159265358979323846;
-            for (int ir = 0; ir <= rings; ++ir) {
-                const double phi = kPi * static_cast<double>(ir) / static_cast<double>(rings);
-                const double sp = std::sin(phi), cp = std::cos(phi);
-                for (int is = 0; is <= sectors; ++is) {
-                    const double theta = 2.0 * kPi * static_cast<double>(is) / static_cast<double>(sectors);
-                    mi.positions.push_back(c[0] + r * sp * std::cos(theta));
-                    mi.positions.push_back(c[1] + r * cp);
-                    mi.positions.push_back(c[2] + r * sp * std::sin(theta));
-                }
-            }
-            const int stride = sectors + 1;
-            for (int ir = 0; ir < rings; ++ir) {
-                for (int is = 0; is < sectors; ++is) {
-                    const std::uint32_t i0 = base + static_cast<std::uint32_t>(ir * stride + is);
-                    const std::uint32_t i1 = i0 + 1U;
-                    const std::uint32_t i2 = i0 + static_cast<std::uint32_t>(stride);
-                    const std::uint32_t i3 = i2 + 1U;
-                    if (ir != 0) mi.indices.insert(mi.indices.end(), {i0, i2, i1});
-                    if (ir + 1 != rings) mi.indices.insert(mi.indices.end(), {i1, i2, i3});
-                }
-            }
-        };
-
-        if (assetKind == stucanvas::geometry::AssetKind::Mesh3d) {
-            const auto& meshRec = assets.mesh3(gnode.output);
-            const double* posPtr = assets.mesh3Positions(meshRec);
-            const std::uint32_t* idxPtr = assets.mesh3Indices(meshRec);
-            mi.positions.assign(posPtr, posPtr + static_cast<std::size_t>(meshRec.positionCount) * 3U);
-            mi.indices.assign(idxPtr, idxPtr + static_cast<std::size_t>(meshRec.triangleCount) * 3U);
-        } else if (assetKind == stucanvas::geometry::AssetKind::Point2d ||
-                   assetKind == stucanvas::geometry::AssetKind::Point3d) {
-            const auto ps = mnode ? mnode->pointStyle : stucanvas::art::PointStyle{};
-            const std::array<double, 3> c = (assetKind == stucanvas::geometry::AssetKind::Point2d)
-                ? std::array<double, 3>{assets.point2(gnode.output).x, assets.point2(gnode.output).y, 0.0}
-                : std::array<double, 3>{assets.point3(gnode.output).x, assets.point3(gnode.output).y, assets.point3(gnode.output).z};
-            if (ps.useCustomColor) {
-                matInput.baseColor = ps.color;
-                mi.baseColor = ps.color;
-            }
-            if (ps.glowIntensity > 0.0f) {
-                matInput.emissive = ps.haloColor;
-                matInput.emissiveIntensity = std::max(matInput.emissiveIntensity, ps.glowIntensity);
-            }
-            appendSphere(c, ps.radius > 0.0 ? ps.radius : 0.06, 12, 18);
-        } else if (assetKind == stucanvas::geometry::AssetKind::Line2d ||
-                   assetKind == stucanvas::geometry::AssetKind::Ray2d ||
-                   assetKind == stucanvas::geometry::AssetKind::Segment2d ||
-                   assetKind == stucanvas::geometry::AssetKind::Line3d ||
-                   assetKind == stucanvas::geometry::AssetKind::Ray3d ||
-                   assetKind == stucanvas::geometry::AssetKind::Segment3d ||
-                   assetKind == stucanvas::geometry::AssetKind::Circle2d ||
-                   assetKind == stucanvas::geometry::AssetKind::Circle3d ||
-                   assetKind == stucanvas::geometry::AssetKind::Arc2d ||
-                   assetKind == stucanvas::geometry::AssetKind::Arc3d) {
-            const auto cs = mnode ? mnode->curveStyle : stucanvas::art::CurveStyle{};
-            std::vector<std::array<double, 3>> poly;
-            bool closed = false;
-            if (assetKind == stucanvas::geometry::AssetKind::Line2d) {
-                const auto l = assets.line2(gnode.output);
-                poly = {
-                    {l.origin.x - l.direction.x * cs.infiniteExtent, l.origin.y - l.direction.y * cs.infiniteExtent, 0.0},
-                    {l.origin.x + l.direction.x * cs.infiniteExtent, l.origin.y + l.direction.y * cs.infiniteExtent, 0.0}};
-            } else if (assetKind == stucanvas::geometry::AssetKind::Ray2d) {
-                const auto r = assets.ray2(gnode.output);
-                poly = {
-                    {r.origin.x, r.origin.y, 0.0},
-                    {r.origin.x + r.direction.x * cs.infiniteExtent, r.origin.y + r.direction.y * cs.infiniteExtent, 0.0}};
-            } else if (assetKind == stucanvas::geometry::AssetKind::Segment2d) {
-                const auto s = assets.segment2(gnode.output);
-                poly = {{s.a.x, s.a.y, 0.0}, {s.b.x, s.b.y, 0.0}};
-            } else if (assetKind == stucanvas::geometry::AssetKind::Line3d) {
-                const auto l = assets.line3(gnode.output);
-                poly = {
-                    {l.origin.x - l.direction.x * cs.infiniteExtent, l.origin.y - l.direction.y * cs.infiniteExtent, l.origin.z - l.direction.z * cs.infiniteExtent},
-                    {l.origin.x + l.direction.x * cs.infiniteExtent, l.origin.y + l.direction.y * cs.infiniteExtent, l.origin.z + l.direction.z * cs.infiniteExtent}};
-            } else if (assetKind == stucanvas::geometry::AssetKind::Ray3d) {
-                const auto r = assets.ray3(gnode.output);
-                poly = {
-                    {r.origin.x, r.origin.y, r.origin.z},
-                    {r.origin.x + r.direction.x * cs.infiniteExtent, r.origin.y + r.direction.y * cs.infiniteExtent, r.origin.z + r.direction.z * cs.infiniteExtent}};
-            } else if (assetKind == stucanvas::geometry::AssetKind::Segment3d) {
-                const auto s = assets.segment3(gnode.output);
-                poly = {{s.a.x, s.a.y, s.a.z}, {s.b.x, s.b.y, s.b.z}};
-            } else if (assetKind == stucanvas::geometry::AssetKind::Circle2d) {
-                const auto c = assets.circle2(gnode.output);
-                closed = true;
-                const std::uint32_t segs = std::max(8U, cs.curveSegments);
-                for (std::uint32_t i = 0; i < segs; ++i) {
-                    const double ang = 6.283185307179586 * i / segs;
-                    poly.push_back({c.center.x + c.radius * std::cos(ang), c.center.y + c.radius * std::sin(ang), 0.0});
-                }
-            } else if (assetKind == stucanvas::geometry::AssetKind::Circle3d) {
-                const auto c = assets.circle3(gnode.output);
-                closed = true;
-                const std::array<double, 3> ref = std::abs(c.normal.z) < 0.9 ? std::array<double, 3>{0, 0, 1} : std::array<double, 3>{1, 0, 0};
-                std::array<double, 3> u{ref[1] * c.normal.z - ref[2] * c.normal.y, ref[2] * c.normal.x - ref[0] * c.normal.z, ref[0] * c.normal.y - ref[1] * c.normal.x};
-                const double ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-                u = {u[0] / ul, u[1] / ul, u[2] / ul};
-                const std::array<double, 3> v{c.normal.y * u[2] - c.normal.z * u[1], c.normal.z * u[0] - c.normal.x * u[2], c.normal.x * u[1] - c.normal.y * u[0]};
-                const std::uint32_t segs = std::max(8U, cs.curveSegments);
-                for (std::uint32_t i = 0; i < segs; ++i) {
-                    const double ang = 6.283185307179586 * i / segs;
-                    const double ca = std::cos(ang), sa = std::sin(ang);
-                    poly.push_back({c.center.x + c.radius * (ca * u[0] + sa * v[0]),
-                                    c.center.y + c.radius * (ca * u[1] + sa * v[1]),
-                                    c.center.z + c.radius * (ca * u[2] + sa * v[2])});
-                }
-            } else if (assetKind == stucanvas::geometry::AssetKind::Arc2d) {
-                const auto a = assets.arc2(gnode.output);
-                const std::uint32_t segs = std::max(8U, cs.curveSegments);
-                auto wrap2 = [](double x) { double r = std::fmod(x, 6.283185307179586); return r < 0.0 ? r + 6.283185307179586 : r; };
-                double sw = a.counterClockwise ? wrap2(a.endAngleRad - a.startAngleRad) : wrap2(a.startAngleRad - a.endAngleRad);
-                if (sw <= 0.0) sw += 6.283185307179586;
-                for (std::uint32_t i = 0; i <= segs; ++i) {
-                    const double u = static_cast<double>(i) / segs;
-                    const double ang = a.counterClockwise ? (a.startAngleRad + u * sw) : (a.startAngleRad - u * sw);
-                    poly.push_back({a.center.x + a.radius * std::cos(ang), a.center.y + a.radius * std::sin(ang), 0.0});
-                }
-            } else {
-                const auto a = assets.arc3(gnode.output);
-                const std::uint32_t segs = std::max(8U, cs.curveSegments);
-                const std::array<double, 3> v{a.normal.y * a.uAxis.z - a.normal.z * a.uAxis.y,
-                                              a.normal.z * a.uAxis.x - a.normal.x * a.uAxis.z,
-                                              a.normal.x * a.uAxis.y - a.normal.y * a.uAxis.x};
-                for (std::uint32_t i = 0; i <= segs; ++i) {
-                    const double u = static_cast<double>(i) / segs;
-                    const double ang = a.startAngleRad + u * (a.endAngleRad - a.startAngleRad);
-                    const double ca = std::cos(ang), sa = std::sin(ang);
-                    poly.push_back({a.center.x + a.radius * (ca * a.uAxis.x + sa * v[0]),
-                                    a.center.y + a.radius * (ca * a.uAxis.y + sa * v[1]),
-                                    a.center.z + a.radius * (ca * a.uAxis.z + sa * v[2])});
-                }
-            }
-            const std::size_t segCount = closed ? poly.size() : (poly.size() > 1 ? poly.size() - 1 : 0);
-            for (std::size_t i = 0; i < segCount; ++i) {
-                if (cs.pattern == stucanvas::art::CurvePattern::Dashed && (i % 2U == 1U)) continue;
-                if (cs.pattern == stucanvas::art::CurvePattern::Dotted && (i % 3U != 0U)) continue;
-                appendTubeSegment(poly[i], poly[(i + 1) % poly.size()], cs.thickness);
-            }
-            if ((cs.arrowHead || assetKind == stucanvas::geometry::AssetKind::Ray2d || assetKind == stucanvas::geometry::AssetKind::Ray3d) &&
-                poly.size() >= 2) {
-                appendSphere(poly.back(), cs.thickness * 2.2, 8, 12);
-            }
-        } else if (assetKind == stucanvas::geometry::AssetKind::Plane3d) {
-            const auto pl = assets.plane3(gnode.output);
-            const auto ps = mnode ? mnode->planeStyle : stucanvas::art::PlaneStyle{};
-            const std::array<double, 3> ref = std::abs(pl.normal.z) < 0.9 ? std::array<double, 3>{0, 0, 1} : std::array<double, 3>{1, 0, 0};
-            std::array<double, 3> u{ref[1] * pl.normal.z - ref[2] * pl.normal.y, ref[2] * pl.normal.x - ref[0] * pl.normal.z, ref[0] * pl.normal.y - ref[1] * pl.normal.x};
-            const double ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-            u = {u[0] / ul, u[1] / ul, u[2] / ul};
-            const std::array<double, 3> v{pl.normal.y * u[2] - pl.normal.z * u[1], pl.normal.z * u[0] - pl.normal.x * u[2], pl.normal.x * u[1] - pl.normal.y * u[0]};
-            const double e = ps.halfExtent;
-            mi.positions = {
-                pl.origin.x - e * u[0] - e * v[0], pl.origin.y - e * u[1] - e * v[1], pl.origin.z - e * u[2] - e * v[2],
-                pl.origin.x + e * u[0] - e * v[0], pl.origin.y + e * u[1] - e * v[1], pl.origin.z + e * u[2] - e * v[2],
-                pl.origin.x + e * u[0] + e * v[0], pl.origin.y + e * u[1] + e * v[1], pl.origin.z + e * u[2] + e * v[2],
-                pl.origin.x - e * u[0] + e * v[0], pl.origin.y - e * u[1] + e * v[1], pl.origin.z - e * u[2] + e * v[2]};
-            mi.indices = {0, 1, 2, 0, 2, 3};
-        } else if (assetKind == stucanvas::geometry::AssetKind::Patch3d) {
-            const auto pat = assets.patch3(gnode.output);
-            mi.positions = {
-                pat.p0.x, pat.p0.y, pat.p0.z, pat.p1.x, pat.p1.y, pat.p1.z,
-                pat.p2.x, pat.p2.y, pat.p2.z, pat.p3.x, pat.p3.y, pat.p3.z};
-            mi.indices = {0, 1, 2, 0, 2, 3};
-        } else if (assetKind == stucanvas::geometry::AssetKind::PointCloud2d ||
-                   assetKind == stucanvas::geometry::AssetKind::PointCloud3d) {
-            const auto ps = mnode ? mnode->pointStyle : stucanvas::art::PointStyle{};
-            const double r = ps.radius > 0.0 ? ps.radius : 0.03;
-            if (ps.useCustomColor) {
-                matInput.baseColor = ps.color;
-                mi.baseColor = ps.color;
-            }
-            if (ps.glowIntensity > 0.0f) {
-                matInput.emissive = ps.haloColor;
-                matInput.emissiveIntensity = std::max(matInput.emissiveIntensity, ps.glowIntensity);
-            }
-            if (assetKind == stucanvas::geometry::AssetKind::PointCloud2d) {
-                const auto& cloud = assets.pointCloud2(gnode.output);
-                const auto* pts = assets.pointCloud2Points(cloud);
-                mi.positions.reserve(static_cast<std::size_t>(cloud.count) * 77U * 3U);
-                mi.indices.reserve(static_cast<std::size_t>(cloud.count) * 360U);
-                for (std::uint32_t i = 0; i < cloud.count; ++i) {
-                    appendSphere({pts[i].x, pts[i].y, 0.0}, r, 6, 10);
-                }
-            } else {
-                const auto& cloud = assets.pointCloud3(gnode.output);
-                const auto* pts = assets.pointCloud3Points(cloud);
-                mi.positions.reserve(static_cast<std::size_t>(cloud.count) * 77U * 3U);
-                mi.indices.reserve(static_cast<std::size_t>(cloud.count) * 360U);
-                for (std::uint32_t i = 0; i < cloud.count; ++i) {
-                    appendSphere({pts[i].x, pts[i].y, pts[i].z}, r, 6, 10);
-                }
-            }
-        } else {
-            throw std::runtime_error("GraphicsHub::renderGeometryScene3D: unsupported geometry AssetKind");
-        }
-
-        scene.meshes.push_back(std::move(mi));
-        task.artMeshMaterials.push_back(matInput);
-    }
-
-    const auto& artLights = art.lights();
-    task.artLights.reserve(artLights.size());
-    for (const auto& l : artLights) {
-        filament_bridge::FilamentLightInput li{};
-        li.kind = static_cast<std::uint8_t>(l.kind);
-        li.position = l.position;
-        li.direction = l.direction;
-        li.color = l.color;
-        li.intensity = l.intensity;
-        li.falloff = l.falloff;
-        li.spotInnerConeRad = l.spotInnerConeRad;
-        li.spotOuterConeRad = l.spotOuterConeRad;
-        li.castShadows = l.castShadows;
-        li.studioSpace = l.studioSpace;
-        task.artLights.push_back(li);
-    }
-
-    const auto& env = art.environment();
-    task.artEnvironment.skyColor = env.skyColor;
-    task.artEnvironment.skyAlpha = env.skyAlpha;
-    task.artEnvironment.horizonColor = env.horizonColor;
-    task.artEnvironment.groundColor = env.groundColor;
-    task.artEnvironment.ambientColor = env.ambientColor;
-    task.artEnvironment.iblIntensity = env.iblIntensity;
-    task.artEnvironment.iblRotationRad = env.iblRotationRad;
-
-    task.scene3d = std::move(scene);
-    impl_->pendingTasks.push_back(std::move(task));
-    return target;
+    return impl_->dispatchCyclesScene3D(width, height, geometry, art, config);
 }
 
 GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
@@ -6436,113 +6009,6 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                 grContext->flushAndSubmit(GrSyncCpu::kNo);
                 if (timelineSemaphore != VK_NULL_HANDLE && graphicsQueue != VK_NULL_HANDLE) {
                     const std::uint64_t signalVal = task.assignedTimeline;
-                    VkSemaphoreSubmitInfo sigInfo{
-                        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                        timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
-                    VkSubmitInfo2 syncSubmit{};
-                    syncSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-                    syncSubmit.signalSemaphoreInfoCount = 1;
-                    syncSubmit.pSignalSemaphoreInfos = &sigInfo;
-                    if (vkQueueSubmit2(graphicsQueue, 1, &syncSubmit, VK_NULL_HANDLE) == VK_SUCCESS) {
-                        slot.lastSignalVal = signalVal;
-                        lastSubmittedSignal = std::max(lastSubmittedSignal, signalVal);
-                    }
-                }
-                break;
-            }
-            case Impl::PendingTask::Kind::RenderScene3D: {
-                auto& slot = getImageSlot(task.target);
-                if (grContext) {
-                    grContext->flushAndSubmit(GrSyncCpu::kNo);
-                }
-                if (!filamentCtx) {
-                    filament_bridge::FilamentInitInfo initInfo{};
-                    initInfo.instance = instance;
-                    initInfo.physicalDevice = physicalDevice;
-                    initInfo.device = device;
-                    initInfo.graphicsQueueFamily = graphicsQueueFamily;
-                    initInfo.graphicsQueueIndex = 0;
-                    initInfo.debugUtilsEnabled = messengerActive;
-                    filamentCtx = std::make_unique<filament_bridge::FilamentContext>(initInfo);
-                }
-                if (slot.depthImage == VK_NULL_HANDLE) {
-                    VkImageCreateInfo depthInfo{};
-                    depthInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-                    depthInfo.imageType = VK_IMAGE_TYPE_2D;
-                    depthInfo.format = VK_FORMAT_D32_SFLOAT;
-                    depthInfo.extent = {slot.width, slot.height, 1};
-                    depthInfo.mipLevels = 1;
-                    depthInfo.arrayLayers = 1;
-                    depthInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-                    depthInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-                    depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-                    depthInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-                    depthInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                    if (vma_bridge::createImage(allocator,
-                                                &depthInfo,
-                                                &slot.depthImage,
-                                                &slot.depthAllocation) != VK_SUCCESS) {
-                        throw std::runtime_error("GraphicsHub::submit(RenderScene3D): depth alloc failed");
-                    }
-                }
-                const auto& sc = task.scene3d;
-                filament_bridge::FilamentRenderRequest req{};
-                req.colorImageHandle = reinterpret_cast<std::uint64_t>(slot.image);
-                req.depthImageHandle = reinterpret_cast<std::uint64_t>(slot.depthImage);
-                req.width = slot.width;
-                req.height = slot.height;
-                const std::uint8_t rawMsaa = sc.msaaSamples > 0 ? sc.msaaSamples : slot.msaaSamples;
-                req.msaaSamples = (rawMsaa >= 8) ? 8 : ((rawMsaa >= 4) ? 4 : ((rawMsaa >= 2) ? 2 : 1));
-                req.clearColor = sc.clearColor;
-                req.sunDirection = {sc.sunLight.direction.x, sc.sunLight.direction.y, sc.sunLight.direction.z};
-                req.sunColor = sc.sunLight.color;
-                req.sunIntensity = sc.sunLight.intensity;
-                req.camera.orthographic = (sc.camera.projection == CameraProjection::Orthographic);
-                req.camera.eye = {sc.camera.eye.x, sc.camera.eye.y, sc.camera.eye.z};
-                req.camera.target = {sc.camera.target.x, sc.camera.target.y, sc.camera.target.z};
-                req.camera.up = {sc.camera.up.x, sc.camera.up.y, sc.camera.up.z};
-                req.camera.fovDegrees = sc.camera.fovDegrees;
-                req.camera.nearPlane = sc.camera.nearPlane;
-                req.camera.farPlane = sc.camera.farPlane;
-                req.camera.orthoLeft = sc.camera.orthoLeft;
-                req.camera.orthoRight = sc.camera.orthoRight;
-                req.camera.orthoBottom = sc.camera.orthoBottom;
-                req.camera.orthoTop = sc.camera.orthoTop;
-                req.camera.exposureAperture = sc.camera.exposureAperture;
-                req.camera.exposureShutterSpeedSeconds = sc.camera.exposureShutterSpeedSeconds;
-                req.camera.exposureIso = sc.camera.exposureIso;
-                if (task.hasArtData) {
-                    req.environment = task.artEnvironment;
-                    req.lights = task.artLights;
-                    req.textures = task.artTextures;
-                }
-                req.meshes.reserve(sc.meshes.size());
-                for (std::size_t idx = 0; idx < sc.meshes.size(); ++idx) {
-                    const auto& m = sc.meshes[idx];
-                    filament_bridge::FilamentMeshInput mi{};
-                    mi.positions = m.positions.data();
-                    mi.vertexCount = m.positions.size() / 3U;
-                    mi.normals = m.normals.empty() ? nullptr : m.normals.data();
-                    mi.uvs = m.uvs.empty() ? nullptr : m.uvs.data();
-                    mi.indices = m.indices.data();
-                    mi.indexCount = m.indices.size();
-                    mi.modelCols = m.modelMatrixColMajor.cols;
-                    mi.castShadows = m.castShadows;
-                    mi.receiveShadows = m.receiveShadows;
-                    if (task.hasArtData && idx < task.artMeshMaterials.size()) {
-                        mi.material = task.artMeshMaterials[idx];
-                    } else {
-                        mi.material.baseColor = m.baseColor;
-                        mi.material.metallic = m.metallic;
-                        mi.material.roughness = m.roughness;
-                    }
-                    req.meshes.push_back(mi);
-                }
-                static_cast<void>(filamentCtx->render(req));
-                slot.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                if (timelineSemaphore != VK_NULL_HANDLE && graphicsQueue != VK_NULL_HANDLE) {
-                    const std::uint64_t signalVal =
-                        task.assignedTimeline > 0U ? task.assignedTimeline : ++nextTimelineVal;
                     VkSemaphoreSubmitInfo sigInfo{
                         VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
                         timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};

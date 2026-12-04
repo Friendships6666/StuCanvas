@@ -217,22 +217,22 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     // White-Clay ("白模") Matte Studio Materials & Soft Three-Point Lighting
     // -------------------------------------------------------------------------
-    const auto clayMat = dag.createArt(ArtPayload{FilamentMaterialNode{
+    const auto clayMat = dag.createArt(ArtPayload{makeCyclesPrincipled({
         .baseColor = {0.88f, 0.89f, 0.91f, 1.0f},
         .metallic = 0.04f,
         .roughness = 0.62f,
         .clearCoat = 0.05f,
-    }});
-    const auto clayDarkMat = dag.createArt(ArtPayload{FilamentMaterialNode{
+    })});
+    const auto clayDarkMat = dag.createArt(ArtPayload{makeCyclesPrincipled({
         .baseColor = {0.72f, 0.74f, 0.77f, 1.0f},
         .metallic = 0.06f,
         .roughness = 0.68f,
-    }});
-    const auto floorMat = dag.createArt(ArtPayload{FilamentMaterialNode{
+    })});
+    const auto floorMat = dag.createArt(ArtPayload{makeCyclesPrincipled({
         .baseColor = {0.16f, 0.18f, 0.22f, 1.0f},
         .metallic = 0.05f,
         .roughness = 0.78f,
-    }});
+    })});
 
     for (const auto id : {
              chassisBevel, carrierCab, windshieldInset, bumperMesh, grilleBars,

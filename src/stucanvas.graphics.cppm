@@ -56,7 +56,7 @@ struct Vec3d {
     double z{0.0};
 };
 
-// Explicit 4x4 COLUMN-MAJOR matrix matching filament::math::mat4 and GLSL mat4.
+// Explicit 4x4 COLUMN-MAJOR matrix matching GLSL mat4.
 // Storage order: cols[col * 4 + row], so translation is (cols[12], cols[13], cols[14]).
 struct Mat4dColMajor {
     std::array<double, 16> cols;
@@ -153,7 +153,6 @@ struct GeometryRenderItem {
 };
 
 enum class Scene3DBackend : std::uint8_t {
-    Filament = 0,
     Cycles = 1
 };
 
@@ -189,7 +188,7 @@ struct ArtScene3DConfig {
     std::vector<GeometryRenderItem> items{};
     std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 0.0f};
     std::uint8_t msaaSamples{0};
-    Scene3DBackend backend{Scene3DBackend::Filament};
+    Scene3DBackend backend{Scene3DBackend::Cycles};
     std::uint32_t rayTraceSamples{32};
     std::uint32_t rayTraceMaxBounces{6};
     bool rayTraceDenoise{true};

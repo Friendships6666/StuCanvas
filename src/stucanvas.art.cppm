@@ -148,72 +148,6 @@ struct MaterialNode {
     bool operator==(const MaterialNode&) const = default;
 };
 
-struct FilamentMaterialNode {
-    std::uint32_t id{0};
-    std::array<float, 4> baseColor{0.8f, 0.8f, 0.85f, 1.0f};
-    float metallic{0.0f};
-    float roughness{0.45f};
-    float reflectance{0.5f};
-    float ambientOcclusion{1.0f};
-    std::array<float, 3> emissive{0.0f, 0.0f, 0.0f};
-    float emissiveIntensity{0.0f};
-    float normalScale{1.0f};
-
-    float clearCoat{0.0f};
-    float clearCoatRoughness{0.05f};
-    std::array<float, 3> sheenColor{0.0f, 0.0f, 0.0f};
-    float sheenRoughness{0.4f};
-    float anisotropy{0.0f};
-    std::array<float, 3> anisotropyDirection{1.0f, 0.0f, 0.0f};
-    float ior{1.5f};
-
-    TextureMappingMode mappingMode{TextureMappingMode::TriplanarSmart};
-    float triplanarSharpness{6.0f};
-    float uvScaleX{1.0f};
-    float uvScaleY{1.0f};
-    float uvOffsetX{0.0f};
-    float uvOffsetY{0.0f};
-    float uvRotationRad{0.0f};
-    bool doubleSided{true};
-
-    std::uint32_t baseColorMapId{0};
-    std::uint32_t normalMapId{0};
-    std::uint32_t metallicRoughnessMapId{0};
-    std::uint32_t aoMapId{0};
-    std::uint32_t emissiveMapId{0};
-
-    PointStyle pointStyle{};
-    CurveStyle curveStyle{};
-    PlaneStyle planeStyle{};
-
-    // Filament-specific extensions
-    bool castShadows{true};
-    bool receiveShadows{true};
-    bool operator==(const FilamentMaterialNode&) const = default;
-
-    [[nodiscard]] MaterialNode toMaterialNode() const noexcept {
-        return MaterialNode{
-            id, baseColor, metallic, roughness, reflectance, ambientOcclusion,
-            emissive, emissiveIntensity, normalScale, clearCoat, clearCoatRoughness,
-            sheenColor, sheenRoughness, anisotropy, anisotropyDirection, ior,
-            mappingMode, triplanarSharpness, uvScaleX, uvScaleY, uvOffsetX, uvOffsetY,
-            uvRotationRad, doubleSided, baseColorMapId, normalMapId, metallicRoughnessMapId,
-            aoMapId, emissiveMapId, pointStyle, curveStyle, planeStyle,
-        };
-    }
-
-    [[nodiscard]] static FilamentMaterialNode fromMaterialNode(const MaterialNode& m) noexcept {
-        return FilamentMaterialNode{
-            m.id, m.baseColor, m.metallic, m.roughness, m.reflectance, m.ambientOcclusion,
-            m.emissive, m.emissiveIntensity, m.normalScale, m.clearCoat, m.clearCoatRoughness,
-            m.sheenColor, m.sheenRoughness, m.anisotropy, m.anisotropyDirection, m.ior,
-            m.mappingMode, m.triplanarSharpness, m.uvScaleX, m.uvScaleY, m.uvOffsetX, m.uvOffsetY,
-            m.uvRotationRad, m.doubleSided, m.baseColorMapId, m.normalMapId, m.metallicRoughnessMapId,
-            m.aoMapId, m.emissiveMapId, m.pointStyle, m.curveStyle, m.planeStyle, true, true,
-        };
-    }
-};
-
 using CyclesShaderValue = cycles_graph::Value;
 using CyclesShaderInput = cycles_graph::Input;
 using CyclesShaderNode = cycles_graph::Node;
@@ -475,7 +409,7 @@ struct VolumeMaterialNode {
     bool operator==(const VolumeMaterialNode&) const = default;
 };
 
-using ArtPayload = std::variant<FilamentMaterialNode, CyclesMaterialNode, VolumeMaterialNode, VectorArtNode, CustomShaderArtNode>;
+using ArtPayload = std::variant<CyclesMaterialNode, VolumeMaterialNode, VectorArtNode, CustomShaderArtNode>;
 
 struct ArtMemoryStats {
     std::size_t totalSlots{0};
@@ -585,7 +519,6 @@ public:
                                                 TextureWrap wrapV = TextureWrap::Repeat);
 
     [[nodiscard]] std::uint32_t addMaterial(MaterialNode material);
-    [[nodiscard]] std::uint32_t addFilamentMaterial(FilamentMaterialNode material);
     [[nodiscard]] std::uint32_t addCyclesMaterial(CyclesMaterialNode material);
     [[nodiscard]] std::uint32_t addVolumeMaterial(VolumeMaterialNode material);
     [[nodiscard]] std::uint32_t addVectorArt(VectorArtNode vectorArt);
@@ -600,7 +533,6 @@ public:
 
     [[nodiscard]] const TextureAsset* findTexture(std::uint32_t id) const noexcept;
     [[nodiscard]] const MaterialNode* findMaterial(std::uint32_t id) const noexcept;
-    [[nodiscard]] const FilamentMaterialNode* findFilamentMaterial(std::uint32_t id) const noexcept;
     [[nodiscard]] const CyclesMaterialNode* findCyclesMaterial(std::uint32_t id) const noexcept;
     [[nodiscard]] const VolumeMaterialNode* findVolumeMaterial(std::uint32_t id) const noexcept;
     [[nodiscard]] const VectorArtNode* findVectorArt(std::uint32_t id) const noexcept;

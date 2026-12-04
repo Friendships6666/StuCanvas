@@ -1173,7 +1173,7 @@ void testMutationsAndStatelessDag(CoverageTracker* cov) {
     const auto lightId = fx.g.createLight(stucanvas::art::LightNode{.intensity = 50000.0f});
     REQUIRE(lightId > 0U);
     fx.g.setEnvironment(stucanvas::art::EnvironmentNode{.iblIntensity = 25000.0f});
-    const auto artId = fx.g.createArt(stucanvas::art::ArtPayload{stucanvas::art::FilamentMaterialNode{}});
+    const auto artId = fx.g.createArt(stucanvas::art::ArtPayload{stucanvas::art::makeCyclesPrincipled()});
     fx.g.modifyArt(fx.boxMesh, artId);
     REQUIRE(fx.g.node(fx.boxMesh).artMaterialId == artId);
 
@@ -1247,14 +1247,14 @@ void testMutationsAndStatelessDag(CoverageTracker* cov) {
 
     // PinnedVector pointer/reference stability across heavy growth (>2000 nodes/arts)
     const GeometryNode* boxPtrBefore = &fx.g.node(fx.boxMesh);
-    const auto* matPtrBefore = fx.g.art().findFilamentMaterial(artId);
+    const auto* matPtrBefore = fx.g.art().findCyclesMaterial(artId);
     REQUIRE(matPtrBefore != nullptr);
     for (int i = 0; i < 2048; ++i) {
         static_cast<void>(fx.g.createScalar(static_cast<double>(i)));
-        static_cast<void>(fx.g.createArt(stucanvas::art::ArtPayload{stucanvas::art::FilamentMaterialNode{}}));
+        static_cast<void>(fx.g.createArt(stucanvas::art::ArtPayload{stucanvas::art::makeCyclesPrincipled()}));
     }
     REQUIRE(&fx.g.node(fx.boxMesh) == boxPtrBefore);
-    REQUIRE(fx.g.art().findFilamentMaterial(artId) == matPtrBefore);
+    REQUIRE(fx.g.art().findCyclesMaterial(artId) == matPtrBefore);
 
     // Pure SVGX factory nodes: Warp, LocalWarp, Boolean, Cut, Morph, FeatureMorph, and 2D/3D conversions
     const auto svgRectA = fx.g.createSvgXFromSvg(
@@ -1379,11 +1379,11 @@ void testMutationsAndStatelessDag(CoverageTracker* cov) {
 
     // Art CoW + Prototype Chain non-pollution verification
     const auto sharedMatId = fx.g.createArt(stucanvas::art::ArtPayload{
-        stucanvas::art::FilamentMaterialNode{.baseColor = {1.0f, 0.0f, 0.0f, 1.0f}}});
+        stucanvas::art::makeCyclesPrincipled({.baseColor = {1.0f, 0.0f, 0.0f, 1.0f}})});
     const auto sharedMatDupId = fx.g.createArt(stucanvas::art::ArtPayload{
-        stucanvas::art::FilamentMaterialNode{.baseColor = {1.0f, 0.0f, 0.0f, 1.0f}}});
-    REQUIRE(fx.g.art().findFilamentMaterial(sharedMatId) ==
-            fx.g.art().findFilamentMaterial(sharedMatDupId));
+        stucanvas::art::makeCyclesPrincipled({.baseColor = {1.0f, 0.0f, 0.0f, 1.0f}})});
+    REQUIRE(fx.g.art().findCyclesMaterial(sharedMatId) ==
+            fx.g.art().findCyclesMaterial(sharedMatDupId));
     REQUIRE(fx.g.art().memoryStats().mergedHits >= 1U);
 
     const auto nodeA = fx.g.createBoxMesh3({.size = {1, 1, 1}, .centered = true});
@@ -1393,7 +1393,7 @@ void testMutationsAndStatelessDag(CoverageTracker* cov) {
 
     const auto forksBefore = fx.g.art().memoryStats().cowForks;
     fx.g.modifyNodeArt(nodeA, [](stucanvas::art::ArtPayload& p) {
-        std::get<stucanvas::art::FilamentMaterialNode>(p).baseColor = {0.0f, 1.0f, 0.0f, 1.0f};
+        std::get<stucanvas::art::CyclesMaterialNode>(p).materialPassId = 2;
     });
     const auto forksAfterFirst = fx.g.art().memoryStats().cowForks;
     REQUIRE(forksAfterFirst == forksBefore + 1U);
@@ -1402,18 +1402,17 @@ void testMutationsAndStatelessDag(CoverageTracker* cov) {
     REQUIRE(nodeAArt != sharedMatId);
     REQUIRE(nodeBArt == sharedMatId);
     REQUIRE(fx.g.art().prototypeOf(nodeAArt) == sharedMatId);
-    REQUIRE(fx.g.art().findFilamentMaterial(nodeAArt)->baseColor[1] == 1.0f);
-    REQUIRE(fx.g.art().findFilamentMaterial(nodeBArt)->baseColor[0] == 1.0f);
-    REQUIRE(fx.g.art().findFilamentMaterial(nodeBArt)->baseColor[1] == 0.0f);
+    REQUIRE(fx.g.art().findCyclesMaterial(nodeAArt)->materialPassId == 2);
+    REQUIRE(fx.g.art().findCyclesMaterial(nodeBArt)->materialPassId == 0);
 
     // Second modifyNodeArt on nodeA mutates its exclusive CoW fork in-place without extra fork
     fx.g.modifyNodeArt(nodeA, [](stucanvas::art::ArtPayload& p) {
-        std::get<stucanvas::art::FilamentMaterialNode>(p).baseColor = {0.0f, 0.0f, 1.0f, 1.0f};
+        std::get<stucanvas::art::CyclesMaterialNode>(p).materialPassId = 5;
     });
     REQUIRE(fx.g.art().memoryStats().cowForks == forksAfterFirst);
     REQUIRE(fx.g.node(nodeA).artMaterialId == nodeAArt);
-    REQUIRE(fx.g.art().findFilamentMaterial(nodeAArt)->baseColor[2] == 1.0f);
-    REQUIRE(fx.g.art().findFilamentMaterial(nodeBArt)->baseColor[0] == 1.0f);
+    REQUIRE(fx.g.art().findCyclesMaterial(nodeAArt)->materialPassId == 5);
+    REQUIRE(fx.g.art().findCyclesMaterial(nodeBArt)->materialPassId == 0);
 
     // Bug 1 regression: SvgXDocHash/Eq distinguishes trimPath & dropShadow; SvgXWrite2d never freezes across progress
     const auto writeSrc = fx.g.createSvgXFromSvg(
@@ -1537,46 +1536,42 @@ void testMutationsAndStatelessDag(CoverageTracker* cov) {
         REQUIRE(artStore.findTexture(t2) != nullptr);
         REQUIRE(artStore.findTexture(t2)->id == t2);
 
-        const std::uint32_t m1 = artStore.addFilamentMaterial(stucanvas::art::FilamentMaterialNode{.baseColor = {0.2f, 0.4f, 0.6f, 1.0f}});
-        const std::uint32_t m2 = artStore.addFilamentMaterial(stucanvas::art::FilamentMaterialNode{.baseColor = {0.2f, 0.4f, 0.6f, 1.0f}});
-        REQUIRE(m1 == m2);
-        REQUIRE(artStore.findFilamentMaterial(m2) != nullptr);
-        REQUIRE(artStore.findFilamentMaterial(m2)->id == m2);
-
-        // CoW fork + mutate original must invalidate canonical index so re-adding old color returns 0.20 (not mutated 0.90)
-        const std::uint32_t mFork = artStore.cowFork(m1);
-        artStore.cowMutate(m1, [](stucanvas::art::ArtPayload& p) {
-            std::get<stucanvas::art::FilamentMaterialNode>(p).baseColor[0] = 0.9f;
-        });
-        REQUIRE(std::abs(artStore.findFilamentMaterial(mFork)->baseColor[0] - 0.2f) < 1e-5f);
-        const std::uint32_t m3 = artStore.addFilamentMaterial(stucanvas::art::FilamentMaterialNode{.baseColor = {0.2f, 0.4f, 0.6f, 1.0f}});
-        REQUIRE(m3 != m1);
-        REQUIRE(std::abs(artStore.findFilamentMaterial(m3)->baseColor[0] - 0.2f) < 1e-5f);
-        REQUIRE(artStore.findFilamentMaterial(mFork)->id == mFork);
-        REQUIRE(artStore.findMaterial(mFork)->id == mFork);
-        const auto& newContent = *artStore.findFilamentMaterial(m1);
-        REQUIRE(artStore.addFilamentMaterial(newContent) == m1);
-
         using namespace stucanvas::art;
-        const FilamentMaterialNode oldContent{.baseColor = {0.2f, 0.4f, 0.6f, 1.0f}};
-        const auto fork2 = artStore.cowFork(m3);
-        REQUIRE(artStore.findFilamentMaterial(fork2)->id == fork2);
-        artStore.cowMutate(fork2, [fork2](ArtPayload& p) {
-            auto& node = std::get<FilamentMaterialNode>(p);
-            REQUIRE(node.id == fork2);
-            node.roughness = -1.0f;
-            node.anisotropy = 2.0f;
+        const auto m1 = artStore.addCyclesMaterial(makeCyclesPrincipled({.baseColor = {0.2f, 0.4f, 0.6f, 1.0f}}));
+        const auto m2 = artStore.addCyclesMaterial(makeCyclesPrincipled({.baseColor = {0.2f, 0.4f, 0.6f, 1.0f}}));
+        REQUIRE(m1 == m2);
+        REQUIRE(artStore.findCyclesMaterial(m2) != nullptr);
+        REQUIRE(artStore.findCyclesMaterial(m2)->id == m2);
+
+        const std::uint32_t mFork = artStore.cowFork(m1);
+        artStore.cowMutate(m1, [](ArtPayload& p) {
+            std::get<CyclesMaterialNode>(p).materialPassId = 9;
         });
-        REQUIRE(artStore.addFilamentMaterial(oldContent) == m3);
-        REQUIRE(artStore.findFilamentMaterial(fork2)->roughness == 0.0f);
-        REQUIRE(artStore.findMaterial(fork2)->anisotropy == 0.95f);
+        REQUIRE(artStore.findCyclesMaterial(mFork)->materialPassId == 0);
+        const std::uint32_t m3 = artStore.addCyclesMaterial(makeCyclesPrincipled({.baseColor = {0.2f, 0.4f, 0.6f, 1.0f}}));
+        REQUIRE(m3 != m1);
+        REQUIRE(artStore.findCyclesMaterial(m3)->materialPassId == 0);
+        REQUIRE(artStore.findCyclesMaterial(mFork)->id == mFork);
+        const auto& newContent = *artStore.findCyclesMaterial(m1);
+        REQUIRE(artStore.addCyclesMaterial(newContent) == m1);
+
+        const auto oldContent = makeCyclesPrincipled({.baseColor = {0.2f, 0.4f, 0.6f, 1.0f}});
+        const auto fork2 = artStore.cowFork(m3);
+        REQUIRE(artStore.findCyclesMaterial(fork2)->id == fork2);
+        artStore.cowMutate(fork2, [fork2](ArtPayload& p) {
+            auto& node = std::get<CyclesMaterialNode>(p);
+            REQUIRE(node.id == fork2);
+            node.materialPassId = 11;
+        });
+        REQUIRE(artStore.addCyclesMaterial(oldContent) == m3);
+        REQUIRE(artStore.findCyclesMaterial(fork2)->materialPassId == 11);
         try {
             artStore.cowMutate(m3, [](ArtPayload&) { throw std::logic_error("callback failed"); });
         } catch (const std::logic_error&) {
         }
-        REQUIRE(artStore.addFilamentMaterial(oldContent) == m3);
+        REQUIRE(artStore.addCyclesMaterial(oldContent) == m3);
         artStore.cowMutate(m3, [](ArtPayload&) {});
-        REQUIRE(artStore.addFilamentMaterial(oldContent) == m3);
+        REQUIRE(artStore.addCyclesMaterial(oldContent) == m3);
 
         const auto matte = artStore.addCyclesMaterial(makeCyclesPrincipled());
         const auto glass = artStore.addCyclesMaterial(makeCyclesPrincipled({.transmissionWeight = 0.9f}));

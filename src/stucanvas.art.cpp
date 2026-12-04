@@ -317,7 +317,6 @@ void storeMaterialMutation(MaterialCowSlot<T>& slot, T material, Pool& pool, Can
 struct ArtStore::Impl {
     StuCanvas::utils::PinnedVector<ArtCowSlot<TextureAsset>, 1> textures;
     StuCanvas::utils::PinnedVector<MaterialNode, 1> materials;
-    StuCanvas::utils::PinnedVector<MaterialCowSlot<FilamentMaterialNode>, 1> filamentMaterials;
     StuCanvas::utils::PinnedVector<MaterialCowSlot<CyclesMaterialNode>, 1> cyclesMaterials;
     StuCanvas::utils::PinnedVector<MaterialCowSlot<VolumeMaterialNode>, 1> volumeMaterials;
     StuCanvas::utils::PinnedVector<ArtCowSlot<VectorArtNode>, 1> vectorArts;
@@ -327,13 +326,11 @@ struct ArtStore::Impl {
     boost::unordered_flat_map<std::uint32_t, std::uint32_t> geometryBindings;
 
     StuCanvas::utils::ContentMergePool<TextureAsset, TextureHash, TextureEq> texturePool;
-    StuCanvas::utils::ContentMergePool<FilamentMaterialNode, PodIgnoreIdHash<FilamentMaterialNode>, PodIgnoreIdEq<FilamentMaterialNode>> filamentPool;
     StuCanvas::utils::ContentMergePool<CyclesMaterialNode, CyclesMaterialHash, CyclesMaterialEq> cyclesPool;
     StuCanvas::utils::ContentMergePool<VolumeMaterialNode, PodIgnoreIdHash<VolumeMaterialNode>, PodIgnoreIdEq<VolumeMaterialNode>> volumePool;
     StuCanvas::utils::ContentMergePool<VectorArtNode, VectorArtHash, VectorArtEq> vectorPool;
     StuCanvas::utils::ContentMergePool<CustomShaderArtNode, CustomShaderHash, CustomShaderEq> customShaderPool;
     boost::unordered_flat_map<const void*, std::uint32_t> canonicalTextureIds;
-    boost::unordered_flat_map<const void*, std::uint32_t> canonicalMaterialIds;
     boost::unordered_flat_map<const void*, std::uint32_t> canonicalCyclesIds;
     boost::unordered_flat_map<const void*, std::uint32_t> canonicalVolumeIds;
     std::size_t cowForkCount{0U};
@@ -800,27 +797,8 @@ std::uint32_t ArtStore::addMaterial(MaterialNode material) {
     if (impl_ == nullptr) {
         throw std::runtime_error("ArtStore::addMaterial: null store");
     }
-    return addFilamentMaterial(FilamentMaterialNode::fromMaterialNode(material));
-}
-
-std::uint32_t ArtStore::addFilamentMaterial(FilamentMaterialNode material) {
-    if (impl_ == nullptr) {
-        throw std::runtime_error("ArtStore::addFilamentMaterial: null store");
-    }
     validateSurfaceMaterial(material);
-    const auto nextSize = impl_->filamentMaterials.size() + 1U;
-    material.id = static_cast<std::uint32_t>(nextSize);
-    auto cow = impl_->filamentPool.intern(material);
-    if (const auto it = impl_->canonicalMaterialIds.find(cow.identity()); it != impl_->canonicalMaterialIds.end()) {
-        return it->second;
-    }
-    MaterialCowSlot slot(cow, material.id);
-    impl_->materials.reserve(nextSize);
-    impl_->filamentMaterials.reserve(nextSize);
-    impl_->canonicalMaterialIds.emplace(cow.identity(), material.id);
-    impl_->materials.push_back(material.toMaterialNode());
-    impl_->filamentMaterials.push_back(std::move(slot));
-    return material.id;
+    return addCyclesMaterial(makeCyclesPrincipled(CyclesPrincipledDesc::fromMaterialNode(material)));
 }
 
 std::uint32_t ArtStore::addCyclesMaterial(CyclesMaterialNode material) {
@@ -917,15 +895,6 @@ const MaterialNode* ArtStore::findMaterial(std::uint32_t id) const noexcept {
         return nullptr;
     }
     return &impl_->materials[id - 1U];
-}
-
-const FilamentMaterialNode* ArtStore::findFilamentMaterial(std::uint32_t id) const noexcept {
-    if (impl_ == nullptr || id == 0 ||
-        (id & (kVectorArtIdTag | kCustomShaderArtIdTag | kCyclesArtIdTag | kVolumeArtIdTag)) != 0 ||
-        id > impl_->filamentMaterials.size()) {
-        return nullptr;
-    }
-    return impl_->filamentMaterials[id - 1U].get();
 }
 
 const CyclesMaterialNode* ArtStore::findCyclesMaterial(std::uint32_t id) const noexcept {
@@ -1067,9 +1036,7 @@ std::uint32_t ArtStore::addArt(ArtPayload payload) {
     return std::visit(
         [this](auto&& node) -> std::uint32_t {
             using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, FilamentMaterialNode>) {
-                return addFilamentMaterial(std::forward<decltype(node)>(node));
-            } else if constexpr (std::is_same_v<T, CyclesMaterialNode>) {
+            if constexpr (std::is_same_v<T, CyclesMaterialNode>) {
                 return addCyclesMaterial(std::forward<decltype(node)>(node));
             } else if constexpr (std::is_same_v<T, VolumeMaterialNode>) {
                 return addVolumeMaterial(std::forward<decltype(node)>(node));
@@ -1132,9 +1099,6 @@ std::optional<ArtPayload> ArtStore::findArt(std::uint32_t id) const {
         }
         return std::nullopt;
     }
-    if (const auto* fm = findFilamentMaterial(id); fm != nullptr) {
-        return ArtPayload{*fm};
-    }
     return std::nullopt;
 }
 
@@ -1188,18 +1152,7 @@ std::uint32_t ArtStore::cowFork(std::uint32_t artId) {
         ++impl_->cowForkCount;
         return id;
     }
-    if (artId > impl_->filamentMaterials.size() || artId > impl_->materials.size()) {
-        throw std::out_of_range("ArtStore::cowFork: filamentMaterial id out of range");
-    }
-    const auto nextSize = impl_->filamentMaterials.size() + 1U;
-    const auto id = static_cast<std::uint32_t>(nextSize);
-    MaterialCowSlot slot(impl_->filamentMaterials[artId - 1U].cow, id, artId);
-    impl_->materials.reserve(nextSize);
-    impl_->filamentMaterials.reserve(nextSize);
-    impl_->materials.push_back(slot.get()->toMaterialNode());
-    impl_->filamentMaterials.push_back(std::move(slot));
-    ++impl_->cowForkCount;
-    return id;
+    throw std::out_of_range("ArtStore::cowFork: unknown or unsupported artId");
 }
 
 void ArtStore::cowMutate(std::uint32_t artId, const std::function<void(ArtPayload&)>& mutator) {
@@ -1268,20 +1221,7 @@ void ArtStore::cowMutate(std::uint32_t artId, const std::function<void(ArtPayloa
         storeMaterialMutation(slot, material, impl_->volumePool, impl_->canonicalVolumeIds);
         return;
     }
-    if (artId > impl_->filamentMaterials.size() || artId > impl_->materials.size()) {
-        throw std::out_of_range("ArtStore::cowMutate: filamentMaterial id out of range");
-    }
-    auto& slot = impl_->filamentMaterials[artId - 1U];
-    ArtPayload payload{*slot.get()};
-    mutator(payload);
-    if (!std::holds_alternative<FilamentMaterialNode>(payload)) {
-        throw std::invalid_argument("ArtStore::cowMutate: cannot change FilamentMaterialNode variant kind");
-    }
-    auto& material = std::get<FilamentMaterialNode>(payload);
-    material.id = artId;
-    validateSurfaceMaterial(material);
-    storeMaterialMutation(slot, material, impl_->filamentPool, impl_->canonicalMaterialIds);
-    impl_->materials[artId - 1U] = material.toMaterialNode();
+    throw std::out_of_range("ArtStore::cowMutate: unknown or unsupported artId");
 }
 
 std::uint32_t ArtStore::prototypeOf(std::uint32_t artId) const noexcept {
@@ -1302,7 +1242,7 @@ std::uint32_t ArtStore::prototypeOf(std::uint32_t artId) const noexcept {
         const std::uint32_t idx = artId & ~kVolumeArtIdTag;
         return (idx > 0U && idx <= impl_->volumeMaterials.size()) ? impl_->volumeMaterials[idx - 1U].prototypeId : 0U;
     }
-    return artId <= impl_->filamentMaterials.size() ? impl_->filamentMaterials[artId - 1U].prototypeId : 0U;
+    return 0U;
 }
 
 bool ArtStore::isCowShared(std::uint32_t artId) const noexcept {
@@ -1323,19 +1263,19 @@ bool ArtStore::isCowShared(std::uint32_t artId) const noexcept {
         const std::uint32_t idx = artId & ~kVolumeArtIdTag;
         return (idx > 0U && idx <= impl_->volumeMaterials.size()) && impl_->volumeMaterials[idx - 1U].cow.isShared();
     }
-    return artId <= impl_->filamentMaterials.size() && impl_->filamentMaterials[artId - 1U].cow.isShared();
+    return false;
 }
 
 ArtMemoryStats ArtStore::memoryStats() const noexcept {
     if (impl_ == nullptr) return {};
     ArtMemoryStats stats;
-    stats.totalSlots = impl_->textures.size() + impl_->filamentMaterials.size() +
+    stats.totalSlots = impl_->textures.size() +
                        impl_->cyclesMaterials.size() + impl_->volumeMaterials.size() +
                        impl_->vectorArts.size() + impl_->customShaderArts.size();
-    stats.uniquePayloads = impl_->texturePool.uniqueCount() + impl_->filamentPool.uniqueCount() +
+    stats.uniquePayloads = impl_->texturePool.uniqueCount() +
                            impl_->cyclesPool.uniqueCount() + impl_->volumePool.uniqueCount() +
                            impl_->vectorPool.uniqueCount() + impl_->customShaderPool.uniqueCount();
-    stats.mergedHits = impl_->texturePool.mergedHits() + impl_->filamentPool.mergedHits() +
+    stats.mergedHits = impl_->texturePool.mergedHits() +
                        impl_->cyclesPool.mergedHits() + impl_->volumePool.mergedHits() +
                        impl_->vectorPool.mergedHits() + impl_->customShaderPool.mergedHits();
     stats.cowForks = impl_->cowForkCount;

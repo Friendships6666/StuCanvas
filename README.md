@@ -11,7 +11,7 @@ StuCanvas-Reborn 是一个面向 **NVIDIA Linux** 平台的 **C++23 模块化（
 | `stucanvas.geometry` | OpenCASCADE 7.9.3、CGAL 6.2.1、Manifold 3.4.1 | 参数化基本体、2D 轮廓拉伸/旋转/放样/扫掠、布尔运算（并/交/差）、倒角/圆角、多边形网格拓扑与 35° 折痕角法线拆边 |
 | `stucanvas.svgx` | Skia（Ganesh Vulkan）、Typst（Rust FFI） | SVGX 矢量节点解析与 `TrimPath` 路径动画、Typst 排版与数学公式渲染为 GPU 图像纹理 |
 | `stucanvas.art` | 自研 PBR 资产表 | 材质参数（BaseColor / Metallic / Roughness / IOR / ClearCoat / Anisotropy / Emissive）、纹理绑定、三点布光/自定义光源与环境 IBL 配置 |
-| `stucanvas.graphics` | Vulkan、Slang Compute、Filament、Cycles、SDL3、FFmpeg | 统一 `GraphicsHub` GPU 池化资源与任务 DAG；Slang SPIR-V 图像合成与 RGBA→NV12 计算着色器；Filament 实时 PBR 光栅化；跨进程 `memfd`/Unix Socket 隔离的 Cycles（OptiX/CUDA + GPU OptiX 降噪 + Session/BVH/Shader/贴图增量缓存）；SDL3 多窗口显示；FFmpeg Vulkan Video（H.264/HEVC/AV1）硬件视频编码 |
+| `stucanvas.graphics` | Vulkan、Slang Compute、Cycles、SDL3、FFmpeg | 统一 `GraphicsHub` GPU 池化资源与任务 DAG；Slang SPIR-V 图像合成与 RGBA→NV12 计算着色器；跨进程 `memfd`/Unix Socket 隔离的 Cycles（OptiX/CUDA + GPU OptiX 降噪 + Session/BVH/Shader/贴图增量缓存）；SDL3 多窗口显示；FFmpeg Vulkan Video（H.264/HEVC/AV1）硬件视频编码 |
 | `stucanvas.physics` | Jolt Physics（3D）、Box2D v3（2D） | 2D/3D 刚体动力学仿真步进与变换导出 |
 
 ---
@@ -24,7 +24,7 @@ StuCanvas-Reborn 是一个面向 **NVIDIA Linux** 平台的 **C++23 模块化（
   * 构建工具：CMake >= 4.0、Ninja、mold 链接器、Python 3
   * Rust 工具链：`cargo` / `rustc`（用于构建 `rust/ffi_backend`）
 * **系统依赖库**：oneTBB 2023.2.0、OpenCASCADE 7.9.3、CGAL 6.2.1、Manifold 3.4.1、SDL3、cpptrace、FFmpeg（`libavformat`/`libavcodec`/`libavutil`）、Vulkan Loader、Fontconfig、FreeType、ICU、HarfBuzz、libpng、libjpeg、libwebp、zlib、expat、OpenSSL
-* **离线构建第三方依赖**（由构建脚本自动拉取与编译）：Vulkan-Headers、VMA、stb、Jolt Physics、Box2D、Slang、`optix-dev`（仅编译期）、Skia、Filament、Cycles
+* **离线构建第三方依赖**（由构建脚本自动拉取与编译）：Vulkan-Headers、VMA、stb、Jolt Physics、Box2D、Slang、`optix-dev`（仅编译期）、Skia、Cycles
 
 ---
 

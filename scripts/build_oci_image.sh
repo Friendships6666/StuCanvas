@@ -26,7 +26,7 @@ cp "${ROOT_DIR}/third_party/imgui/backends/imgui_impl_sdl3.h" "${OPT_DIR}/includ
 cp "${ROOT_DIR}/third_party/imgui/backends/imgui_impl_vulkan.h" "${OPT_DIR}/include/imgui/"
 cp "${ROOT_DIR}/docker/stucanvasConfig.cmake" "${OPT_DIR}/lib/cmake/stucanvas/"
 
-echo "[3/4] Copying precompiled StuCanvas backend, Filament, Skia, Physics & Rust FFI archives..."
+echo "[3/4] Copying precompiled StuCanvas backend, Skia, Physics & Rust FFI archives..."
 cp "${ROOT_DIR}/build-clang-dev/libstucanvas_backend.a" "${OPT_DIR}/lib/"
 cp "${ROOT_DIR}/build-clang-dev/libstucanvas_imgui.a" "${OPT_DIR}/lib/"
 cp "${ROOT_DIR}/build-clang-dev/libstucanvas_geometry_backends.a" "${OPT_DIR}/lib/"
@@ -35,12 +35,6 @@ cp "${ROOT_DIR}/build-clang-dev/_deps/jolt-build/libJolt.a" "${OPT_DIR}/lib/" 2>
     find "${ROOT_DIR}/build-clang-dev" -name "libJolt.a" -exec cp {} "${OPT_DIR}/lib/" \;
 find "${ROOT_DIR}/build-clang-dev" -name "libbox2d.a" -exec cp {} "${OPT_DIR}/lib/" \;
 cp "${ROOT_DIR}/build-clang-dev/rust-target/release/libstucanvas_backend_ffi.a" "${OPT_DIR}/lib/"
-
-for lib in libfilament.a libbackend.a libbluevk.a libfilamat.a libshaders.a \
-           libfilabridge.a libfilaflat.a libibl-lite.a libgeometry.a \
-           libutils.a libsmol-v.a libabseil.a libzstd.a; do
-    cp "${ROOT_DIR}/third_party/filament/out/install/lib/x86_64/${lib}" "${OPT_DIR}/lib/"
-done
 
 for lib in libskparagraph.a libskshaper.a libskunicode_icu.a libskunicode_core.a \
            libsvg.a libskresources.a libskia.a libskcms.a libwuffs.a; do

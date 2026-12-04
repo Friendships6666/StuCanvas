@@ -1341,12 +1341,7 @@ int main() {
             }
             assert(missingArtThrew);
 
-            const auto matId = ug.createArt(ArtPayload{FilamentMaterialNode{
-                .baseColor = {0.82f, 0.44f, 0.25f, 1.0f},
-                .metallic = 0.85f,
-                .roughness = 0.28f,
-            }});
-            const auto cyclesMatId = ug.createArt(ArtPayload{makeCyclesPrincipled({
+            const auto matId = ug.createArt(ArtPayload{makeCyclesPrincipled({
                 .baseColor = {0.82f, 0.44f, 0.25f, 1.0f},
                 .metallic = 0.85f,
                 .roughness = 0.28f,
@@ -1358,9 +1353,7 @@ int main() {
             ug.modifyArt(uBox, matId);
             ug.modifyArt(uLine, vecId);
             assert(ug.art().findArt(matId).has_value());
-            assert(std::holds_alternative<FilamentMaterialNode>(*ug.art().findArt(matId)));
-            assert(ug.art().findArt(cyclesMatId).has_value());
-            assert(std::holds_alternative<CyclesMaterialNode>(*ug.art().findArt(cyclesMatId)));
+            assert(std::holds_alternative<CyclesMaterialNode>(*ug.art().findArt(matId)));
             assert(ug.art().findArt(vecId).has_value());
 
             bool mixedEngineThrew = false;
@@ -1376,16 +1369,6 @@ int main() {
             }
             assert(mixedEngineThrew);
 
-            const auto unifiedFilament = svgHub.cmdDraw(DrawRequest{
-                .width = 320,
-                .height = 240,
-                .dag = &ug,
-                .items = {{.nodeId = uBox}},
-            });
-            (void)unifiedFilament;
-
-            // Switching the mounted Art to CyclesMaterialNode routes the draw directly to Cycles
-            ug.modifyArt(uBox, cyclesMatId);
             const auto unifiedCycles = svgHub.cmdDraw(DrawRequest{
                 .width = 128,
                 .height = 128,

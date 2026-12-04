@@ -31,7 +31,6 @@ clone_pinned "${TP_DIR}/jolt"           "https://github.com/jrouwe/JoltPhysics.g
 clone_pinned "${TP_DIR}/box2d"          "https://github.com/erincatto/box2d.git" "a394b5b"
 clone_pinned "${TP_DIR}/optix-dev"      "https://github.com/NVIDIA/optix-dev.git" "f1f6dd8"
 clone_pinned "${TP_DIR}/skia"           "https://skia.googlesource.com/skia.git" "0448936"
-clone_pinned "${TP_DIR}/filament"       "https://github.com/google/filament.git" "863e7d72"
 clone_pinned "${TP_DIR}/cycles"         "https://github.com/blender/cycles.git" "6ea3d9b"
 clone_pinned "${TP_DIR}/imgui"          "https://github.com/ocornut/imgui.git" "c84ec1e"
 
@@ -55,13 +54,7 @@ if [[ ! -f "${TP_DIR}/skia/out/Release/libskia.a" ]]; then
     )
 fi
 
-echo "=== 5. Building Filament (Vulkan release install) ==="
-if [[ ! -f "${TP_DIR}/filament/out/install/lib/x86_64/libfilament.a" ]]; then
-    (
-        cd "${TP_DIR}/filament"
-        CC=clang CXX=clang++ ./build.sh -p desktop -i -W release
-    )
-fi
+echo "=== 5. Building Cycles worker ==="
 
 echo "=== 6. Patching & building Cycles worker + CUDA/OptiX kernels ==="
 CYCLES_APP_CMAKE="${TP_DIR}/cycles/src/app/CMakeLists.txt"

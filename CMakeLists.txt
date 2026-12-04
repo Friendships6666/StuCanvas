@@ -231,7 +231,6 @@ add_library(stucanvas_backend
     src/stucanvas.physics.cpp
     src/stucanvas.vma_impl.cpp
     src/stucanvas.stb_impl.cpp
-    src/stucanvas.filament_impl.cpp
     src/stucanvas.ffmpeg_impl.cpp
 )
 add_dependencies(stucanvas_backend stucanvas_slang_shaders)
@@ -249,7 +248,6 @@ target_sources(stucanvas_backend
             src/stucanvas.graphics.cppm
             src/stucanvas.physics.cppm
 )
-set_source_files_properties(src/stucanvas.filament_impl.cpp PROPERTIES COMPILE_FLAGS "-fno-rtti")
 set_source_files_properties(src/stucanvas.stb_impl.cpp src/stucanvas.vma_impl.cpp PROPERTIES COMPILE_FLAGS "-w")
 set_target_properties(stucanvas_backend PROPERTIES CXX_SCAN_FOR_MODULES ON)
 target_include_directories(stucanvas_backend
@@ -263,8 +261,6 @@ target_include_directories(stucanvas_backend
         ${CMAKE_SOURCE_DIR}/third_party/vulkan-headers/include
         ${CMAKE_SOURCE_DIR}/third_party/vma/include
         ${CMAKE_SOURCE_DIR}/third_party/stb
-        ${CMAKE_SOURCE_DIR}/third_party/filament/out/install/include
-        ${CMAKE_SOURCE_DIR}/third_party/filament/libs/bluevk/include
     PRIVATE
         ${CMAKE_BINARY_DIR}/generated
 )
@@ -275,7 +271,6 @@ target_compile_definitions(stucanvas_backend PRIVATE
 )
 
 set(STUCANVAS_SKIA_OUT "${CMAKE_SOURCE_DIR}/third_party/skia/out/Release")
-set(STUCANVAS_FILAMENT_LIB "${CMAKE_SOURCE_DIR}/third_party/filament/out/install/lib/x86_64")
 add_library(stucanvas_imgui STATIC
     ${CMAKE_SOURCE_DIR}/third_party/imgui/imgui.cpp
     ${CMAKE_SOURCE_DIR}/third_party/imgui/imgui_draw.cpp
@@ -305,19 +300,6 @@ target_link_libraries(stucanvas_backend
     PRIVATE
         stucanvas_geometry_backends
         stucanvas_physics_backends
-        ${STUCANVAS_FILAMENT_LIB}/libfilament.a
-        ${STUCANVAS_FILAMENT_LIB}/libbackend.a
-        ${STUCANVAS_FILAMENT_LIB}/libbluevk.a
-        ${STUCANVAS_FILAMENT_LIB}/libfilamat.a
-        ${STUCANVAS_FILAMENT_LIB}/libshaders.a
-        ${STUCANVAS_FILAMENT_LIB}/libfilabridge.a
-        ${STUCANVAS_FILAMENT_LIB}/libfilaflat.a
-        ${STUCANVAS_FILAMENT_LIB}/libibl-lite.a
-        ${STUCANVAS_FILAMENT_LIB}/libgeometry.a
-        ${STUCANVAS_FILAMENT_LIB}/libutils.a
-        ${STUCANVAS_FILAMENT_LIB}/libsmol-v.a
-        ${STUCANVAS_FILAMENT_LIB}/libabseil.a
-        ${STUCANVAS_FILAMENT_LIB}/libzstd.a
         ${STUCANVAS_SKIA_OUT}/libskparagraph.a
         ${STUCANVAS_SKIA_OUT}/libskshaper.a
         ${STUCANVAS_SKIA_OUT}/libskunicode_icu.a

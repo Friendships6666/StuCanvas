@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
     GraphicsHub hub(cfg);
 
     PresentWindowConfig winCfg{};
-    winCfg.title = "StuCanvas Artistic Mesh3 Sculpt Preview (CGAL + Manifold + Filament PBR)";
+    winCfg.title = "StuCanvas Artistic Mesh3 Sculpt Preview (CGAL + Manifold + Cycles PBR)";
     winCfg.width = 1600;
     winCfg.height = 960;
     winCfg.resizable = true;
@@ -165,32 +165,32 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     // PBR Materials & Studio Lighting
     // -------------------------------------------------------------------------
-    const auto jadeMat = dag.createArt(ArtPayload{FilamentMaterialNode{
+    const auto jadeMat = dag.createArt(ArtPayload{makeCyclesPrincipled({
         .baseColor = {0.14f, 0.72f, 0.68f, 1.0f},
         .metallic = 0.12f,
         .roughness = 0.18f,
         .clearCoat = 0.85f,
         .clearCoatRoughness = 0.06f,
-    }});
-    const auto goldMat = dag.createArt(ArtPayload{FilamentMaterialNode{
+    })});
+    const auto goldMat = dag.createArt(ArtPayload{makeCyclesPrincipled({
         .baseColor = {0.96f, 0.76f, 0.34f, 1.0f},
         .metallic = 0.96f,
         .roughness = 0.22f,
         .clearCoat = 0.30f,
-    }});
-    const auto crystalMat = dag.createArt(ArtPayload{FilamentMaterialNode{
+    })});
+    const auto crystalMat = dag.createArt(ArtPayload{makeCyclesPrincipled({
         .baseColor = {0.78f, 0.48f, 1.0f, 1.0f},
         .metallic = 0.35f,
         .roughness = 0.08f,
         .emissive = {0.42f, 0.18f, 0.88f},
         .emissiveIntensity = 1.6f,
         .clearCoat = 1.0f,
-    }});
-    const auto floorMat = dag.createArt(ArtPayload{FilamentMaterialNode{
+    })});
+    const auto floorMat = dag.createArt(ArtPayload{makeCyclesPrincipled({
         .baseColor = {0.08f, 0.10f, 0.15f, 1.0f},
         .metallic = 0.25f,
         .roughness = 0.42f,
-    }});
+    })});
 
     dag.modifyArt(basePedestal, goldMat);
     dag.modifyArt(sculptedBody, jadeMat);
