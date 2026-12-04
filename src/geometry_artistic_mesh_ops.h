@@ -110,17 +110,20 @@ int sc_art_wireframe_mesh3(
 int sc_art_bevel_edges_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
-    double width_meters, double angle_threshold_radians, ScMeshBuffer* out_mesh);
+    double width_meters, double angle_threshold_radians, ScMeshBuffer* out_mesh,
+    const std::uint8_t* face_mask = nullptr);
 
 int sc_art_extrude_faces_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
-    double distance_meters, double scale_factor, ScMeshBuffer* out_mesh);
+    double distance_meters, double scale_factor, ScMeshBuffer* out_mesh,
+    const std::uint8_t* face_mask = nullptr);
 
 int sc_art_inset_faces_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
-    double thickness_factor, double depth_meters, ScMeshBuffer* out_mesh);
+    double thickness_factor, double depth_meters, ScMeshBuffer* out_mesh,
+    const std::uint8_t* face_mask = nullptr);
 
 int sc_art_shrinkwrap_mesh3(
     const double* src_positions_xyz, std::uint64_t src_vertex_count,

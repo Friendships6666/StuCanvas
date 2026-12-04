@@ -10,7 +10,8 @@ constexpr std::uint32_t kIpcMagic = 0x53434359U; // "SCCY"
 // v5 adds native material graphs, mesh UVs and extended surface/volume properties.
 // v7 sends typed shader graphs and GPU-resolved linear render passes only.
 // v8 adds independent sceneFrame, panoramic/DOF camera params, objectMaterialIndex, and alpha/float32 contract fixes.
-constexpr std::uint32_t kIpcVersion = 8U;
+// v9 adds MeshRecord vertexColors and named MeshAttributeRecord transport for vertex_color & attribute nodes.
+constexpr std::uint32_t kIpcVersion = 9U;
 
 constexpr std::uint32_t kStatusGpuUnavailable = 5U;
 
@@ -123,13 +124,24 @@ struct MaterialRecord {
     std::int32_t materialPassId{0};
 };
 
+struct MeshAttributeRecord {
+    char name[64]{};
+    std::uint8_t kind{0}; // 0=Float (1/vert), 1=Float3 (3/vert), 2=ColorRgba (4/vert)
+    std::uint8_t pad[7]{0, 0, 0, 0, 0, 0, 0};
+    std::uint64_t dataOffset{0};
+};
+
 struct MeshRecord {
     std::uint32_t vertexCount{0};
     std::uint32_t triangleCount{0};
     std::uint64_t contentHash{0};
-    std::uint64_t positionsOffset{0}; // float[3 * vertexCount]
-    std::uint64_t indicesOffset{0};   // uint32_t[3 * triangleCount]
-    std::uint64_t uvsOffset{0};       // float[2 * vertexCount], or zero when absent
+    std::uint64_t positionsOffset{0};    // float[3 * vertexCount]
+    std::uint64_t indicesOffset{0};      // uint32_t[3 * triangleCount]
+    std::uint64_t uvsOffset{0};          // float[2 * vertexCount], or zero when absent
+    std::uint64_t vertexColorsOffset{0}; // float[4 * vertexCount], or zero when absent
+    std::uint64_t attributesOffset{0};   // MeshAttributeRecord[attributeCount], or zero when absent
+    std::uint32_t attributeCount{0};
+    std::uint32_t padMeshAttr{0};
 };
 
 struct InstanceRecord {
@@ -161,6 +173,7 @@ struct LightRecord {
 
 static_assert(sizeof(TextureRecord) % 8 == 0, "TextureRecord must be 8-byte aligned");
 static_assert(sizeof(MaterialRecord) % 8 == 0, "MaterialRecord must be 8-byte aligned");
+static_assert(sizeof(MeshAttributeRecord) % 8 == 0, "MeshAttributeRecord must be 8-byte aligned");
 static_assert(sizeof(MeshRecord) % 8 == 0, "MeshRecord must be 8-byte aligned");
 static_assert(sizeof(InstanceRecord) % 8 == 0, "InstanceRecord must be 8-byte aligned");
 static_assert(sizeof(LightRecord) % 8 == 0, "LightRecord must be 8-byte aligned");

@@ -834,20 +834,22 @@ int sc_art_wireframe_mesh3(
 int sc_art_bevel_edges_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
-    double width_meters, double angle_threshold_radians, ScMeshBuffer* out_mesh) {
+    double width_meters, double angle_threshold_radians, ScMeshBuffer* out_mesh,
+    const std::uint8_t* face_mask) {
     if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) ||
         !(width_meters > 0.0) || !std::isfinite(angle_threshold_radians)) return 1;
     // Chamfer via dual-step: inset faces + connect beveled rims
     (void)angle_threshold_radians;
     return sc_art_inset_faces_mesh3(
         positions_xyz, vertex_count, triangle_indices, triangle_count,
-        std::clamp(width_meters * 0.25, 0.02, 0.45), -width_meters * 0.5, out_mesh);
+        std::clamp(width_meters * 0.25, 0.02, 0.45), -width_meters * 0.5, out_mesh, face_mask);
 }
 
 int sc_art_extrude_faces_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
-    double distance_meters, double scale_factor, ScMeshBuffer* out_mesh) {
+    double distance_meters, double scale_factor, ScMeshBuffer* out_mesh,
+    const std::uint8_t* face_mask) {
     if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) ||
         !std::isfinite(distance_meters) || !(scale_factor > 0.0)) return 1;
     std::vector<double> pos(positions_xyz, positions_xyz + vertex_count * 3);
@@ -858,6 +860,10 @@ int sc_art_extrude_faces_mesh3(
         const auto i0 = triangle_indices[t * 3 + 0];
         const auto i1 = triangle_indices[t * 3 + 1];
         const auto i2 = triangle_indices[t * 3 + 2];
+        if (face_mask != nullptr && face_mask[t] == 0U) {
+            idx.push_back(i0); idx.push_back(i1); idx.push_back(i2);
+            continue;
+        }
         const double ux = pos[i1 * 3 + 0] - pos[i0 * 3 + 0];
         const double uy = pos[i1 * 3 + 1] - pos[i0 * 3 + 1];
         const double uz = pos[i1 * 3 + 2] - pos[i0 * 3 + 2];
@@ -892,11 +898,12 @@ int sc_art_extrude_faces_mesh3(
 int sc_art_inset_faces_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
-    double thickness_factor, double depth_meters, ScMeshBuffer* out_mesh) {
+    double thickness_factor, double depth_meters, ScMeshBuffer* out_mesh,
+    const std::uint8_t* face_mask) {
     const double scale = std::clamp(1.0 - thickness_factor, 0.05, 0.99);
     return sc_art_extrude_faces_mesh3(
         positions_xyz, vertex_count, triangle_indices, triangle_count,
-        depth_meters, scale, out_mesh);
+        depth_meters, scale, out_mesh, face_mask);
 }
 
 int sc_art_shrinkwrap_mesh3(

@@ -176,6 +176,41 @@ enum class MeshBooleanMode : std::uint8_t { FastManifold, RobustCGAL };
 /// Principal 3D coordinate axis used for primitive orientation, deformation, and radial arrays.
 enum class Axis3 : std::uint8_t { X = 0, Y = 1, Z = 2 };
 
+enum class MeshAttributeKind : std::uint8_t {
+    Float = 0,
+    Float3 = 1,
+    ColorRgba = 2
+};
+
+struct MeshNamedAttribute {
+    std::string name{};
+    MeshAttributeKind kind{MeshAttributeKind::Float};
+    std::vector<float> data{};
+    bool operator==(const MeshNamedAttribute&) const = default;
+};
+
+enum class MeshRegionKind : std::uint8_t {
+    All = 0,
+    Sphere = 1,
+    Box = 2,
+    HalfSpace = 3,
+    NormalCone = 4,
+    VertexIndices = 5
+};
+
+struct MeshRegionSelector {
+    MeshRegionKind kind{MeshRegionKind::All};
+    Point3d center{0.0, 0.0, 0.0};
+    double radiusMeters{0.5};
+    double falloffMeters{0.0};
+    Point3d boxMin{-1.0, -1.0, -1.0};
+    Point3d boxMax{1.0, 1.0, 1.0};
+    Point3d planeNormal{0.0, 1.0, 0.0};
+    double minNormalDot{0.5};
+    bool invert{false};
+    std::vector<std::uint32_t> vertexIndices{};
+};
+
 struct Mesh2dRecord {
     std::uint32_t positionOffset{};
     std::uint32_t positionCount{};
@@ -352,6 +387,9 @@ struct GeometryNode {
     std::uint32_t integerParameter2{};
     std::uint8_t axisParameter{1};
     std::uint32_t artMaterialId{0};
+    MeshRegionSelector regionSelector{};
+    std::vector<float> meshVertexColors{};
+    std::vector<MeshNamedAttribute> meshAttributes{};
     std::uint32_t vectorArtId{0};
     std::uint32_t customShaderArtId{0};
     BooleanOperation booleanOperation{BooleanOperation::Union};
@@ -978,6 +1016,7 @@ struct SmoothMesh3Desc {
     std::uint32_t meshNode{0};
     double timeStep{0.0};
     std::uint32_t iterations{1};
+    MeshRegionSelector region{};
 };
 
 struct TorusMesh3Desc {
@@ -1458,17 +1497,17 @@ struct ModifyDualMesh3Desc { std::uint32_t nodeId{0}; std::uint32_t meshNode{0};
 struct PokeFacesMesh3Desc { std::uint32_t meshNode{0}; double pokeOffsetMeters{0.0}; };
 struct ModifyPokeFacesMesh3Desc { std::uint32_t nodeId{0}; double pokeOffsetMeters{0.0}; };
 
-struct BendMesh3Desc { std::uint32_t meshNode{0}; Axis3 axis{Axis3::Y}; double angleRadians{0.5}; };
-struct ModifyBendMesh3Desc { std::uint32_t nodeId{0}; Axis3 axis{Axis3::Y}; double angleRadians{0.5}; };
+struct BendMesh3Desc { std::uint32_t meshNode{0}; Axis3 axis{Axis3::Y}; double angleRadians{0.5}; MeshRegionSelector region{}; };
+struct ModifyBendMesh3Desc { std::uint32_t nodeId{0}; Axis3 axis{Axis3::Y}; double angleRadians{0.5}; MeshRegionSelector region{}; };
 
-struct TwistMesh3Desc { std::uint32_t meshNode{0}; Axis3 axis{Axis3::Y}; double angleRadians{1.0}; };
-struct ModifyTwistMesh3Desc { std::uint32_t nodeId{0}; Axis3 axis{Axis3::Y}; double angleRadians{1.0}; };
+struct TwistMesh3Desc { std::uint32_t meshNode{0}; Axis3 axis{Axis3::Y}; double angleRadians{1.0}; MeshRegionSelector region{}; };
+struct ModifyTwistMesh3Desc { std::uint32_t nodeId{0}; Axis3 axis{Axis3::Y}; double angleRadians{1.0}; MeshRegionSelector region{}; };
 
-struct TaperMesh3Desc { std::uint32_t meshNode{0}; Axis3 axis{Axis3::Y}; double factor{0.5}; };
-struct ModifyTaperMesh3Desc { std::uint32_t nodeId{0}; Axis3 axis{Axis3::Y}; double factor{0.5}; };
+struct TaperMesh3Desc { std::uint32_t meshNode{0}; Axis3 axis{Axis3::Y}; double factor{0.5}; MeshRegionSelector region{}; };
+struct ModifyTaperMesh3Desc { std::uint32_t nodeId{0}; Axis3 axis{Axis3::Y}; double factor{0.5}; MeshRegionSelector region{}; };
 
-struct ShearMesh3Desc { std::uint32_t meshNode{0}; Axis3 axis{Axis3::Y}; double factorX{0.25}; double factorY{0.0}; };
-struct ModifyShearMesh3Desc { std::uint32_t nodeId{0}; Axis3 axis{Axis3::Y}; double factorX{0.25}; double factorY{0.0}; };
+struct ShearMesh3Desc { std::uint32_t meshNode{0}; Axis3 axis{Axis3::Y}; double factorX{0.25}; double factorY{0.0}; MeshRegionSelector region{}; };
+struct ModifyShearMesh3Desc { std::uint32_t nodeId{0}; Axis3 axis{Axis3::Y}; double factorX{0.25}; double factorY{0.0}; MeshRegionSelector region{}; };
 
 struct WaveDeformMesh3Desc {
     std::uint32_t meshNode{0};
@@ -1476,6 +1515,7 @@ struct WaveDeformMesh3Desc {
     double wavelengthMeters{1.0};
     double phaseRadians{0.0};
     bool radial{true};
+    MeshRegionSelector region{};
 };
 struct ModifyWaveDeformMesh3Desc {
     std::uint32_t nodeId{0};
@@ -1483,6 +1523,7 @@ struct ModifyWaveDeformMesh3Desc {
     double wavelengthMeters{1.0};
     double phaseRadians{0.0};
     bool radial{true};
+    MeshRegionSelector region{};
 };
 
 struct DisplaceNoiseMesh3Desc {
@@ -1491,6 +1532,7 @@ struct DisplaceNoiseMesh3Desc {
     double frequency{2.0};
     std::uint32_t octaves{3};
     std::uint32_t seed{42};
+    MeshRegionSelector region{};
 };
 struct ModifyDisplaceNoiseMesh3Desc {
     std::uint32_t nodeId{0};
@@ -1498,6 +1540,7 @@ struct ModifyDisplaceNoiseMesh3Desc {
     double frequency{2.0};
     std::uint32_t octaves{3};
     std::uint32_t seed{42};
+    MeshRegionSelector region{};
 };
 
 struct SpherifyMesh3Desc {
@@ -1505,12 +1548,14 @@ struct SpherifyMesh3Desc {
     double radiusMeters{1.0};
     double factor{0.5};
     Point3d centerMeters{0.0, 0.0, 0.0};
+    MeshRegionSelector region{};
 };
 struct ModifySpherifyMesh3Desc {
     std::uint32_t nodeId{0};
     double radiusMeters{1.0};
     double factor{0.5};
     Point3d centerMeters{0.0, 0.0, 0.0};
+    MeshRegionSelector region{};
 };
 
 struct LatticeDeformMesh3Desc {
@@ -1575,14 +1620,14 @@ struct ModifyScatterOnMesh3Desc {
 struct WireframeMesh3Desc { std::uint32_t meshNode{0}; double thicknessMeters{0.05}; std::uint32_t radialSegments{6}; };
 struct ModifyWireframeMesh3Desc { std::uint32_t nodeId{0}; double thicknessMeters{0.05}; std::uint32_t radialSegments{6}; };
 
-struct BevelEdgesMesh3Desc { std::uint32_t meshNode{0}; double widthMeters{0.08}; double angleThresholdRadians{0.5}; };
-struct ModifyBevelEdgesMesh3Desc { std::uint32_t nodeId{0}; double widthMeters{0.08}; double angleThresholdRadians{0.5}; };
+struct BevelEdgesMesh3Desc { std::uint32_t meshNode{0}; double widthMeters{0.08}; double angleThresholdRadians{0.5}; MeshRegionSelector region{}; };
+struct ModifyBevelEdgesMesh3Desc { std::uint32_t nodeId{0}; double widthMeters{0.08}; double angleThresholdRadians{0.5}; MeshRegionSelector region{}; };
 
-struct ExtrudeFacesMesh3Desc { std::uint32_t meshNode{0}; double distanceMeters{0.2}; double scaleFactor{1.0}; };
-struct ModifyExtrudeFacesMesh3Desc { std::uint32_t nodeId{0}; double distanceMeters{0.2}; double scaleFactor{1.0}; };
+struct ExtrudeFacesMesh3Desc { std::uint32_t meshNode{0}; double distanceMeters{0.2}; double scaleFactor{1.0}; MeshRegionSelector region{}; };
+struct ModifyExtrudeFacesMesh3Desc { std::uint32_t nodeId{0}; double distanceMeters{0.2}; double scaleFactor{1.0}; MeshRegionSelector region{}; };
 
-struct InsetFacesMesh3Desc { std::uint32_t meshNode{0}; double thicknessFactor{0.2}; double depthMeters{0.0}; };
-struct ModifyInsetFacesMesh3Desc { std::uint32_t nodeId{0}; double thicknessFactor{0.2}; double depthMeters{0.0}; };
+struct InsetFacesMesh3Desc { std::uint32_t meshNode{0}; double thicknessFactor{0.2}; double depthMeters{0.0}; MeshRegionSelector region{}; };
+struct ModifyInsetFacesMesh3Desc { std::uint32_t nodeId{0}; double thicknessFactor{0.2}; double depthMeters{0.0}; MeshRegionSelector region{}; };
 
 struct ShrinkwrapMesh3Desc {
     std::uint32_t sourceMeshNode{0};
@@ -1687,8 +1732,8 @@ struct ModifyMobiusStripMesh3Desc {
 };
 
 // Category F-I: Extended 16 Blender-style Mesh3 Nodes (Sculpt, Topology, Modifiers, Extra Primitives)
-struct InflateMesh3Desc { std::uint32_t meshNode{0}; double distanceMeters{0.08}; };
-struct ModifyInflateMesh3Desc { std::uint32_t nodeId{0}; double distanceMeters{0.08}; };
+struct InflateMesh3Desc { std::uint32_t meshNode{0}; double distanceMeters{0.08}; MeshRegionSelector region{}; };
+struct ModifyInflateMesh3Desc { std::uint32_t nodeId{0}; double distanceMeters{0.08}; MeshRegionSelector region{}; };
 
 struct SculptGrabMesh3Desc {
     std::uint32_t meshNode{0};
@@ -1784,6 +1829,7 @@ struct DisplaceSinusoidalMesh3Desc {
     double freqY{4.0};
     double freqZ{4.0};
     double amplitudeMeters{0.08};
+    MeshRegionSelector region{};
 };
 struct ModifyDisplaceSinusoidalMesh3Desc {
     std::uint32_t nodeId{0};
@@ -1791,6 +1837,7 @@ struct ModifyDisplaceSinusoidalMesh3Desc {
     double freqY{4.0};
     double freqZ{4.0};
     double amplitudeMeters{0.08};
+    MeshRegionSelector region{};
 };
 
 struct CapsuleMesh3Desc { double radiusMeters{0.4}; double heightMeters{1.0}; std::uint32_t circularSegments{24}; Axis3 axis{Axis3::Y}; };
@@ -2272,6 +2319,21 @@ public:
     void modifyArt(std::uint32_t nodeId, std::uint32_t artId);
     void modifyArt(std::uint32_t nodeId, stucanvas::art::ArtPayload payload);
     void modifyNodeArt(std::uint32_t nodeId, const std::function<void(stucanvas::art::ArtPayload&)>& mutator);
+    void setMeshVertexColors(std::uint32_t nodeId, std::vector<float> rgbaPerVertex);
+    void setMeshAttribute(std::uint32_t nodeId, std::string name, MeshAttributeKind kind, std::vector<float> data);
+    void paintMeshRegionVertexColors(std::uint32_t nodeId,
+                                     const MeshRegionSelector& region,
+                                     std::array<float, 4> rgba,
+                                     double blend = 1.0);
+    void writeMeshRegionAttribute(std::uint32_t nodeId,
+                                  const MeshRegionSelector& region,
+                                  std::string name,
+                                  float insideValue,
+                                  float outsideValue = 0.0f);
+    [[nodiscard]] const std::vector<float>& meshVertexColors(std::uint32_t nodeId) const;
+    [[nodiscard]] const std::vector<MeshNamedAttribute>& meshAttributes(std::uint32_t nodeId) const;
+    [[nodiscard]] std::vector<double> evaluateMeshRegionWeights(std::uint32_t nodeId,
+                                                                const MeshRegionSelector& region) const;
     void modifyParents(std::uint32_t nodeId, std::vector<std::uint32_t> newParents);
     void modifyName(std::uint32_t nodeId, std::optional<std::string_view> name);
     void modifyName(std::uint32_t nodeId, std::nullptr_t);

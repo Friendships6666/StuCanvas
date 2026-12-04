@@ -4831,11 +4831,13 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
             continue;
         }
 
-        const std::uint32_t artId = (gnode.customShaderArtId != 0)
-            ? gnode.customShaderArtId
-            : ((gnode.vectorArtId != 0)
-                ? gnode.vectorArtId
-                : (gnode.artMaterialId != 0 ? gnode.artMaterialId : dag.art().boundMaterialForGeometry(item.nodeId)));
+        const std::uint32_t artId = (item.overrideMaterialId != 0U)
+            ? item.overrideMaterialId
+            : ((gnode.customShaderArtId != 0)
+                ? gnode.customShaderArtId
+                : ((gnode.vectorArtId != 0)
+                    ? gnode.vectorArtId
+                    : (gnode.artMaterialId != 0 ? gnode.artMaterialId : dag.art().boundMaterialForGeometry(item.nodeId))));
         if (artId == 0) {
             throw std::invalid_argument(
                 "GraphicsHub::draw: geometry node has no Art mounted; call dag.modifyArt(nodeId, artId)");
@@ -4878,6 +4880,8 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
                         .castShadows = item.castShadows,
                         .receiveShadows = item.receiveShadows,
                         .customUvs = item.customUvs,
+                        .customVertexColors = item.customVertexColors,
+                        .customAttributes = item.customAttributes,
                         .objectColor = item.objectColor,
                         .objectPassId = item.objectPassId,
                         .objectRandomId = item.objectRandomId,
@@ -5726,23 +5730,60 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
              !std::all_of(uvs.begin(), uvs.end(), [](float uv) { return std::isfinite(uv); }))) {
             throw std::invalid_argument("GraphicsHub::draw (Cycles): customUvs must contain one finite (u,v) pair per vertex");
         }
+        const auto& vcols = !item.customVertexColors.empty() ? item.customVertexColors : gnode.meshVertexColors;
+        if (!vcols.empty() &&
+            (vcols.size() != static_cast<std::size_t>(meshRec.positionCount) * 4U ||
+             !std::all_of(vcols.begin(), vcols.end(), [](float c) { return std::isfinite(c); }))) {
+            throw std::invalid_argument("GraphicsHub::draw (Cycles): vertexColors must contain 4 finite floats per vertex");
+        }
+        std::vector<stucanvas::geometry::MeshNamedAttribute> attrs = gnode.meshAttributes;
+        for (const auto& ca : item.customAttributes) {
+            bool replaced = false;
+            for (auto& existing : attrs) {
+                if (existing.name == ca.name) { existing = ca; replaced = true; break; }
+            }
+            if (!replaced) attrs.push_back(ca);
+        }
+        for (const auto& a : attrs) {
+            const std::size_t comp = (a.kind == stucanvas::geometry::MeshAttributeKind::Float) ? 1U
+                : ((a.kind == stucanvas::geometry::MeshAttributeKind::Float3) ? 3U : 4U);
+            if (a.name.empty() || a.name.size() >= 64U ||
+                a.data.size() != static_cast<std::size_t>(meshRec.positionCount) * comp ||
+                !std::all_of(a.data.begin(), a.data.end(), [](float x) { return std::isfinite(x); })) {
+                throw std::invalid_argument("GraphicsHub::draw (Cycles): invalid mesh attribute '" + a.name + "'");
+            }
+        }
+        const double* pPtr = assets.mesh3Positions(meshRec);
+        const std::uint32_t* iPtr = assets.mesh3Indices(meshRec);
+        const std::size_t pCount = static_cast<std::size_t>(meshRec.positionCount) * 3U;
+        const std::size_t iCount = static_cast<std::size_t>(meshRec.triangleCount) * 3U;
+        std::uint64_t mh = StuCanvas::utils::xxh3HashPod(meshRec.positionCount, 0x9E3779B97F4A7C15ULL);
+        mh = StuCanvas::utils::xxh3HashPod(meshRec.triangleCount, mh);
+        if (pCount > 0 && pPtr != nullptr) mh = StuCanvas::utils::xxh3HashBytes(pPtr, pCount * sizeof(double), mh);
+        if (iCount > 0 && iPtr != nullptr) mh = StuCanvas::utils::xxh3HashBytes(iPtr, iCount * sizeof(std::uint32_t), mh);
+        mh = StuCanvas::utils::xxh3HashPod(uvs.size(), mh);
+        if (!uvs.empty()) mh = StuCanvas::utils::xxh3HashBytes(uvs.data(), uvs.size() * sizeof(float), mh);
+        mh = StuCanvas::utils::xxh3HashPod(vcols.size(), mh);
+        if (!vcols.empty()) mh = StuCanvas::utils::xxh3HashBytes(vcols.data(), vcols.size() * sizeof(float), mh);
+        mh = StuCanvas::utils::xxh3HashPod(attrs.size(), mh);
+        for (const auto& a : attrs) {
+            mh = StuCanvas::utils::xxh3HashBytes(a.name.data(), a.name.size(), mh);
+            mh = StuCanvas::utils::xxh3HashPod(static_cast<std::uint8_t>(a.kind), mh);
+            if (!a.data.empty()) mh = StuCanvas::utils::xxh3HashBytes(a.data.data(), a.data.size() * sizeof(float), mh);
+        }
+
         std::uint32_t meshIdx = 0;
         std::array<double, 3> meshCenter{0.0, 0.0, 0.0};
         double meshInvScale = 1.0;
         const auto [first, last] = geomMap.equal_range(item.geometryNodeId);
         const auto it = std::find_if(first, last, [&](const auto& entry) {
-            const auto offset = meshRecs[entry.second.meshIdx].uvsOffset;
-            return uvs.empty() ? offset == 0U :
-                offset != 0U && std::memcmp(posBlob.data() + offset / sizeof(float), uvs.data(),
-                                            uvs.size() * sizeof(float)) == 0;
+            return meshRecs[entry.second.meshIdx].contentHash == mh;
         });
         if (it != last) {
             meshIdx = it->second.meshIdx;
             meshCenter = it->second.center;
             meshInvScale = it->second.invScale;
         } else {
-            const double* pPtr = assets.mesh3Positions(meshRec);
-            const std::uint32_t* iPtr = assets.mesh3Indices(meshRec);
             meshIdx = static_cast<std::uint32_t>(meshRecs.size());
 
             double meshRadius = 0.0;
@@ -5765,18 +5806,6 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
             }
 
             cycles_ipc::MeshRecord mr{};
-            const std::size_t pCount = static_cast<std::size_t>(meshRec.positionCount) * 3U;
-            const std::size_t iCount = static_cast<std::size_t>(meshRec.triangleCount) * 3U;
-            std::uint64_t mh = StuCanvas::utils::xxh3HashPod(meshRec.positionCount, 0x9E3779B97F4A7C15ULL);
-            mh = StuCanvas::utils::xxh3HashPod(meshRec.triangleCount, mh);
-            if (pCount > 0 && pPtr != nullptr) {
-                mh = StuCanvas::utils::xxh3HashBytes(pPtr, pCount * sizeof(double), mh);
-            }
-            if (iCount > 0 && iPtr != nullptr) {
-                mh = StuCanvas::utils::xxh3HashBytes(iPtr, iCount * sizeof(std::uint32_t), mh);
-            }
-            mh = StuCanvas::utils::xxh3HashPod(uvs.size(), mh);
-            if (!uvs.empty()) mh = StuCanvas::utils::xxh3HashBytes(uvs.data(), uvs.size() * sizeof(float), mh);
             mr.contentHash = mh;
 
             if (pCount == 0 || iCount == 0 || pPtr == nullptr || iPtr == nullptr) continue;
@@ -5798,6 +5827,29 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
             if (!uvs.empty()) {
                 mr.uvsOffset = posBlob.size() * sizeof(float);
                 posBlob.insert(posBlob.end(), uvs.begin(), uvs.end());
+            }
+            if (!vcols.empty()) {
+                mr.vertexColorsOffset = posBlob.size() * sizeof(float);
+                posBlob.insert(posBlob.end(), vcols.begin(), vcols.end());
+            }
+            if (!attrs.empty()) {
+                std::vector<cycles_ipc::MeshAttributeRecord> attrRecs;
+                attrRecs.reserve(attrs.size());
+                for (const auto& a : attrs) {
+                    cycles_ipc::MeshAttributeRecord ar{};
+                    std::memcpy(ar.name, a.name.data(), a.name.size());
+                    ar.kind = static_cast<std::uint8_t>(a.kind);
+                    ar.dataOffset = posBlob.size() * sizeof(float);
+                    posBlob.insert(posBlob.end(), a.data.begin(), a.data.end());
+                    attrRecs.push_back(ar);
+                }
+                if ((posBlob.size() & 1U) != 0U) posBlob.push_back(0.0f);
+                mr.attributesOffset = posBlob.size() * sizeof(float);
+                mr.attributeCount = static_cast<std::uint32_t>(attrRecs.size());
+                const std::size_t recsFloats = (attrRecs.size() * sizeof(cycles_ipc::MeshAttributeRecord)) / sizeof(float);
+                const std::size_t prevFloats = posBlob.size();
+                posBlob.resize(prevFloats + recsFloats);
+                std::memcpy(posBlob.data() + prevFloats, attrRecs.data(), attrRecs.size() * sizeof(cycles_ipc::MeshAttributeRecord));
             }
             idxBlob.insert(idxBlob.end(), iPtr, iPtr + iCount);
             meshRecs.push_back(mr);
@@ -5890,6 +5942,15 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
             mr.positionsOffset += posOffset;
             mr.indicesOffset += idxOffset;
             if (mr.uvsOffset != 0U) mr.uvsOffset += posOffset;
+            if (mr.vertexColorsOffset != 0U) mr.vertexColorsOffset += posOffset;
+            if (mr.attributeCount > 0U && mr.attributesOffset != 0U) {
+                auto* attrPtr = reinterpret_cast<cycles_ipc::MeshAttributeRecord*>(
+                    reinterpret_cast<std::uint8_t*>(posBlob.data()) + mr.attributesOffset);
+                for (std::uint32_t ai = 0; ai < mr.attributeCount; ++ai) {
+                    attrPtr[ai].dataOffset += posOffset;
+                }
+                mr.attributesOffset += posOffset;
+            }
         }
     }
     for (auto& tr : texRecs) {

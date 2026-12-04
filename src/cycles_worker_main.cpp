@@ -387,7 +387,13 @@ std::uint64_t fnv1a64Worker(const void* data, std::size_t bytes, std::uint64_t s
     return h;
 }
 
-// Build a Cycles Mesh with 35-degree crease-angle vertex splitting so CAD flat faces
+struct WorkerMeshAttr {
+    std::string_view name;
+    std::uint8_t kind{0}; // 0=Float, 1=Float3, 2=ColorRgba
+    const float* data{nullptr};
+};
+
+// Build a Cycles Mesh with 60-degree crease-angle vertex splitting so CAD flat faces
 // stay razor-sharp while cylindrical/curved walls remain smoothly shaded.
 void buildCreaseSplitCyclesMesh(
     ccl::Mesh* m,
@@ -396,6 +402,8 @@ void buildCreaseSplitCyclesMesh(
     const std::uint32_t* idx,
     std::uint32_t triangleCount,
     const float* uvs,
+    const float* vertexColors,
+    const std::vector<WorkerMeshAttr>& meshAttrs,
     ccl::Shader* defaultShader) {
     constexpr float kCreaseCos = 0.5f; // cos(60 deg) — keeps 90-deg CAD edges sharp & cloth folds smooth
 
@@ -425,7 +433,9 @@ void buildCreaseSplitCyclesMesh(
         std::uint32_t newVertIdx;
     };
     std::vector<ccl::float3> outPositions;
+    std::vector<std::uint32_t> newVertToOrigVert;
     outPositions.reserve(vertexCount);
+    newVertToOrigVert.reserve(vertexCount);
     std::vector<std::uint32_t> outIndices(static_cast<std::size_t>(triangleCount) * 3U, 0U);
     std::vector<std::vector<SplitGroup>> groups(vertexCount);
 
@@ -446,6 +456,7 @@ void buildCreaseSplitCyclesMesh(
             if (assigned == UINT32_MAX) {
                 assigned = static_cast<std::uint32_t>(outPositions.size());
                 outPositions.push_back(ccl::make_float3(pos[ov * 3 + 0], pos[ov * 3 + 1], pos[ov * 3 + 2]));
+                newVertToOrigVert.push_back(ov);
                 groups[ov].push_back(SplitGroup{fn, assigned});
             }
             outIndices[t * 3 + c] = assigned;
@@ -489,6 +500,46 @@ void buildCreaseSplitCyclesMesh(
         for (std::size_t corner = 0; corner < static_cast<std::size_t>(triangleCount) * 3U; ++corner) {
             const auto uv = static_cast<std::size_t>(idx[corner]) * 2U;
             corners[corner] = ccl::make_float2(uvs[uv], uvs[uv + 1U]);
+        }
+    }
+    if (vertexColors != nullptr) {
+        auto* vcAttr = m->attributes.add(ccl::ATTR_STD_VERTEX_COLOR);
+        auto* corners = vcAttr->data_for_write<ccl::uchar4>();
+        const auto toByte = [](float x) -> ccl::uchar {
+            return static_cast<ccl::uchar>(std::lround(std::clamp(x, 0.0f, 1.0f) * 255.0f));
+        };
+        for (std::size_t corner = 0; corner < static_cast<std::size_t>(triangleCount) * 3U; ++corner) {
+            const auto base = static_cast<std::size_t>(idx[corner]) * 4U;
+            corners[corner] = ccl::make_uchar4(
+                toByte(vertexColors[base + 0U]),
+                toByte(vertexColors[base + 1U]),
+                toByte(vertexColors[base + 2U]),
+                toByte(vertexColors[base + 3U]));
+        }
+    }
+    for (const auto& ma : meshAttrs) {
+        if (ma.data == nullptr || ma.name.empty()) continue;
+        const ccl::ustring attrName(std::string(ma.name).c_str());
+        if (ma.kind == 0U) {
+            auto* attr = m->attributes.add(attrName, ccl::TypeFloat, ccl::ATTR_ELEMENT_VERTEX);
+            auto* dst = attr->data_for_write<float>();
+            for (std::uint32_t v = 0; v < newVertCount; ++v) {
+                dst[v] = ma.data[newVertToOrigVert[v]];
+            }
+        } else if (ma.kind == 1U) {
+            auto* attr = m->attributes.add(attrName, ccl::TypeVector, ccl::ATTR_ELEMENT_VERTEX);
+            auto* dst = attr->data_for_write<ccl::packed_float3>();
+            for (std::uint32_t v = 0; v < newVertCount; ++v) {
+                const std::size_t b = static_cast<std::size_t>(newVertToOrigVert[v]) * 3U;
+                dst[v] = ccl::make_float3(ma.data[b + 0U], ma.data[b + 1U], ma.data[b + 2U]);
+            }
+        } else if (ma.kind == 2U) {
+            auto* attr = m->attributes.add(attrName, ccl::TypeRGBA, ccl::ATTR_ELEMENT_VERTEX);
+            auto* dst = attr->data_for_write<ccl::float4>();
+            for (std::uint32_t v = 0; v < newVertCount; ++v) {
+                const std::size_t b = static_cast<std::size_t>(newVertToOrigVert[v]) * 4U;
+                dst[v] = ccl::make_float4(ma.data[b + 0U], ma.data[b + 1U], ma.data[b + 2U], ma.data[b + 3U]);
+            }
         }
     }
     std::fill_n(m->get_smooth().data(), triangleCount, true);
@@ -1071,6 +1122,7 @@ int main(int argc, char** argv) {
                 const auto pCount = static_cast<std::size_t>(vCount) * 3U;
                 const auto iCount = static_cast<std::size_t>(tCount) * 3U;
                 const auto uvCount = static_cast<std::size_t>(vCount) * 2U;
+                const auto vcCount = static_cast<std::size_t>(vCount) * 4U;
                 const auto rangeValid = [&](std::uint64_t offset, std::size_t bytes) {
                     return offset >= fixedTableBytes && offset % alignof(float) == 0U &&
                            offset <= hdr.sceneMemfdBytes && bytes <= hdr.sceneMemfdBytes - offset;
@@ -1078,18 +1130,45 @@ int main(int argc, char** argv) {
                 if (vCount == 0U || tCount == 0U || pCount > INT32_MAX || iCount > INT32_MAX ||
                     !rangeValid(gr.positionsOffset, pCount * sizeof(float)) ||
                     !rangeValid(gr.indicesOffset, iCount * sizeof(std::uint32_t)) ||
-                    (gr.uvsOffset != 0U && !rangeValid(gr.uvsOffset, uvCount * sizeof(float)))) {
+                    (gr.uvsOffset != 0U && !rangeValid(gr.uvsOffset, uvCount * sizeof(float))) ||
+                    (gr.vertexColorsOffset != 0U && !rangeValid(gr.vertexColorsOffset, vcCount * sizeof(float))) ||
+                    (gr.attributeCount != 0U &&
+                     !rangeValid(gr.attributesOffset, static_cast<std::size_t>(gr.attributeCount) * sizeof(MeshAttributeRecord)))) {
                     reply.status = 1U;
                     return nullptr;
                 }
                 const auto* pos = reinterpret_cast<const float*>(basePtr + gr.positionsOffset);
                 const auto* idx = reinterpret_cast<const std::uint32_t*>(basePtr + gr.indicesOffset);
                 const auto* uvs = gr.uvsOffset == 0U ? nullptr : reinterpret_cast<const float*>(basePtr + gr.uvsOffset);
+                const auto* vcols = gr.vertexColorsOffset == 0U ? nullptr : reinterpret_cast<const float*>(basePtr + gr.vertexColorsOffset);
                 if (!std::all_of(pos, pos + pCount, [](float p) { return std::isfinite(p); }) ||
                     !std::all_of(idx, idx + iCount, [vCount](std::uint32_t index) { return index < vCount; }) ||
-                    (uvs != nullptr && !std::all_of(uvs, uvs + uvCount, [](float uv) { return std::isfinite(uv); }))) {
+                    (uvs != nullptr && !std::all_of(uvs, uvs + uvCount, [](float uv) { return std::isfinite(uv); })) ||
+                    (vcols != nullptr && !std::all_of(vcols, vcols + vcCount, [](float c) { return std::isfinite(c); }))) {
                     reply.status = 1U;
                     return nullptr;
+                }
+                std::vector<WorkerMeshAttr> meshAttrs;
+                if (gr.attributeCount > 0U) {
+                    const auto* attrRecs = reinterpret_cast<const MeshAttributeRecord*>(basePtr + gr.attributesOffset);
+                    meshAttrs.reserve(gr.attributeCount);
+                    for (std::uint32_t ai = 0; ai < gr.attributeCount; ++ai) {
+                        const auto& ar = attrRecs[ai];
+                        const std::size_t comp = (ar.kind == 0U) ? 1U : ((ar.kind == 1U) ? 3U : ((ar.kind == 2U) ? 4U : 0U));
+                        const std::size_t nameLen = strnlen(ar.name, sizeof(ar.name));
+                        if (comp == 0U || nameLen == 0U || nameLen >= sizeof(ar.name) ||
+                            !rangeValid(ar.dataOffset, static_cast<std::size_t>(vCount) * comp * sizeof(float))) {
+                            reply.status = 1U;
+                            return nullptr;
+                        }
+                        const auto* aPtr = reinterpret_cast<const float*>(basePtr + ar.dataOffset);
+                        if (!std::all_of(aPtr, aPtr + static_cast<std::size_t>(vCount) * comp,
+                                         [](float x) { return std::isfinite(x); })) {
+                            reply.status = 1U;
+                            return nullptr;
+                        }
+                        meshAttrs.push_back(WorkerMeshAttr{std::string_view(ar.name, nameLen), ar.kind, aPtr});
+                    }
                 }
                 const std::uint64_t comboHash = (gr.contentHash != 0)
                     ? fnv1a64Worker(&shPtrHash, sizeof(shPtrHash), gr.contentHash)
@@ -1100,7 +1179,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 ccl::Mesh* m = scene->create_node<ccl::Mesh>();
-                buildCreaseSplitCyclesMesh(m, pos, vCount, idx, tCount, uvs, targetSh ? targetSh : fallbackShader);
+                buildCreaseSplitCyclesMesh(m, pos, vCount, idx, tCount, uvs, vcols, meshAttrs, targetSh ? targetSh : fallbackShader);
                 m->tag_update(scene, true);
                 if (comboHash != 0) {
                     cachedMeshes.emplace(comboHash, m);

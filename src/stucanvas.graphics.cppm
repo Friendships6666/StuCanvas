@@ -145,6 +145,8 @@ struct GeometryRenderItem {
     bool castShadows{true};
     bool receiveShadows{true};
     std::vector<float> customUvs{};
+    std::vector<float> customVertexColors{};
+    std::vector<stucanvas::geometry::MeshNamedAttribute> customAttributes{};
     std::array<float, 4> objectColor{1.0f, 1.0f, 1.0f, 1.0f};
     std::uint32_t objectPassId{0};
     float objectRandomId{0.0f};
@@ -426,7 +428,10 @@ struct DrawItem {
     RenderPayloadFormat formatHint{RenderPayloadFormat::Auto};
     bool castShadows{true};
     bool receiveShadows{true};
+    std::uint32_t overrideMaterialId{0};
     std::vector<float> customUvs{};
+    std::vector<float> customVertexColors{};
+    std::vector<stucanvas::geometry::MeshNamedAttribute> customAttributes{};
     std::array<float, 4> objectColor{1.0f, 1.0f, 1.0f, 1.0f};
     std::uint32_t objectPassId{0};
     float objectRandomId{0.0f};

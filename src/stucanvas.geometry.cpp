@@ -32,6 +32,189 @@ namespace stucanvas::geometry {
 
 namespace {
 
+std::vector<double> computeMeshVertexRegionWeights(
+    const double* xyz,
+    std::uint32_t vertCount,
+    const std::uint32_t* idx,
+    std::uint32_t triCount,
+    const MeshRegionSelector& region) {
+    std::vector<double> w(vertCount, 1.0);
+    if (vertCount == 0U || xyz == nullptr) return w;
+    if (region.kind == MeshRegionKind::All) {
+        if (region.invert) std::fill(w.begin(), w.end(), 0.0);
+        return w;
+    }
+
+    std::vector<double> vnorm;
+    if (region.kind == MeshRegionKind::NormalCone) {
+        vnorm.assign(static_cast<std::size_t>(vertCount) * 3U, 0.0);
+        if (idx != nullptr) {
+            for (std::uint32_t t = 0; t < triCount; ++t) {
+                const auto i0 = idx[t * 3U + 0U];
+                const auto i1 = idx[t * 3U + 1U];
+                const auto i2 = idx[t * 3U + 2U];
+                if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) continue;
+                const double ux = xyz[i1 * 3U + 0U] - xyz[i0 * 3U + 0U];
+                const double uy = xyz[i1 * 3U + 1U] - xyz[i0 * 3U + 1U];
+                const double uz = xyz[i1 * 3U + 2U] - xyz[i0 * 3U + 2U];
+                const double vx = xyz[i2 * 3U + 0U] - xyz[i0 * 3U + 0U];
+                const double vy = xyz[i2 * 3U + 1U] - xyz[i0 * 3U + 1U];
+                const double vz = xyz[i2 * 3U + 2U] - xyz[i0 * 3U + 2U];
+                const double nx = uy * vz - uz * vy;
+                const double ny = uz * vx - ux * vz;
+                const double nz = ux * vy - uy * vx;
+                for (const auto vi : {i0, i1, i2}) {
+                    vnorm[vi * 3U + 0U] += nx;
+                    vnorm[vi * 3U + 1U] += ny;
+                    vnorm[vi * 3U + 2U] += nz;
+                }
+            }
+        }
+        for (std::uint32_t v = 0; v < vertCount; ++v) {
+            const double len = std::sqrt(
+                vnorm[v * 3U + 0U] * vnorm[v * 3U + 0U] +
+                vnorm[v * 3U + 1U] * vnorm[v * 3U + 1U] +
+                vnorm[v * 3U + 2U] * vnorm[v * 3U + 2U]);
+            if (len > 1e-12) {
+                vnorm[v * 3U + 0U] /= len;
+                vnorm[v * 3U + 1U] /= len;
+                vnorm[v * 3U + 2U] /= len;
+            }
+        }
+    }
+
+    double pnx = region.planeNormal.x;
+    double pny = region.planeNormal.y;
+    double pnz = region.planeNormal.z;
+    const double pnLen = std::sqrt(pnx * pnx + pny * pny + pnz * pnz);
+    if (pnLen > 1e-12) {
+        pnx /= pnLen; pny /= pnLen; pnz /= pnLen;
+    } else {
+        pnx = 0.0; pny = 1.0; pnz = 0.0;
+    }
+
+    const double falloff = std::max(0.0, region.falloffMeters);
+    const auto smoothWeight = [falloff](double signedOutside) -> double {
+        if (signedOutside <= 0.0) return 1.0;
+        if (falloff <= 1e-12 || signedOutside >= falloff) return 0.0;
+        const double t = signedOutside / falloff;
+        return 0.5 + 0.5 * std::cos(3.14159265358979323846 * t);
+    };
+
+    if (region.kind == MeshRegionKind::VertexIndices) {
+        std::fill(w.begin(), w.end(), 0.0);
+        for (const auto vi : region.vertexIndices) {
+            if (vi < vertCount) w[vi] = 1.0;
+        }
+    } else {
+        for (std::uint32_t v = 0; v < vertCount; ++v) {
+            const double x = xyz[v * 3U + 0U];
+            const double y = xyz[v * 3U + 1U];
+            const double z = xyz[v * 3U + 2U];
+            double val = 0.0;
+            if (region.kind == MeshRegionKind::Sphere) {
+                const double dx = x - region.center.x;
+                const double dy = y - region.center.y;
+                const double dz = z - region.center.z;
+                const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                val = smoothWeight(dist - region.radiusMeters);
+            } else if (region.kind == MeshRegionKind::Box) {
+                const double dx = std::max({region.boxMin.x - x, x - region.boxMax.x, 0.0});
+                const double dy = std::max({region.boxMin.y - y, y - region.boxMax.y, 0.0});
+                const double dz = std::max({region.boxMin.z - z, z - region.boxMax.z, 0.0});
+                const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                val = smoothWeight(dist);
+            } else if (region.kind == MeshRegionKind::HalfSpace) {
+                const double signedDist =
+                    (x - region.center.x) * pnx +
+                    (y - region.center.y) * pny +
+                    (z - region.center.z) * pnz;
+                val = smoothWeight(-signedDist);
+            } else if (region.kind == MeshRegionKind::NormalCone) {
+                const double dotVal =
+                    vnorm[v * 3U + 0U] * pnx +
+                    vnorm[v * 3U + 1U] * pny +
+                    vnorm[v * 3U + 2U] * pnz;
+                val = smoothWeight(region.minNormalDot - dotVal);
+            }
+            w[v] = val;
+        }
+    }
+    if (region.invert) {
+        for (double& val : w) val = 1.0 - val;
+    }
+    return w;
+}
+
+std::vector<std::uint8_t> computeMeshFaceRegionMask(
+    const double* xyz,
+    std::uint32_t vertCount,
+    const std::uint32_t* idx,
+    std::uint32_t triCount,
+    const MeshRegionSelector& region) {
+    std::vector<std::uint8_t> mask(triCount, 1U);
+    if (triCount == 0U || xyz == nullptr || idx == nullptr) return mask;
+    if (region.kind == MeshRegionKind::All) {
+        if (region.invert) std::fill(mask.begin(), mask.end(), 0U);
+        return mask;
+    }
+    if (region.kind == MeshRegionKind::NormalCone) {
+        double pnx = region.planeNormal.x;
+        double pny = region.planeNormal.y;
+        double pnz = region.planeNormal.z;
+        const double pnLen = std::sqrt(pnx * pnx + pny * pny + pnz * pnz);
+        if (pnLen > 1e-12) { pnx /= pnLen; pny /= pnLen; pnz /= pnLen; }
+        else { pnx = 0.0; pny = 1.0; pnz = 0.0; }
+        for (std::uint32_t t = 0; t < triCount; ++t) {
+            const auto i0 = idx[t * 3U + 0U];
+            const auto i1 = idx[t * 3U + 1U];
+            const auto i2 = idx[t * 3U + 2U];
+            const double ux = xyz[i1 * 3U + 0U] - xyz[i0 * 3U + 0U];
+            const double uy = xyz[i1 * 3U + 1U] - xyz[i0 * 3U + 1U];
+            const double uz = xyz[i1 * 3U + 2U] - xyz[i0 * 3U + 2U];
+            const double vx = xyz[i2 * 3U + 0U] - xyz[i0 * 3U + 0U];
+            const double vy = xyz[i2 * 3U + 1U] - xyz[i0 * 3U + 1U];
+            const double vz = xyz[i2 * 3U + 2U] - xyz[i0 * 3U + 2U];
+            double nx = uy * vz - uz * vy;
+            double ny = uz * vx - ux * vz;
+            double nz = ux * vy - uy * vx;
+            const double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (nl > 1e-12) { nx /= nl; ny /= nl; nz /= nl; }
+            const bool inside = (nx * pnx + ny * pny + nz * pnz) >= region.minNormalDot;
+            mask[t] = (inside != region.invert) ? 1U : 0U;
+        }
+        return mask;
+    }
+    const auto vw = computeMeshVertexRegionWeights(xyz, vertCount, idx, triCount, region);
+    for (std::uint32_t t = 0; t < triCount; ++t) {
+        const auto i0 = idx[t * 3U + 0U];
+        const auto i1 = idx[t * 3U + 1U];
+        const auto i2 = idx[t * 3U + 2U];
+        const double avg = (vw[i0] + vw[i1] + vw[i2]) / 3.0;
+        mask[t] = (avg >= 0.5) ? 1U : 0U;
+    }
+    return mask;
+}
+
+void blendMeshBufferByRegion(
+    const double* inXyz,
+    std::uint32_t inVertCount,
+    const std::uint32_t* inIdx,
+    std::uint32_t inTriCount,
+    const MeshRegionSelector& region,
+    ScMeshBuffer& buffer) {
+    if (region.kind == MeshRegionKind::All && !region.invert) return;
+    if (buffer.positions_xyz == nullptr || buffer.vertex_count != inVertCount || inXyz == nullptr) return;
+    const auto w = computeMeshVertexRegionWeights(inXyz, inVertCount, inIdx, inTriCount, region);
+    for (std::uint32_t v = 0; v < inVertCount; ++v) {
+        const double alpha = w[v];
+        const double inv = 1.0 - alpha;
+        buffer.positions_xyz[v * 3U + 0U] = inXyz[v * 3U + 0U] * inv + buffer.positions_xyz[v * 3U + 0U] * alpha;
+        buffer.positions_xyz[v * 3U + 1U] = inXyz[v * 3U + 1U] * inv + buffer.positions_xyz[v * 3U + 1U] * alpha;
+        buffer.positions_xyz[v * 3U + 2U] = inXyz[v * 3U + 2U] * inv + buffer.positions_xyz[v * 3U + 2U] * alpha;
+    }
+}
+
 [[noreturn]] void throwGeometryError(
     std::string_view enTitle,
     std::string_view zhTitle,
@@ -2745,6 +2928,7 @@ std::uint32_t GeoArtDag::createSmoothMesh3(const SmoothMesh3Desc& desc) {
     item.inputs[0] = meshNode;
     item.scalar = timeStep;
     item.integerParameter = iterations;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 
@@ -3408,6 +3592,7 @@ std::uint32_t GeoArtDag::createBendMesh3(const BendMesh3Desc& desc) {
     auto item = makeNode(GeometryNodeKind::BendMesh3);
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.axisParameter = axisParam; item.scalar = desc.angleRadians;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyBendMesh3(const ModifyBendMesh3Desc& desc) {
@@ -3415,6 +3600,7 @@ void GeoArtDag::modifyBendMesh3(const ModifyBendMesh3Desc& desc) {
     if (n.kind != GeometryNodeKind::BendMesh3) throw std::invalid_argument("node is not BendMesh3");
     if (!std::isfinite(desc.angleRadians)) throw std::invalid_argument("bend angle must be finite");
     n.axisParameter = requireValidAxis3(desc.axis, "ModifyBendMesh3"); n.scalar = desc.angleRadians;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -3425,6 +3611,7 @@ std::uint32_t GeoArtDag::createTwistMesh3(const TwistMesh3Desc& desc) {
     auto item = makeNode(GeometryNodeKind::TwistMesh3);
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.axisParameter = axisParam; item.scalar = desc.angleRadians;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyTwistMesh3(const ModifyTwistMesh3Desc& desc) {
@@ -3432,6 +3619,7 @@ void GeoArtDag::modifyTwistMesh3(const ModifyTwistMesh3Desc& desc) {
     if (n.kind != GeometryNodeKind::TwistMesh3) throw std::invalid_argument("node is not TwistMesh3");
     if (!std::isfinite(desc.angleRadians)) throw std::invalid_argument("twist angle must be finite");
     n.axisParameter = requireValidAxis3(desc.axis, "ModifyTwistMesh3"); n.scalar = desc.angleRadians;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -3442,6 +3630,7 @@ std::uint32_t GeoArtDag::createTaperMesh3(const TaperMesh3Desc& desc) {
     auto item = makeNode(GeometryNodeKind::TaperMesh3);
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.axisParameter = axisParam; item.scalar = desc.factor;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyTaperMesh3(const ModifyTaperMesh3Desc& desc) {
@@ -3449,6 +3638,7 @@ void GeoArtDag::modifyTaperMesh3(const ModifyTaperMesh3Desc& desc) {
     if (n.kind != GeometryNodeKind::TaperMesh3) throw std::invalid_argument("node is not TaperMesh3");
     if (!std::isfinite(desc.factor)) throw std::invalid_argument("taper factor must be finite");
     n.axisParameter = requireValidAxis3(desc.axis, "ModifyTaperMesh3"); n.scalar = desc.factor;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -3459,6 +3649,7 @@ std::uint32_t GeoArtDag::createShearMesh3(const ShearMesh3Desc& desc) {
     auto item = makeNode(GeometryNodeKind::ShearMesh3);
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.axisParameter = axisParam; item.scalar = desc.factorX; item.scalar2 = desc.factorY;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyShearMesh3(const ModifyShearMesh3Desc& desc) {
@@ -3466,6 +3657,7 @@ void GeoArtDag::modifyShearMesh3(const ModifyShearMesh3Desc& desc) {
     if (n.kind != GeometryNodeKind::ShearMesh3) throw std::invalid_argument("node is not ShearMesh3");
     if (!std::isfinite(desc.factorX) || !std::isfinite(desc.factorY)) throw std::invalid_argument("shear factors must be finite");
     n.axisParameter = requireValidAxis3(desc.axis, "ModifyShearMesh3"); n.scalar = desc.factorX; n.scalar2 = desc.factorY;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -3476,6 +3668,7 @@ std::uint32_t GeoArtDag::createWaveDeformMesh3(const WaveDeformMesh3Desc& desc) 
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.scalar = desc.amplitudeMeters; item.scalar2 = desc.wavelengthMeters; item.scalar3 = desc.phaseRadians;
     item.integerParameter = desc.radial ? 1U : 0U;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyWaveDeformMesh3(const ModifyWaveDeformMesh3Desc& desc) {
@@ -3484,6 +3677,7 @@ void GeoArtDag::modifyWaveDeformMesh3(const ModifyWaveDeformMesh3Desc& desc) {
     requirePositive(desc.wavelengthMeters, "wave wavelength must be positive");
     n.scalar = desc.amplitudeMeters; n.scalar2 = desc.wavelengthMeters; n.scalar3 = desc.phaseRadians;
     n.integerParameter = desc.radial ? 1U : 0U;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -3493,6 +3687,7 @@ std::uint32_t GeoArtDag::createDisplaceNoiseMesh3(const DisplaceNoiseMesh3Desc& 
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.scalar = desc.amplitudeMeters; item.scalar2 = desc.frequency;
     item.integerParameter = std::max(1U, desc.octaves); item.integerParameter2 = desc.seed;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyDisplaceNoiseMesh3(const ModifyDisplaceNoiseMesh3Desc& desc) {
@@ -3500,6 +3695,7 @@ void GeoArtDag::modifyDisplaceNoiseMesh3(const ModifyDisplaceNoiseMesh3Desc& des
     if (n.kind != GeometryNodeKind::DisplaceNoiseMesh3) throw std::invalid_argument("node is not DisplaceNoiseMesh3");
     n.scalar = desc.amplitudeMeters; n.scalar2 = desc.frequency;
     n.integerParameter = std::max(1U, desc.octaves); n.integerParameter2 = desc.seed;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -3510,6 +3706,7 @@ std::uint32_t GeoArtDag::createSpherifyMesh3(const SpherifyMesh3Desc& desc) {
     auto item = makeNode(GeometryNodeKind::SpherifyMesh3);
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.scalar = desc.radiusMeters; item.scalar2 = desc.factor; item.point3 = desc.centerMeters;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifySpherifyMesh3(const ModifySpherifyMesh3Desc& desc) {
@@ -3518,6 +3715,7 @@ void GeoArtDag::modifySpherifyMesh3(const ModifySpherifyMesh3Desc& desc) {
     requirePositive(desc.radiusMeters, "spherify radius must be positive");
     requireFinite(desc.centerMeters);
     n.scalar = desc.radiusMeters; n.scalar2 = desc.factor; n.point3 = desc.centerMeters;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -3615,6 +3813,7 @@ std::uint32_t GeoArtDag::createBevelEdgesMesh3(const BevelEdgesMesh3Desc& desc) 
     auto item = makeNode(GeometryNodeKind::BevelEdgesMesh3);
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.scalar = desc.widthMeters; item.scalar2 = desc.angleThresholdRadians;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyBevelEdgesMesh3(const ModifyBevelEdgesMesh3Desc& desc) {
@@ -3622,6 +3821,7 @@ void GeoArtDag::modifyBevelEdgesMesh3(const ModifyBevelEdgesMesh3Desc& desc) {
     if (n.kind != GeometryNodeKind::BevelEdgesMesh3) throw std::invalid_argument("node is not BevelEdgesMesh3");
     requirePositive(desc.widthMeters, "bevel width must be positive");
     n.scalar = desc.widthMeters; n.scalar2 = desc.angleThresholdRadians;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -3631,6 +3831,7 @@ std::uint32_t GeoArtDag::createExtrudeFacesMesh3(const ExtrudeFacesMesh3Desc& de
     auto item = makeNode(GeometryNodeKind::ExtrudeFacesMesh3);
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.scalar = desc.distanceMeters; item.scalar2 = desc.scaleFactor;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyExtrudeFacesMesh3(const ModifyExtrudeFacesMesh3Desc& desc) {
@@ -3638,6 +3839,7 @@ void GeoArtDag::modifyExtrudeFacesMesh3(const ModifyExtrudeFacesMesh3Desc& desc)
     if (n.kind != GeometryNodeKind::ExtrudeFacesMesh3) throw std::invalid_argument("node is not ExtrudeFacesMesh3");
     requirePositive(desc.scaleFactor, "extrude scaleFactor must be positive");
     n.scalar = desc.distanceMeters; n.scalar2 = desc.scaleFactor;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -3646,12 +3848,14 @@ std::uint32_t GeoArtDag::createInsetFacesMesh3(const InsetFacesMesh3Desc& desc) 
     auto item = makeNode(GeometryNodeKind::InsetFacesMesh3);
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.scalar = desc.thicknessFactor; item.scalar2 = desc.depthMeters;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyInsetFacesMesh3(const ModifyInsetFacesMesh3Desc& desc) {
     auto& n = mutableNode(desc.nodeId);
     if (n.kind != GeometryNodeKind::InsetFacesMesh3) throw std::invalid_argument("node is not InsetFacesMesh3");
     n.scalar = desc.thicknessFactor; n.scalar2 = desc.depthMeters;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -3842,6 +4046,7 @@ std::uint32_t GeoArtDag::createInflateMesh3(const InflateMesh3Desc& desc) {
     auto item = makeNode(GeometryNodeKind::InflateMesh3);
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.scalar = desc.distanceMeters;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyInflateMesh3(const ModifyInflateMesh3Desc& desc) {
@@ -3849,6 +4054,7 @@ void GeoArtDag::modifyInflateMesh3(const ModifyInflateMesh3Desc& desc) {
     if (n.kind != GeometryNodeKind::InflateMesh3) throw std::invalid_argument("node is not InflateMesh3");
     requireFinite(desc.distanceMeters, "inflate distance must be finite");
     n.scalar = desc.distanceMeters;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -4057,6 +4263,7 @@ std::uint32_t GeoArtDag::createDisplaceSinusoidalMesh3(const DisplaceSinusoidalM
     item.inputCount = 1; item.inputs[0] = desc.meshNode;
     item.point3 = {desc.freqX, desc.freqY, desc.freqZ};
     item.scalar = desc.amplitudeMeters;
+    item.regionSelector = desc.region;
     return append(std::move(item));
 }
 void GeoArtDag::modifyDisplaceSinusoidalMesh3(const ModifyDisplaceSinusoidalMesh3Desc& desc) {
@@ -4065,6 +4272,7 @@ void GeoArtDag::modifyDisplaceSinusoidalMesh3(const ModifyDisplaceSinusoidalMesh
     requireFinite(desc.amplitudeMeters, "sinusoidal displace amplitude must be finite");
     n.point3 = {desc.freqX, desc.freqY, desc.freqZ};
     n.scalar = desc.amplitudeMeters;
+    n.regionSelector = desc.region;
     markDirty(desc.nodeId);
 }
 
@@ -4283,6 +4491,108 @@ void GeoArtDag::modifyNodeArt(std::uint32_t nodeId,
         }
     }
     art_.cowMutate(curArtId, mutator);
+}
+
+void GeoArtDag::setMeshVertexColors(std::uint32_t nodeId, std::vector<float> rgbaPerVertex) {
+    evaluateTargets({nodeId});
+    auto& n = mutableNode(nodeId);
+    if (n.outputTag != AssetKind::Mesh3d) {
+        throw std::invalid_argument("GeoArtDag::setMeshVertexColors: node must evaluate to Mesh3d");
+    }
+    const auto& mesh = assets_.mesh3(n.output);
+    const std::size_t expected = static_cast<std::size_t>(mesh.positionCount) * 4U;
+    if (!rgbaPerVertex.empty() &&
+        (rgbaPerVertex.size() != expected ||
+         !std::all_of(rgbaPerVertex.begin(), rgbaPerVertex.end(), [](float v) { return std::isfinite(v); }))) {
+        throw std::invalid_argument("GeoArtDag::setMeshVertexColors: expected 4 finite floats per vertex");
+    }
+    n.meshVertexColors = std::move(rgbaPerVertex);
+}
+
+void GeoArtDag::setMeshAttribute(std::uint32_t nodeId, std::string name, MeshAttributeKind kind, std::vector<float> data) {
+    if (name.empty() || name.size() >= 64U) {
+        throw std::invalid_argument("GeoArtDag::setMeshAttribute: attribute name must be 1..63 bytes");
+    }
+    evaluateTargets({nodeId});
+    auto& n = mutableNode(nodeId);
+    if (n.outputTag != AssetKind::Mesh3d) {
+        throw std::invalid_argument("GeoArtDag::setMeshAttribute: node must evaluate to Mesh3d");
+    }
+    const auto& mesh = assets_.mesh3(n.output);
+    const std::size_t comp = (kind == MeshAttributeKind::Float) ? 1U : ((kind == MeshAttributeKind::Float3) ? 3U : 4U);
+    const std::size_t expected = static_cast<std::size_t>(mesh.positionCount) * comp;
+    if (data.size() != expected ||
+        !std::all_of(data.begin(), data.end(), [](float v) { return std::isfinite(v); })) {
+        throw std::invalid_argument("GeoArtDag::setMeshAttribute: attribute float count or finiteness invalid");
+    }
+    for (auto& existing : n.meshAttributes) {
+        if (existing.name == name) {
+            existing.kind = kind;
+            existing.data = std::move(data);
+            return;
+        }
+    }
+    n.meshAttributes.push_back(MeshNamedAttribute{std::move(name), kind, std::move(data)});
+}
+
+void GeoArtDag::paintMeshRegionVertexColors(std::uint32_t nodeId,
+                                            const MeshRegionSelector& region,
+                                            std::array<float, 4> rgba,
+                                            double blend) {
+    if (!std::isfinite(blend) || blend < 0.0 || blend > 1.0) {
+        throw std::invalid_argument("GeoArtDag::paintMeshRegionVertexColors: blend must be in [0, 1]");
+    }
+    const auto weights = evaluateMeshRegionWeights(nodeId, region);
+    auto& n = mutableNode(nodeId);
+    const std::size_t vCount = weights.size();
+    if (n.meshVertexColors.size() != vCount * 4U) {
+        n.meshVertexColors.assign(vCount * 4U, 1.0f);
+    }
+    for (std::size_t v = 0; v < vCount; ++v) {
+        const float t = static_cast<float>(weights[v] * blend);
+        const float inv = 1.0f - t;
+        for (std::size_t c = 0; c < 4U; ++c) {
+            n.meshVertexColors[v * 4U + c] = n.meshVertexColors[v * 4U + c] * inv + rgba[c] * t;
+        }
+    }
+}
+
+void GeoArtDag::writeMeshRegionAttribute(std::uint32_t nodeId,
+                                         const MeshRegionSelector& region,
+                                         std::string name,
+                                         float insideValue,
+                                         float outsideValue) {
+    if (!std::isfinite(insideValue) || !std::isfinite(outsideValue)) {
+        throw std::invalid_argument("GeoArtDag::writeMeshRegionAttribute: values must be finite");
+    }
+    const auto weights = evaluateMeshRegionWeights(nodeId, region);
+    std::vector<float> data(weights.size(), outsideValue);
+    for (std::size_t v = 0; v < weights.size(); ++v) {
+        const float t = static_cast<float>(weights[v]);
+        data[v] = outsideValue * (1.0f - t) + insideValue * t;
+    }
+    setMeshAttribute(nodeId, std::move(name), MeshAttributeKind::Float, std::move(data));
+}
+
+const std::vector<float>& GeoArtDag::meshVertexColors(std::uint32_t nodeId) const {
+    return requireNode(nodeId).meshVertexColors;
+}
+
+const std::vector<MeshNamedAttribute>& GeoArtDag::meshAttributes(std::uint32_t nodeId) const {
+    return requireNode(nodeId).meshAttributes;
+}
+
+std::vector<double> GeoArtDag::evaluateMeshRegionWeights(std::uint32_t nodeId,
+                                                         const MeshRegionSelector& region) const {
+    evaluateTargets({nodeId});
+    const auto& n = requireNode(nodeId);
+    if (n.outputTag != AssetKind::Mesh3d) {
+        throw std::invalid_argument("GeoArtDag::evaluateMeshRegionWeights: node must evaluate to Mesh3d");
+    }
+    const auto& mesh = assets_.mesh3(n.output);
+    return computeMeshVertexRegionWeights(
+        assets_.mesh3Positions(mesh), mesh.positionCount,
+        assets_.mesh3Indices(mesh), mesh.triangleCount, region);
 }
 
 std::uint32_t GeoArtDag::createSvgX(stucanvas::svgx::SvgXDocument doc) {
@@ -6832,12 +7142,14 @@ void GeoArtDag::evaluateNode(std::uint32_t id) const {
     }
     case GeometryNodeKind::SmoothMesh3: {
         const auto& mesh = assets_.mesh3(outputOf(current.inputs[0]));
+        const double* p = assets_.mesh3Positions(mesh);
+        const std::uint32_t* idx = assets_.mesh3Indices(mesh);
         ScMeshBuffer buffer{};
         const auto status = sc_cgal_smooth_mesh3(
-            assets_.mesh3Positions(mesh), mesh.positionCount,
-            assets_.mesh3Indices(mesh), mesh.triangleCount,
+            p, mesh.positionCount, idx, mesh.triangleCount,
             current.scalar, current.integerParameter, &buffer);
         if (status != 0) throw std::runtime_error("CGAL smooth failed");
+        blendMeshBufferByRegion(p, mesh.positionCount, idx, mesh.triangleCount, current.regionSelector, buffer);
         publishCgalMesh(assets_, current, buffer);
         break;
     }
@@ -7289,12 +7601,24 @@ void GeoArtDag::evaluateNode(std::uint32_t id) const {
             status = sc_art_array_radial_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.integerParameter, current.axisParameter, current.point3.x, current.point3.y, current.point3.z, current.scalar, &buffer); break;
         case GeometryNodeKind::WireframeMesh3:
             status = sc_art_wireframe_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.integerParameter, &buffer); break;
-        case GeometryNodeKind::BevelEdgesMesh3:
-            status = sc_art_bevel_edges_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, &buffer); break;
-        case GeometryNodeKind::ExtrudeFacesMesh3:
-            status = sc_art_extrude_faces_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, &buffer); break;
-        case GeometryNodeKind::InsetFacesMesh3:
-            status = sc_art_inset_faces_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, &buffer); break;
+        case GeometryNodeKind::BevelEdgesMesh3: {
+            const bool hasRegion = (current.regionSelector.kind != MeshRegionKind::All || current.regionSelector.invert);
+            const auto faceMask = hasRegion ? computeMeshFaceRegionMask(p, mesh.positionCount, idx, mesh.triangleCount, current.regionSelector) : std::vector<std::uint8_t>{};
+            status = sc_art_bevel_edges_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, &buffer, faceMask.empty() ? nullptr : faceMask.data());
+            break;
+        }
+        case GeometryNodeKind::ExtrudeFacesMesh3: {
+            const bool hasRegion = (current.regionSelector.kind != MeshRegionKind::All || current.regionSelector.invert);
+            const auto faceMask = hasRegion ? computeMeshFaceRegionMask(p, mesh.positionCount, idx, mesh.triangleCount, current.regionSelector) : std::vector<std::uint8_t>{};
+            status = sc_art_extrude_faces_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, &buffer, faceMask.empty() ? nullptr : faceMask.data());
+            break;
+        }
+        case GeometryNodeKind::InsetFacesMesh3: {
+            const bool hasRegion = (current.regionSelector.kind != MeshRegionKind::All || current.regionSelector.invert);
+            const auto faceMask = hasRegion ? computeMeshFaceRegionMask(p, mesh.positionCount, idx, mesh.triangleCount, current.regionSelector) : std::vector<std::uint8_t>{};
+            status = sc_art_inset_faces_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, &buffer, faceMask.empty() ? nullptr : faceMask.data());
+            break;
+        }
         case GeometryNodeKind::FairMesh3:
             status = sc_art_fair_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.point3.x, current.point3.y, current.point3.z, &buffer); break;
         case GeometryNodeKind::VoxelizeRemeshMesh3:
@@ -7309,6 +7633,12 @@ void GeoArtDag::evaluateNode(std::uint32_t id) const {
             status,
             "Ensure input mesh and parameters are valid.",
             "请确认输入网格与参数有效。");
+        if (current.kind == GeometryNodeKind::BendMesh3 || current.kind == GeometryNodeKind::TwistMesh3 ||
+            current.kind == GeometryNodeKind::TaperMesh3 || current.kind == GeometryNodeKind::ShearMesh3 ||
+            current.kind == GeometryNodeKind::WaveDeformMesh3 || current.kind == GeometryNodeKind::DisplaceNoiseMesh3 ||
+            current.kind == GeometryNodeKind::SpherifyMesh3) {
+            blendMeshBufferByRegion(p, mesh.positionCount, idx, mesh.triangleCount, current.regionSelector, buffer);
+        }
         publishCgalMesh(assets_, current, buffer);
         break;
     }
@@ -7531,6 +7861,10 @@ void GeoArtDag::evaluateNode(std::uint32_t id) const {
             status,
             "Ensure input mesh and modifier parameters are valid.",
             "请确认输入网格和修改器参数有效。");
+        if (current.kind == GeometryNodeKind::InflateMesh3 ||
+            current.kind == GeometryNodeKind::DisplaceSinusoidalMesh3) {
+            blendMeshBufferByRegion(xyz, inMesh.positionCount, idx, inMesh.triangleCount, current.regionSelector, buffer);
+        }
         publishCgalMesh(assets_, current, buffer);
         break;
     }

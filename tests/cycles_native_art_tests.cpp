@@ -527,6 +527,128 @@ void verifyAppearance(const GraphicsHubConfig& cfg) {
         require(std::abs(oiF32[centerIdx] - 0.7f) < 0.05f,
                 "object_info Material Index did not match materialPassId=7");
     }
+
+    // 22. Mesh3D Fine-Grained Vertex Colors + Named Attribute + DrawItem::overrideMaterialId
+    {
+        auto fineSphere = dag.createSphereMesh3({.radius = 0.85, .circularSegments = 32});
+        dag.paintMeshRegionVertexColors(
+            fineSphere,
+            stucanvas::geometry::MeshRegionSelector{
+                .kind = stucanvas::geometry::MeshRegionKind::HalfSpace,
+                .center = {0.0, 0.0, 0.0},
+                .planeNormal = {0.0, 1.0, 0.0},
+            },
+            {0.95f, 0.05f, 0.05f, 1.0f});
+        dag.paintMeshRegionVertexColors(
+            fineSphere,
+            stucanvas::geometry::MeshRegionSelector{
+                .kind = stucanvas::geometry::MeshRegionKind::HalfSpace,
+                .center = {0.0, 0.0, 0.0},
+                .planeNormal = {0.0, -1.0, 0.0},
+            },
+            {0.05f, 0.05f, 0.95f, 1.0f});
+
+        CyclesMaterialNode vcMat;
+        const auto vc = vcMat.graph.addNode({.type = "vertex_color"});
+        const auto vcEm = vcMat.graph.addNode({.type = "emission", .inputs = {{.socket = "Strength", .value = 1.0f}}});
+        vcMat.graph.connect({.fromNode = vc, .output = "Color", .toNode = vcEm, .input = "Color"});
+        vcMat.graph.connect({.fromNode = vcEm, .output = "Emission", .toNode = 0, .input = "Surface"});
+        dag.modifyArt(fineSphere, dag.createArt(ArtPayload{std::move(vcMat)}));
+
+        const auto vcHandle = hub.cmdDraw(DrawRequest{
+            .width = kWidth, .height = kHeight, .dag = &dag,
+            .items = {{.nodeId = fineSphere}},
+            .camera = {.eye = {.x = 0.0, .y = 0.0, .z = 3.0}},
+            .rayTraceSamples = 8, .rayTraceMaxBounces = 4, .rayTraceDenoise = false,
+        });
+        const auto vcF32 = hub.readbackRgba32f(vcHandle);
+        const std::size_t topIdx = (static_cast<std::size_t>(kHeight / 3U) * kWidth + (kWidth / 2U)) * 4U;
+        const std::size_t botIdx = (static_cast<std::size_t>(2U * kHeight / 3U) * kWidth + (kWidth / 2U)) * 4U;
+        require(vcF32[topIdx + 0U] > vcF32[topIdx + 2U] + 0.4f &&
+                vcF32[botIdx + 2U] > vcF32[botIdx + 0U] + 0.4f,
+                "vertex_color did not shade top red vs bottom blue on Mesh3D");
+
+        // Named scalar attribute via writeMeshRegionAttribute
+        dag.writeMeshRegionAttribute(
+            fineSphere,
+            stucanvas::geometry::MeshRegionSelector{
+                .kind = stucanvas::geometry::MeshRegionKind::HalfSpace,
+                .center = {0.0, 0.0, 0.0},
+                .planeNormal = {1.0, 0.0, 0.0},
+            },
+            "heat_mask", 0.9f, 0.1f);
+        CyclesMaterialNode attrMat;
+        const auto at = attrMat.graph.addNode({.type = "attribute", .inputs = {{.socket = "Attribute", .value = std::string("heat_mask")}}});
+        const auto atEm = attrMat.graph.addNode({.type = "emission", .inputs = {{.socket = "Strength", .value = 1.0f}}});
+        attrMat.graph.connect({.fromNode = at, .output = "Fac", .toNode = atEm, .input = "Color"});
+        attrMat.graph.connect({.fromNode = atEm, .output = "Emission", .toNode = 0, .input = "Surface"});
+        const auto attrArtId = dag.createArt(ArtPayload{std::move(attrMat)});
+        const auto attrHandle = hub.cmdDraw(DrawRequest{
+            .width = kWidth, .height = kHeight, .dag = &dag,
+            .items = {{.nodeId = fineSphere, .overrideMaterialId = attrArtId}},
+            .camera = {.eye = {.x = 0.0, .y = 0.0, .z = 3.0}},
+            .rayTraceSamples = 8, .rayTraceMaxBounces = 4, .rayTraceDenoise = false,
+        });
+        const auto attrF32 = hub.readbackRgba32f(attrHandle);
+        const std::size_t rightIdx = (static_cast<std::size_t>(kHeight / 2U) * kWidth + (2U * kWidth / 3U)) * 4U;
+        const std::size_t leftIdx = (static_cast<std::size_t>(kHeight / 2U) * kWidth + (kWidth / 3U)) * 4U;
+        require(attrF32[rightIdx] > attrF32[leftIdx] + 0.4f,
+                "named Mesh attribute 'heat_mask' + overrideMaterialId did not shade right brighter than left");
+    }
+
+    // 23. MeshRegionSelector fine-grained modeling (HalfSpace Inflate & NormalCone ExtrudeFaces)
+    {
+        const auto baseSphere = dag.createSphereMesh3({.radius = 1.0, .circularSegments = 24});
+        const auto topInflated = dag.createInflateMesh3({
+            .meshNode = baseSphere,
+            .distanceMeters = 0.35,
+            .region = stucanvas::geometry::MeshRegionSelector{
+                .kind = stucanvas::geometry::MeshRegionKind::HalfSpace,
+                .center = {0.0, 0.2, 0.0},
+                .planeNormal = {0.0, 1.0, 0.0},
+            },
+        });
+        dag.evaluate();
+        const auto& baseM = dag.assets().mesh3(dag.node(baseSphere).output);
+        const auto& infM = dag.assets().mesh3(dag.node(topInflated).output);
+        const double* bp = dag.assets().mesh3Positions(baseM);
+        const double* ip = dag.assets().mesh3Positions(infM);
+        require(baseM.positionCount == infM.positionCount, "region inflate changed vertex count");
+        double maxTopDeltaSq = 0.0;
+        double maxBotDeltaSq = 0.0;
+        for (std::uint32_t v = 0; v < baseM.positionCount; ++v) {
+            const double dx = ip[v * 3U + 0U] - bp[v * 3U + 0U];
+            const double dy = ip[v * 3U + 1U] - bp[v * 3U + 1U];
+            const double dz = ip[v * 3U + 2U] - bp[v * 3U + 2U];
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (bp[v * 3U + 1U] > 0.3) maxTopDeltaSq = std::max(maxTopDeltaSq, d2);
+            if (bp[v * 3U + 1U] < 0.0) maxBotDeltaSq = std::max(maxBotDeltaSq, d2);
+        }
+        require(maxTopDeltaSq > 0.25 * 0.25 && maxBotDeltaSq < 1e-18,
+                "HalfSpace region inflate did not isolate top region from bottom");
+
+        const auto cube = dag.createBoxMesh3({.size = {.x = 1.0, .y = 1.0, .z = 1.0}, .centered = true});
+        const auto topExtruded = dag.createExtrudeFacesMesh3({
+            .meshNode = cube,
+            .distanceMeters = 0.5,
+            .scaleFactor = 1.0,
+            .region = stucanvas::geometry::MeshRegionSelector{
+                .kind = stucanvas::geometry::MeshRegionKind::NormalCone,
+                .planeNormal = {0.0, 1.0, 0.0},
+                .minNormalDot = 0.8,
+            },
+        });
+        dag.evaluate();
+        const auto& extM = dag.assets().mesh3(dag.node(topExtruded).output);
+        const double* ep = dag.assets().mesh3Positions(extM);
+        double minY = 1e9, maxY = -1e9;
+        for (std::uint32_t v = 0; v < extM.positionCount; ++v) {
+            minY = std::min(minY, ep[v * 3U + 1U]);
+            maxY = std::max(maxY, ep[v * 3U + 1U]);
+        }
+        require(maxY > 0.95 && std::abs(minY - (-0.5)) < 1e-6,
+                "NormalCone region extrude did not extrude only +Y faces");
+    }
 }
 
 void verifyVolume(const GraphicsHubConfig& cfg) {
