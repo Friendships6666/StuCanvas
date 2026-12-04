@@ -1,13 +1,16 @@
 module;
 
 #include "stucanvas.vma_impl.h"
+#include "utils/cow_pool.hpp"
+#include "utils/pinned_vector.hpp"
 #include "stucanvas.stb_impl.h"
 #include "stucanvas.filament_impl.h"
 #include "stucanvas.ffmpeg_impl.h"
 #include "cycles_ipc_protocol.h"
-#include "luisa_bridge.h"
+#include "cycles_graph_wire.h"
 #include "image_blend_spv.h"
 #include "rgba_to_nv12_spv.h"
+#include "cycles_resolve_spv.h"
 #include "scanvas_sdf_points_vert_spv.h"
 #include "scanvas_sdf_points_frag_spv.h"
 #include "scanvas_sdf_lines_vert_spv.h"
@@ -15,10 +18,18 @@ module;
 #include "scanvas_mesh_vert_spv.h"
 #include "scanvas_mesh_frag_spv.h"
 
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <condition_variable>
+#include <csignal>
+#include <deque>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
+#include <poll.h>
 #include <pwd.h>
+#include <thread>
 #include <variant>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -52,6 +63,8 @@ module;
 #include "include/core/SkPathBuilder.h"
 #include "include/core/SkPathEffect.h"
 #include "include/core/SkPathTypes.h"
+#include "include/core/SkPicture.h"
+#include "include/core/SkPictureRecorder.h"
 #include "include/core/SkPoint.h"
 #include "include/core/SkRect.h"
 #include "include/core/SkRefCnt.h"
@@ -87,6 +100,7 @@ module;
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -285,40 +299,66 @@ SkColor4f toSkColor4f(const stucanvas::svgx::SvgXColor& c, double opacity) noexc
     };
 }
 
+[[nodiscard]] stucanvas::svgx::SvgXTransform concatTransformF64(
+    const stucanvas::svgx::SvgXTransform& a,
+    const stucanvas::svgx::SvgXTransform& b) noexcept {
+    return stucanvas::svgx::SvgXTransform{
+        .sx = a.sx * b.sx + a.kx * b.ky,
+        .ky = a.ky * b.sx + a.sy * b.ky,
+        .kx = a.sx * b.kx + a.kx * b.sy,
+        .sy = a.ky * b.kx + a.sy * b.sy,
+        .tx = a.sx * b.tx + a.kx * b.ty + a.tx,
+        .ty = a.ky * b.tx + a.sy * b.ty + a.ty,
+    };
+}
+
+[[nodiscard]] std::array<double, 2> applyTransformF64(
+    const stucanvas::svgx::SvgXTransform& t, double x, double y) noexcept {
+    return {t.sx * x + t.kx * y + t.tx, t.ky * x + t.sy * y + t.ty};
+}
+
 SkPath buildSkPath(const std::vector<stucanvas::svgx::SvgXPathSegment>& segments,
-                   stucanvas::svgx::SvgXFillRule rule) {
+                   stucanvas::svgx::SvgXFillRule rule,
+                   const stucanvas::svgx::SvgXTransform& absTransform = {}) {
     SkPathBuilder builder(rule == stucanvas::svgx::SvgXFillRule::EvenOdd
                               ? SkPathFillType::kEvenOdd
                               : SkPathFillType::kWinding);
     for (const auto& seg : segments) {
         switch (seg.verb) {
-            case stucanvas::svgx::SvgXPathVerb::MoveTo:
-                builder.moveTo(static_cast<SkScalar>(seg.x0), static_cast<SkScalar>(seg.y0));
+            case stucanvas::svgx::SvgXPathVerb::MoveTo: {
+                const auto p0 = applyTransformF64(absTransform, seg.x0, seg.y0);
+                builder.moveTo(static_cast<SkScalar>(p0[0]), static_cast<SkScalar>(p0[1]));
                 break;
-            case stucanvas::svgx::SvgXPathVerb::LineTo:
-                builder.lineTo(static_cast<SkScalar>(seg.x0), static_cast<SkScalar>(seg.y0));
+            }
+            case stucanvas::svgx::SvgXPathVerb::LineTo: {
+                const auto p0 = applyTransformF64(absTransform, seg.x0, seg.y0);
+                builder.lineTo(static_cast<SkScalar>(p0[0]), static_cast<SkScalar>(p0[1]));
                 break;
-            case stucanvas::svgx::SvgXPathVerb::QuadTo:
-                builder.quadTo(static_cast<SkScalar>(seg.x0),
-                               static_cast<SkScalar>(seg.y0),
-                               static_cast<SkScalar>(seg.x1),
-                               static_cast<SkScalar>(seg.y1));
+            }
+            case stucanvas::svgx::SvgXPathVerb::QuadTo: {
+                const auto p0 = applyTransformF64(absTransform, seg.x0, seg.y0);
+                const auto p1 = applyTransformF64(absTransform, seg.x1, seg.y1);
+                builder.quadTo(static_cast<SkScalar>(p0[0]), static_cast<SkScalar>(p0[1]),
+                               static_cast<SkScalar>(p1[0]), static_cast<SkScalar>(p1[1]));
                 break;
-            case stucanvas::svgx::SvgXPathVerb::CubicTo:
-                builder.cubicTo(static_cast<SkScalar>(seg.x0),
-                                static_cast<SkScalar>(seg.y0),
-                                static_cast<SkScalar>(seg.x1),
-                                static_cast<SkScalar>(seg.y1),
-                                static_cast<SkScalar>(seg.x2),
-                                static_cast<SkScalar>(seg.y2));
+            }
+            case stucanvas::svgx::SvgXPathVerb::CubicTo: {
+                const auto p0 = applyTransformF64(absTransform, seg.x0, seg.y0);
+                const auto p1 = applyTransformF64(absTransform, seg.x1, seg.y1);
+                const auto p2 = applyTransformF64(absTransform, seg.x2, seg.y2);
+                builder.cubicTo(static_cast<SkScalar>(p0[0]), static_cast<SkScalar>(p0[1]),
+                                static_cast<SkScalar>(p1[0]), static_cast<SkScalar>(p1[1]),
+                                static_cast<SkScalar>(p2[0]), static_cast<SkScalar>(p2[1]));
                 break;
-            case stucanvas::svgx::SvgXPathVerb::ConicTo:
-                builder.conicTo(static_cast<SkScalar>(seg.x0),
-                                static_cast<SkScalar>(seg.y0),
-                                static_cast<SkScalar>(seg.x1),
-                                static_cast<SkScalar>(seg.y1),
+            }
+            case stucanvas::svgx::SvgXPathVerb::ConicTo: {
+                const auto p0 = applyTransformF64(absTransform, seg.x0, seg.y0);
+                const auto p1 = applyTransformF64(absTransform, seg.x1, seg.y1);
+                builder.conicTo(static_cast<SkScalar>(p0[0]), static_cast<SkScalar>(p0[1]),
+                                static_cast<SkScalar>(p1[0]), static_cast<SkScalar>(p1[1]),
                                 static_cast<SkScalar>(seg.weight));
                 break;
+            }
             case stucanvas::svgx::SvgXPathVerb::Close:
                 builder.close();
                 break;
@@ -327,17 +367,17 @@ SkPath buildSkPath(const std::vector<stucanvas::svgx::SvgXPathSegment>& segments
     return builder.detach();
 }
 
-void collectClipPaths(const stucanvas::svgx::SvgXGroup& group, SkPathBuilder& combined) {
+void collectClipPaths(const stucanvas::svgx::SvgXGroup& group,
+                      const stucanvas::svgx::SvgXTransform& parentAbs,
+                      SkPathBuilder& combined) {
+    const auto nextAbs = concatTransformF64(parentAbs, group.transform);
     for (const auto& child : group.children) {
         if (const auto* pNode = child.tryPath()) {
-            SkPath p = buildSkPath(pNode->segments, pNode->fill.rule);
-            const SkMatrix m = toSkMatrix(group.transform);
-            p = p.makeTransform(m);
-            combined.addPath(p);
+            combined.addPath(buildSkPath(pNode->segments, pNode->fill.rule, nextAbs));
         } else if (const auto* gNode = child.tryGroup()) {
-            collectClipPaths(*gNode, combined);
+            collectClipPaths(*gNode, nextAbs, combined);
         } else if (const auto* tNode = child.tryText()) {
-            collectClipPaths(tNode->flattened, combined);
+            collectClipPaths(tNode->flattened, nextAbs, combined);
         }
     }
 }
@@ -396,7 +436,8 @@ SkSamplingOptions toSkSamplingOptions(const stucanvas::svgx::SvgXSkiaAttrs& attr
 
 sk_sp<SkShader> buildGradientShader(const stucanvas::svgx::SvgXPaint& paint,
                                     double combinedOpacity,
-                                    const SkGradient::Interpolation& interp) {
+                                    const SkGradient::Interpolation& interp,
+                                    const stucanvas::svgx::SvgXTransform& absTransform = {}) {
     if (paint.stops.empty()) {
         return nullptr;
     }
@@ -413,24 +454,51 @@ sk_sp<SkShader> buildGradientShader(const stucanvas::svgx::SvgXPaint& paint,
         SkSpan<const float>(pos.data(), pos.size()),
         toSkSpreadTileMode(paint.spread));
     const SkGradient grad(gradColors, interp);
-    const SkMatrix localMatrix = toSkMatrix(paint.transform);
+    const auto combinedTransform = concatTransformF64(absTransform, paint.transform);
 
     if (paint.kind == stucanvas::svgx::SvgXPaintKind::LinearGradient) {
+        const auto p1 = applyTransformF64(combinedTransform, paint.x1, paint.y1);
+        const auto p2 = applyTransformF64(combinedTransform, paint.x2, paint.y2);
         const SkPoint pts[2] = {
-            SkPoint::Make(static_cast<SkScalar>(paint.x1), static_cast<SkScalar>(paint.y1)),
-            SkPoint::Make(static_cast<SkScalar>(paint.x2), static_cast<SkScalar>(paint.y2)),
+            SkPoint::Make(static_cast<SkScalar>(p1[0]), static_cast<SkScalar>(p1[1])),
+            SkPoint::Make(static_cast<SkScalar>(p2[0]), static_cast<SkScalar>(p2[1])),
         };
-        return SkShaders::LinearGradient(pts, grad, &localMatrix);
+        return SkShaders::LinearGradient(pts, grad);
     }
     if (paint.kind == stucanvas::svgx::SvgXPaintKind::RadialGradient) {
+        const auto cF64 = applyTransformF64(combinedTransform, paint.cx, paint.cy);
+        const auto fF64 = applyTransformF64(combinedTransform, paint.fx, paint.fy);
+        const double sx = std::hypot(combinedTransform.sx, combinedTransform.ky);
+        const double sy = std::hypot(combinedTransform.kx, combinedTransform.sy);
+        const double rScale = 0.5 * (sx + sy);
+        if (std::abs(sx - sy) <= 1e-6 * std::max(1.0, rScale) &&
+            std::abs(combinedTransform.kx) <= 1e-9 && std::abs(combinedTransform.ky) <= 1e-9) {
+            const SkPoint center = SkPoint::Make(static_cast<SkScalar>(cF64[0]), static_cast<SkScalar>(cF64[1]));
+            const SkPoint focal = SkPoint::Make(static_cast<SkScalar>(fF64[0]), static_cast<SkScalar>(fF64[1]));
+            const float r = std::max(0.0001f, static_cast<float>(paint.r * rScale));
+            const float fr = static_cast<float>(paint.fr * rScale);
+            if (paint.fx == paint.cx && paint.fy == paint.cy && fr <= 0.0f) {
+                return SkShaders::RadialGradient(center, r, grad);
+            }
+            return SkShaders::TwoPointConicalGradient(focal, fr, center, r, grad);
+        }
+        // General anisotropic/skewed radial gradient: cancel translation in f64 around transformed center
+        const SkMatrix linearOnly = toSkMatrix(stucanvas::svgx::SvgXTransform{
+            .sx = combinedTransform.sx,
+            .ky = combinedTransform.ky,
+            .kx = combinedTransform.kx,
+            .sy = combinedTransform.sy,
+            .tx = cF64[0] - (combinedTransform.sx * paint.cx + combinedTransform.kx * paint.cy),
+            .ty = cF64[1] - (combinedTransform.ky * paint.cx + combinedTransform.sy * paint.cy),
+        });
         const SkPoint center = SkPoint::Make(static_cast<SkScalar>(paint.cx), static_cast<SkScalar>(paint.cy));
         const SkPoint focal = SkPoint::Make(static_cast<SkScalar>(paint.fx), static_cast<SkScalar>(paint.fy));
         const float r = std::max(0.0001f, static_cast<float>(paint.r));
         const float fr = static_cast<float>(paint.fr);
         if (paint.fx == paint.cx && paint.fy == paint.cy && fr <= 0.0f) {
-            return SkShaders::RadialGradient(center, r, grad, &localMatrix);
+            return SkShaders::RadialGradient(center, r, grad, &linearOnly);
         }
-        return SkShaders::TwoPointConicalGradient(focal, fr, center, r, grad, &localMatrix);
+        return SkShaders::TwoPointConicalGradient(focal, fr, center, r, grad, &linearOnly);
     }
     return nullptr;
 }
@@ -693,10 +761,85 @@ void applySkiaAttrsToPaint(const stucanvas::svgx::SvgXSkiaAttrs& attrs, SkPaint&
         attrs.customShader);
 }
 
+void renderGroup(SkCanvas* canvas,
+                 const stucanvas::svgx::SvgXGroup& group,
+                 const stucanvas::svgx::SvgXSkiaAttrs& skiaAttrs,
+                 const stucanvas::svgx::SvgXTransform& parentAbs);
+
+void renderSvgMask(SkCanvas* canvas,
+                   const stucanvas::svgx::SvgXMask& mask,
+                   const stucanvas::svgx::SvgXTransform& nextAbs) {
+    if (!mask.present || mask.root.empty()) return;
+    SkPaint maskLayerPaint;
+    maskLayerPaint.setBlendMode(SkBlendMode::kDstIn);
+    if (mask.kind == stucanvas::svgx::SvgXMaskKind::Luminance) {
+        maskLayerPaint.setColorFilter(SkLumaColorFilter::Make());
+    }
+    canvas->saveLayer(nullptr, &maskLayerPaint);
+    if (mask.rect.maxX > mask.rect.minX && mask.rect.maxY > mask.rect.minY) {
+        const auto mMin = applyTransformF64(nextAbs, mask.rect.minX, mask.rect.minY);
+        const auto mMax = applyTransformF64(nextAbs, mask.rect.maxX, mask.rect.maxY);
+        canvas->clipRect(SkRect::MakeLTRB(
+            static_cast<SkScalar>(std::min(mMin[0], mMax[0])),
+            static_cast<SkScalar>(std::min(mMin[1], mMax[1])),
+            static_cast<SkScalar>(std::max(mMin[0], mMax[0])),
+            static_cast<SkScalar>(std::max(mMin[1], mMax[1]))), true);
+    }
+    for (const auto& maskGroup : mask.root) {
+        renderGroup(canvas, maskGroup, stucanvas::svgx::SvgXSkiaAttrs{}, nextAbs);
+    }
+    for (const auto& nested : mask.nestedMask) {
+        renderSvgMask(canvas, nested, nextAbs);
+    }
+    canvas->restore();
+}
+
+sk_sp<SkImageFilter> buildSvgGroupFilter(const std::vector<stucanvas::svgx::SvgXFilter>& filters) {
+    sk_sp<SkImageFilter> chain;
+    for (const auto& f : filters) {
+        for (const auto& p : f.primitives) {
+            using Kind = stucanvas::svgx::SvgXFilterKind;
+            switch (p.kind) {
+            case Kind::GaussianBlur:
+                if (p.f0 > 0.0 || p.f1 > 0.0) {
+                    chain = SkImageFilters::Blur(
+                        static_cast<SkScalar>(p.f0), static_cast<SkScalar>(p.f1),
+                        SkTileMode::kDecal, std::move(chain));
+                }
+                break;
+            case Kind::DropShadow:
+                chain = SkImageFilters::DropShadow(
+                    static_cast<SkScalar>(p.f0), static_cast<SkScalar>(p.f1),
+                    static_cast<SkScalar>(p.f2), static_cast<SkScalar>(p.f3),
+                    SkColorSetARGB(p.color.a, p.color.r, p.color.g, p.color.b),
+                    std::move(chain));
+                break;
+            case Kind::Offset:
+                chain = SkImageFilters::Offset(
+                    static_cast<SkScalar>(p.f0), static_cast<SkScalar>(p.f1), std::move(chain));
+                break;
+            case Kind::Morphology:
+                if (p.modeOrOp == 0U) {
+                    chain = SkImageFilters::Erode(
+                        static_cast<SkScalar>(p.f0), static_cast<SkScalar>(p.f1), std::move(chain));
+                } else {
+                    chain = SkImageFilters::Dilate(
+                        static_cast<SkScalar>(p.f0), static_cast<SkScalar>(p.f1), std::move(chain));
+                }
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    return chain;
+}
+
 void applyPaintSource(const stucanvas::svgx::SvgXPaint& src,
                       double extraOpacity,
                       const stucanvas::svgx::SvgXSkiaAttrs& skiaAttrs,
-                      SkPaint& paint) {
+                      SkPaint& paint,
+                      const stucanvas::svgx::SvgXTransform& absTransform = {}) {
     const double combinedOpacity = std::clamp(src.opacity * extraOpacity, 0.0, 1.0);
     switch (src.kind) {
         case stucanvas::svgx::SvgXPaintKind::Color:
@@ -704,52 +847,90 @@ void applyPaintSource(const stucanvas::svgx::SvgXPaint& src,
             break;
         case stucanvas::svgx::SvgXPaintKind::LinearGradient:
         case stucanvas::svgx::SvgXPaintKind::RadialGradient: {
-            if (auto shader = buildGradientShader(src, combinedOpacity, toSkGradientInterpolation(skiaAttrs))) {
+            if (auto shader = buildGradientShader(src, combinedOpacity, toSkGradientInterpolation(skiaAttrs), absTransform)) {
                 paint.setShader(shader);
+                paint.setDither(true);
             } else {
                 paint.setColor4f(SkColor4f{0.0f, 0.0f, 0.0f, 0.0f});
             }
             break;
         }
-        case stucanvas::svgx::SvgXPaintKind::Pattern:
+        case stucanvas::svgx::SvgXPaintKind::Pattern: {
+            if (src.patternRoot.empty()) {
+                paint.setColor4f(SkColor4f{0.0f, 0.0f, 0.0f, 0.0f});
+                break;
+            }
+            const double w = src.patternRect.maxX - src.patternRect.minX;
+            const double h = src.patternRect.maxY - src.patternRect.minY;
+            const SkRect tileRect = SkRect::MakeXYWH(
+                static_cast<SkScalar>(src.patternRect.minX),
+                static_cast<SkScalar>(src.patternRect.minY),
+                static_cast<SkScalar>(w > 1e-6 ? w : 100.0),
+                static_cast<SkScalar>(h > 1e-6 ? h : 100.0));
+            SkPictureRecorder recorder;
+            SkCanvas* patCanvas = recorder.beginRecording(tileRect);
+            for (const auto& patGroup : src.patternRoot) {
+                renderGroup(patCanvas, patGroup, stucanvas::svgx::SvgXSkiaAttrs{}, stucanvas::svgx::SvgXTransform{});
+            }
+            sk_sp<SkPicture> picture = recorder.finishRecordingAsPicture();
+            const auto patMat = toSkMatrix(concatTransformF64(absTransform, src.transform));
+            if (auto shader = picture->makeShader(SkTileMode::kRepeat, SkTileMode::kRepeat,
+                                                  SkFilterMode::kLinear, &patMat, &tileRect)) {
+                paint.setShader(shader);
+                paint.setAlphaf(static_cast<float>(combinedOpacity));
+            } else {
+                paint.setColor4f(SkColor4f{0.0f, 0.0f, 0.0f, 0.0f});
+            }
+            break;
+        }
         case stucanvas::svgx::SvgXPaintKind::None:
             paint.setColor4f(SkColor4f{0.0f, 0.0f, 0.0f, 0.0f});
             break;
     }
 }
 
-void renderNode(SkCanvas* canvas, const stucanvas::svgx::SvgXNode& node);
+void renderNode(SkCanvas* canvas,
+                const stucanvas::svgx::SvgXNode& node,
+                const stucanvas::svgx::SvgXTransform& parentAbs);
 
 void renderGroup(SkCanvas* canvas,
                  const stucanvas::svgx::SvgXGroup& group,
-                 const stucanvas::svgx::SvgXSkiaAttrs& skiaAttrs) {
+                 const stucanvas::svgx::SvgXSkiaAttrs& skiaAttrs,
+                 const stucanvas::svgx::SvgXTransform& parentAbs) {
     canvas->save();
-    canvas->concat(toSkMatrix(group.transform));
+    const auto nextAbs = concatTransformF64(parentAbs, group.transform);
 
     if (group.clipPath.present && !group.clipPath.root.empty()) {
+        const auto clipAbs = concatTransformF64(nextAbs, group.clipPath.transform);
         SkPathBuilder clipBuilder;
         for (const auto& clipGroup : group.clipPath.root) {
-            collectClipPaths(clipGroup, clipBuilder);
+            collectClipPaths(clipGroup, clipAbs, clipBuilder);
         }
-        SkPath clipPath = clipBuilder.detach();
-        clipPath = clipPath.makeTransform(toSkMatrix(group.clipPath.transform));
-        canvas->clipPath(clipPath, SkClipOp::kIntersect, true);
+        canvas->clipPath(clipBuilder.detach(), SkClipOp::kIntersect, true);
     }
 
     if (skiaAttrs.clipRRect.enabled) {
-        const SkRect r = SkRect::MakeLTRB(static_cast<SkScalar>(skiaAttrs.clipRRect.rect.minX),
-                                          static_cast<SkScalar>(skiaAttrs.clipRRect.rect.minY),
-                                          static_cast<SkScalar>(skiaAttrs.clipRRect.rect.maxX),
-                                          static_cast<SkScalar>(skiaAttrs.clipRRect.rect.maxY));
+        const auto pMin = applyTransformF64(nextAbs, skiaAttrs.clipRRect.rect.minX, skiaAttrs.clipRRect.rect.minY);
+        const auto pMax = applyTransformF64(nextAbs, skiaAttrs.clipRRect.rect.maxX, skiaAttrs.clipRRect.rect.maxY);
+        const SkRect r = SkRect::MakeLTRB(static_cast<SkScalar>(std::min(pMin[0], pMax[0])),
+                                          static_cast<SkScalar>(std::min(pMin[1], pMax[1])),
+                                          static_cast<SkScalar>(std::max(pMin[0], pMax[0])),
+                                          static_cast<SkScalar>(std::max(pMin[1], pMax[1])));
+        const double sx = std::hypot(nextAbs.sx, nextAbs.ky);
+        const double sy = std::hypot(nextAbs.kx, nextAbs.sy);
         canvas->clipRRect(SkRRect::MakeRectXY(r,
-                                              static_cast<SkScalar>(skiaAttrs.clipRRect.rx),
-                                              static_cast<SkScalar>(skiaAttrs.clipRRect.ry)),
+                                              static_cast<SkScalar>(skiaAttrs.clipRRect.rx * sx),
+                                              static_cast<SkScalar>(skiaAttrs.clipRRect.ry * sy)),
                           SkClipOp::kIntersect,
                           skiaAttrs.clipRRect.antiAlias);
     }
 
+    const bool hasMask = group.mask.present && !group.mask.root.empty();
+    const bool hasSvgFilters = !group.filters.empty();
     const bool hasBackdropBlur = skiaAttrs.backdropBlurSigmaX > 0.0 || skiaAttrs.backdropBlurSigmaY > 0.0;
-    const bool needsLayer = group.shouldIsolate ||
+    const bool needsLayer = hasMask ||
+                            hasSvgFilters ||
+                            group.shouldIsolate ||
                             group.isolate ||
                             group.opacity < 1.0 ||
                             group.blendMode != stucanvas::svgx::SvgXBlendMode::SrcOver ||
@@ -779,6 +960,15 @@ void renderGroup(SkCanvas* canvas,
             layerPaint.setBlendMode(toSkBlendMode(group.blendMode));
         }
         applySkiaAttrsToPaint(skiaAttrs, layerPaint);
+        if (hasSvgFilters) {
+            if (auto svgIf = buildSvgGroupFilter(group.filters)) {
+                if (auto existing = layerPaint.refImageFilter()) {
+                    layerPaint.setImageFilter(SkImageFilters::Compose(svgIf, existing));
+                } else {
+                    layerPaint.setImageFilter(svgIf);
+                }
+            }
+        }
         sk_sp<SkImageFilter> backdropFilter;
         if (hasBackdropBlur) {
             backdropFilter = SkImageFilters::Blur(static_cast<SkScalar>(skiaAttrs.backdropBlurSigmaX),
@@ -801,7 +991,7 @@ void renderGroup(SkCanvas* canvas,
 
     if (!needsSort) {
         for (const auto& child : group.children) {
-            renderNode(canvas, child);
+            renderNode(canvas, child, nextAbs);
         }
     } else {
         std::vector<std::size_t> order(group.children.size());
@@ -810,8 +1000,12 @@ void renderGroup(SkCanvas* canvas,
             return group.children[a].skia.zIndex < group.children[b].skia.zIndex;
         });
         for (std::size_t idx : order) {
-            renderNode(canvas, group.children[idx]);
+            renderNode(canvas, group.children[idx], nextAbs);
         }
+    }
+
+    if (hasMask) {
+        renderSvgMask(canvas, group.mask, nextAbs);
     }
 
     if (layerCount > 0) {
@@ -822,12 +1016,15 @@ void renderGroup(SkCanvas* canvas,
 
 void renderPath(SkCanvas* canvas,
                 const stucanvas::svgx::SvgXPath& pathData,
-                const stucanvas::svgx::SvgXSkiaAttrs& skiaAttrs) {
+                const stucanvas::svgx::SvgXSkiaAttrs& skiaAttrs,
+                const stucanvas::svgx::SvgXTransform& absTransform) {
     if (!pathData.visible || pathData.segments.empty()) {
         return;
     }
 
-    const SkPath skPath = buildSkPath(pathData.segments, pathData.fill.rule);
+    const SkPath skPath = buildSkPath(pathData.segments, pathData.fill.rule, absTransform);
+    const double strokeScale = 0.5 * (std::hypot(absTransform.sx, absTransform.ky) +
+                                      std::hypot(absTransform.kx, absTransform.sy));
 
     auto drawFill = [&]() {
         if (!pathData.fill.present || pathData.fill.paint.kind == stucanvas::svgx::SvgXPaintKind::None) {
@@ -835,7 +1032,7 @@ void renderPath(SkCanvas* canvas,
         }
         SkPaint paint;
         paint.setStyle(SkPaint::kFill_Style);
-        applyPaintSource(pathData.fill.paint, pathData.fill.opacity, skiaAttrs, paint);
+        applyPaintSource(pathData.fill.paint, pathData.fill.opacity, skiaAttrs, paint, absTransform);
         applySkiaAttrsToPaint(skiaAttrs, paint);
         canvas->drawPath(skPath, paint);
     };
@@ -848,7 +1045,7 @@ void renderPath(SkCanvas* canvas,
         }
         SkPaint paint;
         paint.setStyle(SkPaint::kStroke_Style);
-        paint.setStrokeWidth(static_cast<SkScalar>(pathData.stroke.width));
+        paint.setStrokeWidth(static_cast<SkScalar>(pathData.stroke.width * strokeScale));
         paint.setStrokeMiter(static_cast<SkScalar>(pathData.stroke.miterLimit));
         switch (pathData.stroke.lineCap) {
             case stucanvas::svgx::SvgXLineCap::Butt: paint.setStrokeCap(SkPaint::kButt_Cap); break;
@@ -865,7 +1062,7 @@ void renderPath(SkCanvas* canvas,
             std::vector<SkScalar> intervals;
             intervals.reserve(pathData.stroke.dasharray.size() * 2);
             for (double v : pathData.stroke.dasharray) {
-                intervals.push_back(static_cast<SkScalar>(v));
+                intervals.push_back(static_cast<SkScalar>(v * strokeScale));
             }
             if ((intervals.size() & 1U) != 0U) {
                 const auto firstSize = intervals.size();
@@ -875,9 +1072,9 @@ void renderPath(SkCanvas* canvas,
             }
             paint.setPathEffect(SkDashPathEffect::Make(
                 SkSpan<const SkScalar>(intervals.data(), intervals.size()),
-                static_cast<SkScalar>(pathData.stroke.dashOffset)));
+                static_cast<SkScalar>(pathData.stroke.dashOffset * strokeScale)));
         }
-        applyPaintSource(pathData.stroke.paint, pathData.stroke.opacity, skiaAttrs, paint);
+        applyPaintSource(pathData.stroke.paint, pathData.stroke.opacity, skiaAttrs, paint, absTransform);
         applySkiaAttrsToPaint(skiaAttrs, paint);
         canvas->drawPath(skPath, paint);
     };
@@ -898,7 +1095,7 @@ void renderImage(SkCanvas* canvas,
         return;
     }
     if (imgData.kind == stucanvas::svgx::SvgXImageKind::Svg && !imgData.subSvg.empty()) {
-        renderNode(canvas, imgData.subSvg.front().root);
+        renderNode(canvas, imgData.subSvg.front().root, stucanvas::svgx::SvgXTransform{});
         return;
     }
     if (imgData.bytes.empty()) {
@@ -916,18 +1113,23 @@ void renderImage(SkCanvas* canvas,
     canvas->drawImageRect(image, dst, toSkSamplingOptions(skiaAttrs), &paint);
 }
 
-void renderNode(SkCanvas* canvas, const stucanvas::svgx::SvgXNode& node) {
+void renderNode(SkCanvas* canvas,
+                const stucanvas::svgx::SvgXNode& node,
+                const stucanvas::svgx::SvgXTransform& parentAbs) {
     std::visit(
         [&](const auto& payload) {
             using T = std::decay_t<decltype(payload)>;
             if constexpr (std::is_same_v<T, stucanvas::svgx::SvgXGroup>) {
-                renderGroup(canvas, payload, node.skia);
+                renderGroup(canvas, payload, node.skia, parentAbs);
             } else if constexpr (std::is_same_v<T, stucanvas::svgx::SvgXPath>) {
-                renderPath(canvas, payload, node.skia);
+                renderPath(canvas, payload, node.skia, parentAbs);
             } else if constexpr (std::is_same_v<T, stucanvas::svgx::SvgXImage>) {
+                canvas->save();
+                canvas->concat(toSkMatrix(parentAbs));
                 renderImage(canvas, payload, node.skia);
+                canvas->restore();
             } else if constexpr (std::is_same_v<T, stucanvas::svgx::SvgXText>) {
-                renderGroup(canvas, payload.flattened, node.skia);
+                renderGroup(canvas, payload.flattened, node.skia, parentAbs);
             }
         },
         node.payload);
@@ -951,6 +1153,7 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
         VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
         std::uint64_t lastSignalVal{0};
         std::uint64_t lastUsedEpoch{0};
+        std::vector<float> rawLinearRgba32f{};
     };
 
     struct BufferSlot {
@@ -987,51 +1190,12 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
             RenderSvgX,
             RenderScene3D,
             RenderCycles3D,
-            RenderLuisa3D,
             BlendImages,
             EncodeVideoFrame,
             PresentWindow,
             DrawImGui,
             RetireImage,
             RenderVector3D
-        };
-        struct LuisaTextureStorage {
-            std::uint32_t width{0};
-            std::uint32_t height{0};
-            std::uint8_t format{0};
-            std::uint8_t srgb{1};
-            std::uint8_t wrapU{0};
-            std::uint8_t wrapV{0};
-            std::uint8_t filter{1};
-            std::uint64_t contentHash{0};
-            std::vector<std::uint8_t> bytes;
-        };
-        struct LuisaMeshStorage {
-            std::vector<float> positions;
-            std::vector<float> normals;
-            std::vector<float> uvs;
-            std::vector<std::uint32_t> indices;
-        };
-        struct LuisaVolumeStorage {
-            StucanvasLuisaVolumeDesc desc{};
-            std::vector<float> voxelsRgba;
-        };
-        struct LuisaScenePayload {
-            std::uint32_t width{0};
-            std::uint32_t height{0};
-            std::uint32_t samples{32};
-            std::uint32_t maxBounces{6};
-            bool denoise{true};
-            std::array<float, 3> cameraEye{0.0f, 0.0f, 3.0f};
-            std::array<float, 3> cameraTarget{0.0f, 0.0f, 0.0f};
-            std::array<float, 3> cameraUp{0.0f, 1.0f, 0.0f};
-            float fovDeg{45.0f};
-            std::array<float, 4> clearColor{0.03f, 0.05f, 0.10f, 1.0f};
-            std::vector<LuisaTextureStorage> textures;
-            std::vector<LuisaMeshStorage> meshes;
-            std::vector<StucanvasLuisaMaterialDesc> materials;
-            std::vector<StucanvasLuisaInstanceDesc> instances;
-            std::vector<LuisaVolumeStorage> volumes;
         };
         struct VectorBatch {
             enum class Kind : std::uint8_t { Points = 0, Lines = 1, Mesh = 2, CustomMesh = 3 };
@@ -1055,8 +1219,8 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
         Kind kind{Kind::RenderSvgX};
         GpuImageHandle target{};
         GpuImageHandle background{};
-        stucanvas::svgx::SvgXDocument svgDoc{};
-        Mat4d svgPerspective{Mat4d::identity()};
+        StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument> svgDoc{};
+        Mat4dColMajor svgPerspective{Mat4dColMajor::identity()};
         bool hasSvgPerspective{false};
         Scene3DConfig scene3d{};
         std::vector<filament_bridge::FilamentTextureInput> artTextures{};
@@ -1065,6 +1229,7 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
         std::vector<filament_bridge::FilamentMaterialInput> artMeshMaterials{};
         bool hasArtData{false};
         std::vector<BlendLayer> blendLayers{};
+        std::optional<BlendCustomShader> blendCustomShader{};
         VideoEncoderHandle videoEncoder{};
         std::int64_t videoPts{0};
         PresentWindowHandle presentWindow{};
@@ -1074,7 +1239,6 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
         std::shared_ptr<int> cyclesSceneFd{};
         std::string cyclesWorkerPath{};
         VectorScenePayload vectorPayload{};
-        LuisaScenePayload luisaPayload{};
     };
 
     static std::shared_ptr<int> wrapFd(int fd) {
@@ -1092,6 +1256,7 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
         std::uint64_t signalValue{0};
         VkCommandBuffer cmd{VK_NULL_HANDLE};
         VkDescriptorPool descPool{VK_NULL_HANDLE};
+        bool ownsDescPool{false};
         VkDescriptorSet descSet{VK_NULL_HANDLE};
         std::vector<VkImageView> views{};
         VkFramebuffer fb{VK_NULL_HANDLE};
@@ -1099,6 +1264,8 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
         void* layerAlloc{nullptr};
         GpuImageHandle retiredImage{};
         std::vector<GpuImageHandle> pinnedHandles{};
+        std::shared_ptr<void> pinnedVideoFrame{};
+        std::shared_ptr<void> pinnedCyclesSlot{};
         std::vector<std::pair<VkBuffer, void*>> extraBuffers{};
     };
     std::mutex poolMutex;
@@ -1120,7 +1287,7 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
     sk_sp<GrDirectContext> grContext;
     std::unique_ptr<filament_bridge::FilamentContext> filamentCtx;
     std::unique_ptr<ffmpeg_bridge::FfmpegVulkanEncoderContext> ffmpegCtx;
-    bool imguiInitialized{false};
+    std::atomic<bool> imguiInitialized{false};
     SDL_Window* imguiWindow{nullptr};
     VkRenderPass imguiRenderPass{VK_NULL_HANDLE};
 
@@ -1145,11 +1312,19 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
     VkPipelineLayout blendPipeLayout{VK_NULL_HANDLE};
     VkDescriptorPool blendDescPool{VK_NULL_HANDLE};
     VkShaderEXT blendShader{VK_NULL_HANDLE};
+    std::unordered_map<std::uint64_t, VkShaderEXT> customBlendShaderCache{};
 
     VkDescriptorSetLayout nv12DescLayout{VK_NULL_HANDLE};
     VkPipelineLayout nv12PipeLayout{VK_NULL_HANDLE};
     VkDescriptorPool nv12DescPool{VK_NULL_HANDLE};
     VkShaderEXT nv12Shader{VK_NULL_HANDLE};
+
+    VkDescriptorSetLayout cyclesResolveDescLayout{VK_NULL_HANDLE};
+    VkPipelineLayout cyclesResolvePipeLayout{VK_NULL_HANDLE};
+    VkShaderEXT cyclesResolveShader{VK_NULL_HANDLE};
+    bool externalMemoryHostEnabled{false};
+    std::size_t minImportedHostPointerAlignment{4096U};
+    PFN_vkGetMemoryHostPointerPropertiesEXT pfnGetMemoryHostPointerPropertiesEXT{nullptr};
 
     PFN_vkCmdSetPolygonModeEXT pfnCmdSetPolygonModeEXT{nullptr};
     PFN_vkCmdSetRasterizationSamplesEXT pfnCmdSetRasterizationSamplesEXT{nullptr};
@@ -1567,8 +1742,21 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             }
 
             std::filesystem::path slangcPath = std::filesystem::current_path() / "third_party/slang/bin/slangc";
+#ifdef STUCANVAS_SOURCE_DIR
             if (!std::filesystem::exists(slangcPath)) {
-                slangcPath = "/home/friendships666/StuCanvas-Reborn/third_party/slang/bin/slangc";
+                slangcPath = std::filesystem::path(STUCANVAS_SOURCE_DIR) / "third_party/slang/bin/slangc";
+            }
+#endif
+            if (!std::filesystem::exists(slangcPath)) {
+                char exeBuf[4096]{};
+                const ssize_t exeLen = ::readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1U);
+                if (exeLen > 0) {
+                    const auto exeDir = std::filesystem::path(std::string_view(exeBuf, static_cast<std::size_t>(exeLen))).parent_path();
+                    const auto candidate = exeDir / "slangc";
+                    if (std::filesystem::exists(candidate)) {
+                        slangcPath = candidate;
+                    }
+                }
             }
             if (!std::filesystem::exists(slangcPath)) {
                 slangcPath = "slangc";
@@ -1640,6 +1828,107 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         return pair;
     }
 
+    VkShaderEXT compileOrGetCustomBlendShader(std::string_view slangSource) {
+        if (slangSource.empty()) {
+            return blendShader;
+        }
+        const std::uint64_t h = StuCanvas::utils::xxh3HashBytes(slangSource.data(), slangSource.size(), 0xB1E4D51AULL);
+        if (auto it = customBlendShaderCache.find(h); it != customBlendShaderCache.end()) {
+            return it->second;
+        }
+        VkPushConstantRange pcRange{};
+        pcRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcRange.offset = 0;
+        pcRange.size = 48;
+
+        const std::string key = "blend_custom_" + std::to_string(h);
+        const std::filesystem::path cacheDir = getShaderCacheDirPath();
+        std::filesystem::create_directories(cacheDir);
+        const std::filesystem::path srcPath = cacheDir / (key + ".slang");
+        const std::filesystem::path spvPath = cacheDir / (key + ".comp.spv");
+
+        auto readBinary = [](const std::filesystem::path& p) -> std::vector<std::uint8_t> {
+            std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+            if (!ifs.is_open()) return {};
+            const auto sz = ifs.tellg();
+            if (sz <= 0) return {};
+            std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
+            ifs.seekg(0, std::ios::beg);
+            ifs.read(reinterpret_cast<char*>(buf.data()), sz);
+            return buf;
+        };
+
+        std::vector<std::uint8_t> spv = readBinary(spvPath);
+        if (spv.empty()) {
+            {
+                std::ofstream ofs(srcPath, std::ios::binary | std::ios::trunc);
+                ofs.write(slangSource.data(), static_cast<std::streamsize>(slangSource.size()));
+            }
+            std::filesystem::path slangcPath = std::filesystem::current_path() / "third_party/slang/bin/slangc";
+#ifdef STUCANVAS_SOURCE_DIR
+            if (!std::filesystem::exists(slangcPath)) {
+                slangcPath = std::filesystem::path(STUCANVAS_SOURCE_DIR) / "third_party/slang/bin/slangc";
+            }
+#endif
+            if (!std::filesystem::exists(slangcPath)) {
+                slangcPath = "slangc";
+            }
+            int pipeFds[2]{-1, -1};
+            if (::pipe(pipeFds) != 0) {
+                throw std::runtime_error("BlendCustomShader: pipe() failed");
+            }
+            const pid_t pid = ::fork();
+            if (pid == 0) {
+                ::close(pipeFds[0]);
+                ::dup2(pipeFds[1], STDOUT_FILENO);
+                ::dup2(pipeFds[1], STDERR_FILENO);
+                ::close(pipeFds[1]);
+                const std::string slangcStr = slangcPath.string();
+                const std::string srcStr = srcPath.string();
+                const std::string outStr = spvPath.string();
+                char* const argv[] = {
+                    const_cast<char*>(slangcStr.c_str()),
+                    const_cast<char*>(srcStr.c_str()),
+                    const_cast<char*>("-target"),
+                    const_cast<char*>("spirv"),
+                    const_cast<char*>("-profile"),
+                    const_cast<char*>("spirv_1_5"),
+                    const_cast<char*>("-entry"),
+                    const_cast<char*>("computeMain"),
+                    const_cast<char*>("-stage"),
+                    const_cast<char*>("compute"),
+                    const_cast<char*>("-o"),
+                    const_cast<char*>(outStr.c_str()),
+                    nullptr};
+                ::execvp(slangcStr.c_str(), argv);
+                ::_exit(127);
+            }
+            ::close(pipeFds[1]);
+            std::string diag;
+            char buf[512];
+            ssize_t nRead = 0;
+            while ((nRead = ::read(pipeFds[0], buf, sizeof(buf))) > 0) {
+                diag.append(buf, static_cast<std::size_t>(nRead));
+            }
+            ::close(pipeFds[0]);
+            int status = 0;
+            ::waitpid(pid, &status, 0);
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                throw std::runtime_error("BlendCustomShader Slang compile failed: " + diag);
+            }
+            spv = readBinary(spvPath);
+            if (spv.empty()) {
+                throw std::runtime_error("BlendCustomShader: compiled SPIR-V output missing");
+            }
+        }
+
+        VkShaderEXT shader = createOrLoadComputeShader(
+            key, spv.data(), spv.size(), blendDescLayout, pcRange,
+            "BlendCustomShader: vkCreateShadersEXT failed");
+        customBlendShaderCache.emplace(h, shader);
+        return shader;
+    }
+
     std::uint32_t gpuVendorId{0};
     std::uint32_t gpuDeviceId{0};
     std::uint32_t gpuDriverVersion{0};
@@ -1648,38 +1937,81 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
     std::array<std::uint8_t, VK_UUID_SIZE> gpuShaderBinaryUuid{};
     bool enableShaderCache{true};
 
-    // Cross-process zero-copy Cycles worker state
+    // Cross-process zero-copy Cycles worker state (2-slot pipelined ring buffer)
+    struct CyclesOutSlot {
+        int fd{-1};
+        void* map{nullptr};
+        std::size_t cap{0};
+        VkBuffer hostBuf{VK_NULL_HANDLE};
+        VkDeviceMemory hostMem{VK_NULL_HANDLE};
+        VkDeviceAddress hostBda{0};
+        VkBuffer stagingBuf{VK_NULL_HANDLE};
+        void* stagingAlloc{nullptr};
+        void* stagingMapped{nullptr};
+        VkDeviceAddress stagingBda{0};
+        std::uint64_t gpuTimelineVal{0};
+    };
+    std::vector<std::shared_ptr<CyclesOutSlot>> cyclesOutPool{};
     pid_t cyclesWorkerPid{-1};
     int cyclesSockFd{-1};
-    int cyclesOutFd{-1};
-    void* cyclesOutMap{nullptr};
-    std::size_t cyclesOutCap{0};
-    std::unordered_set<std::uint64_t> cyclesSentTextureHashes;
-    std::unordered_set<std::uint64_t> cyclesSentMeshHashes;
+    std::uint32_t cyclesReplyTimeoutMs{120000U};
+
+    void destroyCyclesOutSlot(CyclesOutSlot& s) noexcept {
+        if (device != VK_NULL_HANDLE) {
+            if (s.hostBuf != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device, s.hostBuf, nullptr);
+                s.hostBuf = VK_NULL_HANDLE;
+            }
+            if (s.hostMem != VK_NULL_HANDLE) {
+                vkFreeMemory(device, s.hostMem, nullptr);
+                s.hostMem = VK_NULL_HANDLE;
+            }
+        }
+        s.hostBda = 0;
+        if (allocator != nullptr && s.stagingBuf != VK_NULL_HANDLE) {
+            if (s.stagingMapped != nullptr) {
+                vma_bridge::unmapMemory(allocator, s.stagingAlloc);
+                s.stagingMapped = nullptr;
+            }
+            vma_bridge::destroyBuffer(allocator, s.stagingBuf, s.stagingAlloc);
+            s.stagingBuf = VK_NULL_HANDLE;
+            s.stagingAlloc = nullptr;
+            s.stagingBda = 0;
+        }
+        if (s.map != nullptr && s.map != MAP_FAILED) {
+            ::munmap(s.map, s.cap);
+        }
+        s.map = nullptr;
+        s.cap = 0;
+        if (s.fd >= 0) {
+            ::close(s.fd);
+            s.fd = -1;
+        }
+        s.gpuTimelineVal = 0;
+    }
 
     void shutdownCyclesWorker() noexcept {
-        cyclesSentTextureHashes.clear();
-        cyclesSentMeshHashes.clear();
-        if (cyclesOutMap != nullptr && cyclesOutMap != MAP_FAILED) {
-            ::munmap(cyclesOutMap, cyclesOutCap);
-            cyclesOutMap = nullptr;
-        }
-        cyclesOutCap = 0;
-        if (cyclesOutFd >= 0) {
-            ::close(cyclesOutFd);
-            cyclesOutFd = -1;
-        }
         if (cyclesSockFd >= 0) {
             cycles_ipc::RenderRequestHeader bye{};
             bye.magic = cycles_ipc::kIpcMagic;
+            bye.version = cycles_ipc::kIpcVersion;
             bye.shutdown = 1;
-            static_cast<void>(::send(cyclesSockFd, &bye, sizeof(bye), MSG_NOSIGNAL));
+            static_cast<void>(::send(cyclesSockFd, &bye, sizeof(bye), MSG_NOSIGNAL | MSG_DONTWAIT));
             ::close(cyclesSockFd);
             cyclesSockFd = -1;
         }
         if (cyclesWorkerPid > 0) {
             int st = 0;
-            ::waitpid(cyclesWorkerPid, &st, 0);
+            for (int attempt = 0; attempt < 50; ++attempt) {
+                const auto result = ::waitpid(cyclesWorkerPid, &st, WNOHANG);
+                if (result > 0 || (result < 0 && errno == ECHILD)) {
+                    cyclesWorkerPid = -1;
+                    return;
+                }
+                ::usleep(10000); // 10ms * 50 = 500ms shutdown deadline
+            }
+            static_cast<void>(::kill(cyclesWorkerPid, SIGKILL));
+            while (::waitpid(cyclesWorkerPid, &st, 0) < 0 && errno == EINTR) {}
             cyclesWorkerPid = -1;
         }
     }
@@ -1687,9 +2019,12 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
     void ensureCyclesWorker(const std::string& explicitPath) {
         if (cyclesWorkerPid > 0 && cyclesSockFd >= 0) {
             int st = 0;
-            if (::waitpid(cyclesWorkerPid, &st, WNOHANG) == 0) {
-                return;
-            }
+            pid_t result;
+            do {
+                result = ::waitpid(cyclesWorkerPid, &st, WNOHANG);
+            } while (result < 0 && errno == EINTR);
+            if (result == 0) return;
+            if (result > 0 || (result < 0 && errno == ECHILD)) cyclesWorkerPid = -1;
             shutdownCyclesWorker();
         }
 
@@ -1724,7 +2059,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         }
 
         int sv[2]{-1, -1};
-        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
             throw std::runtime_error("GraphicsHub: socketpair failed for Cycles worker");
         }
 
@@ -1737,8 +2072,10 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         if (pid == 0) {
             ::close(sv[0]);
             if (sv[1] != 3) {
-                ::dup2(sv[1], 3);
+                if (::dup2(sv[1], 3) < 0) ::_exit(127);
                 ::close(sv[1]);
+            } else if (::fcntl(3, F_SETFD, 0) < 0) {
+                ::_exit(127);
             }
             char* const args[] = {const_cast<char*>(workerBin.c_str()), nullptr};
             ::execv(workerBin.c_str(), args);
@@ -1750,28 +2087,235 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         cyclesSockFd = sv[0];
     }
 
-    void ensureCyclesOutMemfd(std::size_t bytes) {
-        if (cyclesOutFd >= 0 && cyclesOutCap >= bytes) {
+    std::uint32_t findVulkanMemoryType(std::uint32_t typeBits, VkMemoryPropertyFlags requiredFlags) const noexcept {
+        VkPhysicalDeviceMemoryProperties memProps{};
+        vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
+        for (std::uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if ((typeBits & (1U << i)) != 0U &&
+                (memProps.memoryTypes[i].propertyFlags & requiredFlags) == requiredFlags) {
+                return i;
+            }
+        }
+        return UINT32_MAX;
+    }
+
+    std::shared_ptr<CyclesOutSlot> acquireCyclesOutSlot(std::size_t bytes) {
+        const std::size_t align = std::max<std::size_t>(4096U, minImportedHostPointerAlignment);
+        const std::size_t alignedBytes = ((bytes + align - 1U) / align) * align;
+        reclaimCompleted(false);
+        std::uint64_t completed = 0;
+        if (device != VK_NULL_HANDLE && timelineSemaphore != VK_NULL_HANDLE) {
+            vkGetSemaphoreCounterValue(device, timelineSemaphore, &completed);
+        }
+        std::shared_ptr<CyclesOutSlot> chosen;
+        for (auto& sp : cyclesOutPool) {
+            if (sp.use_count() == 1 && sp->gpuTimelineVal <= completed && sp->cap >= alignedBytes) {
+                chosen = sp;
+                break;
+            }
+        }
+        if (!chosen) {
+            for (auto& sp : cyclesOutPool) {
+                if (sp && sp.use_count() == 1 && sp->gpuTimelineVal <= completed) {
+                    chosen = sp;
+                    break;
+                }
+            }
+        }
+        if (!chosen) {
+            chosen = std::make_shared<CyclesOutSlot>();
+            cyclesOutPool.push_back(chosen);
+        }
+        // Keep at most two idle mappings; in-flight mappings remain pinned by their submissions.
+        std::size_t idleSlots = 1;
+        std::erase_if(cyclesOutPool, [&](const auto& sp) {
+            if (sp == chosen || sp.use_count() != 1 || sp->gpuTimelineVal > completed || ++idleSlots <= 2) {
+                return false;
+            }
+            destroyCyclesOutSlot(*sp);
+            return true;
+        });
+        ensureCyclesOutSlotMemfd(*chosen, alignedBytes);
+        return chosen;
+    }
+
+    void ensureCyclesOutSlotMemfd(CyclesOutSlot& s, std::size_t bytes) {
+        const std::size_t align = std::max<std::size_t>(4096U, minImportedHostPointerAlignment);
+        const std::size_t alignedBytes = ((bytes + align - 1U) / align) * align;
+        if (s.fd >= 0 && s.cap >= alignedBytes) {
             return;
         }
-        if (cyclesOutMap != nullptr && cyclesOutMap != MAP_FAILED) {
-            ::munmap(cyclesOutMap, cyclesOutCap);
-            cyclesOutMap = nullptr;
-        }
-        if (cyclesOutFd >= 0) {
-            ::close(cyclesOutFd);
-            cyclesOutFd = -1;
-        }
-        cyclesOutFd = ::memfd_create("sc_cycles_out", MFD_CLOEXEC);
-        if (cyclesOutFd < 0 || ::ftruncate(cyclesOutFd, static_cast<off_t>(bytes)) != 0) {
+        destroyCyclesOutSlot(s);
+        s.fd = ::memfd_create("sc_cycles_out", MFD_CLOEXEC);
+        if (s.fd < 0 || ::ftruncate(s.fd, static_cast<off_t>(alignedBytes)) != 0) {
+            destroyCyclesOutSlot(s);
             throw std::runtime_error("GraphicsHub: failed to allocate cycles output memfd");
         }
-        cyclesOutMap = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, cyclesOutFd, 0);
-        if (cyclesOutMap == MAP_FAILED) {
-            cyclesOutMap = nullptr;
+        s.map = ::mmap(nullptr, alignedBytes, PROT_READ | PROT_WRITE, MAP_SHARED, s.fd, 0);
+        if (s.map == MAP_FAILED) {
+            destroyCyclesOutSlot(s);
             throw std::runtime_error("GraphicsHub: failed to mmap cycles output memfd");
         }
-        cyclesOutCap = bytes;
+        s.cap = alignedBytes;
+
+        if (device != VK_NULL_HANDLE && shaderObjectEnabled) {
+            bool importedHost = false;
+            if (externalMemoryHostEnabled && pfnGetMemoryHostPointerPropertiesEXT != nullptr) {
+                VkExternalMemoryBufferCreateInfo extBufInfo{};
+                extBufInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+                extBufInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
+                VkBufferCreateInfo bufInfo{};
+                bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                bufInfo.pNext = &extBufInfo;
+                bufInfo.size = alignedBytes;
+                bufInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+                if (vkCreateBuffer(device, &bufInfo, nullptr, &s.hostBuf) == VK_SUCCESS) {
+                    VkMemoryRequirements memReq{};
+                    vkGetBufferMemoryRequirements(device, s.hostBuf, &memReq);
+
+                    VkMemoryHostPointerPropertiesEXT hostProps{};
+                    hostProps.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+                    if (pfnGetMemoryHostPointerPropertiesEXT(
+                            device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                            s.map, &hostProps) == VK_SUCCESS) {
+                        const std::uint32_t typeIdx = findVulkanMemoryType(
+                            memReq.memoryTypeBits & hostProps.memoryTypeBits,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                        if (typeIdx != UINT32_MAX) {
+                            const std::size_t allocBytes =
+                                ((std::max<std::size_t>(alignedBytes, memReq.size) + align - 1U) / align) * align;
+                            if (allocBytes <= alignedBytes) {
+                                VkImportMemoryHostPointerInfoEXT importInfo{};
+                                importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+                                importInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+                                importInfo.pHostPointer = s.map;
+
+                                VkMemoryAllocateFlagsInfo flagsInfo{};
+                                flagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+                                flagsInfo.pNext = &importInfo;
+                                flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+                                VkMemoryAllocateInfo allocInfo{};
+                                allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                                allocInfo.pNext = &flagsInfo;
+                                allocInfo.allocationSize = allocBytes;
+                                allocInfo.memoryTypeIndex = typeIdx;
+
+                                if (vkAllocateMemory(device, &allocInfo, nullptr, &s.hostMem) == VK_SUCCESS &&
+                                    vkBindBufferMemory(device, s.hostBuf, s.hostMem, 0) == VK_SUCCESS) {
+                                    VkBufferDeviceAddressInfo bdaInfo{};
+                                    bdaInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                                    bdaInfo.buffer = s.hostBuf;
+                                    s.hostBda = vkGetBufferDeviceAddress(device, &bdaInfo);
+                                    importedHost = (s.hostBda != 0);
+                                }
+                            }
+                        }
+                    }
+                    if (!importedHost) {
+                        if (s.hostBuf != VK_NULL_HANDLE) {
+                            vkDestroyBuffer(device, s.hostBuf, nullptr);
+                            s.hostBuf = VK_NULL_HANDLE;
+                        }
+                        if (s.hostMem != VK_NULL_HANDLE) {
+                            vkFreeMemory(device, s.hostMem, nullptr);
+                            s.hostMem = VK_NULL_HANDLE;
+                        }
+                        s.hostBda = 0;
+                    }
+                }
+            }
+            if (!importedHost && allocator != nullptr) {
+                VkBufferCreateInfo bufInfo{};
+                bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                bufInfo.size = alignedBytes;
+                bufInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                if (vma_bridge::createBuffer(
+                        allocator, &bufInfo, true, &s.stagingBuf, &s.stagingAlloc) == VK_SUCCESS) {
+                    if (vma_bridge::mapMemory(allocator, s.stagingAlloc, &s.stagingMapped) == VK_SUCCESS &&
+                        s.stagingMapped != nullptr) {
+                        VkBufferDeviceAddressInfo bdaInfo{};
+                        bdaInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                        bdaInfo.buffer = s.stagingBuf;
+                        s.stagingBda = vkGetBufferDeviceAddress(device, &bdaInfo);
+                    }
+                }
+            }
+        }
+    }
+
+    using CyclesClock = std::chrono::steady_clock;
+
+    CyclesClock::time_point cyclesDeadline() const noexcept {
+        return cyclesReplyTimeoutMs == 0U ? CyclesClock::time_point::max()
+            : CyclesClock::now() + std::chrono::milliseconds(cyclesReplyTimeoutMs);
+    }
+
+    bool waitCyclesSocket(short events, CyclesClock::time_point deadline) {
+        using namespace std::chrono;
+        while (!workerStopRequested.load(std::memory_order_acquire)) {
+            auto remaining = milliseconds(50);
+            if (deadline != CyclesClock::time_point::max()) {
+                remaining = std::min(remaining, ceil<milliseconds>(deadline - CyclesClock::now()));
+                if (remaining <= milliseconds::zero()) {
+                    throw std::runtime_error("GraphicsHub: Cycles worker reply timed out");
+                }
+            }
+            // Check cancellation even when the caller disabled the render timeout.
+            pollfd pfd{cyclesSockFd, events, 0};
+            const int ready = ::poll(&pfd, 1, static_cast<int>(remaining.count()));
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready < 0) return false;
+            if (ready > 0) return (pfd.revents & events) != 0;
+        }
+        throw std::runtime_error("GraphicsHub: Cycles request cancelled");
+    }
+
+    bool sendCyclesIpcRequest(const cycles_ipc::RenderRequestHeader& header, int sceneFdVal, int outFdVal,
+                              CyclesClock::time_point deadline) {
+        struct iovec iov{};
+        iov.iov_base = const_cast<cycles_ipc::RenderRequestHeader*>(&header);
+        iov.iov_len = sizeof(header);
+
+        union {
+            char buf[CMSG_SPACE(sizeof(int) * 2)];
+            struct cmsghdr align;
+        } ctrl{};
+
+        struct msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctrl.buf;
+        msg.msg_controllen = sizeof(ctrl.buf);
+
+        struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int) * 2);
+        int fds[2]{sceneFdVal, outFdVal};
+        std::memcpy(CMSG_DATA(cmsg), fds, sizeof(fds));
+
+        ssize_t sent;
+        do {
+            if (!waitCyclesSocket(POLLOUT, deadline)) return false;
+            sent = ::sendmsg(cyclesSockFd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        } while (sent < 0 && (errno == EINTR || errno == EAGAIN));
+        if (sent <= 0) return false;
+
+        const auto* headerBytes = reinterpret_cast<const std::uint8_t*>(&header);
+        auto offset = static_cast<std::size_t>(sent);
+        while (offset < sizeof(header)) {
+            if (!waitCyclesSocket(POLLOUT, deadline)) return false;
+            sent = ::send(cyclesSockFd, headerBytes + offset, sizeof(header) - offset, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (sent < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (sent <= 0) return false;
+            offset += static_cast<std::size_t>(sent);
+        }
+        return true;
     }
 
     GpuImageHandle dispatchCyclesScene3D(
@@ -1781,88 +2325,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         const stucanvas::art::ArtStore& art,
         const ArtScene3DConfig& config);
 
-    // In-process isolated LuisaRender bridge state (loaded via RTLD_LOCAL)
     std::string configuredCyclesWorkerPath{};
-    std::string configuredLuisaBridgePath{};
-    void* luisaBridgeHandle{nullptr};
-    void* luisaBridgeCtx{nullptr};
-    PFN_stucanvas_luisa_create luisaFnCreate{nullptr};
-    PFN_stucanvas_luisa_destroy luisaFnDestroy{nullptr};
-    PFN_stucanvas_luisa_render luisaFnRender{nullptr};
-    std::vector<std::uint8_t> luisaScratchRgba{};
-    std::unordered_set<std::uint64_t> luisaSentTextureHashes{};
-
-    void shutdownLuisaBridge() noexcept {
-        luisaSentTextureHashes.clear();
-        if (luisaBridgeCtx != nullptr && luisaFnDestroy != nullptr) {
-            luisaFnDestroy(luisaBridgeCtx);
-            luisaBridgeCtx = nullptr;
-        }
-        luisaFnCreate = nullptr;
-        luisaFnDestroy = nullptr;
-        luisaFnRender = nullptr;
-        // Keep luisaBridgeHandle mapped until process exit so LuisaCompute/marl/DXC
-        // atexit/thread_local handlers remain valid during __cxa_finalize.
-    }
-
-    void ensureLuisaBridge() {
-        if (luisaBridgeCtx != nullptr && luisaFnRender != nullptr) {
-            return;
-        }
-        std::string bridgePath = configuredLuisaBridgePath;
-        if (bridgePath.empty()) {
-            std::vector<std::string> candidates;
-            char exeBuf[4096]{};
-            const ssize_t exeLen = ::readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1);
-            if (exeLen > 0) {
-                exeBuf[exeLen] = '\0';
-                const std::filesystem::path exeDir = std::filesystem::path(exeBuf).parent_path();
-                candidates.push_back((exeDir / "libstucanvas_luisa_bridge.so").string());
-                candidates.push_back((exeDir / "../libexec/stucanvas/luisa/libstucanvas_luisa_bridge.so").string());
-            }
-#ifdef STUCANVAS_SOURCE_DIR
-            candidates.push_back(std::string(STUCANVAS_SOURCE_DIR) + "/third_party/LuisaRender/build/bin/libstucanvas_luisa_bridge.so");
-#endif
-            candidates.push_back("third_party/LuisaRender/build/bin/libstucanvas_luisa_bridge.so");
-            candidates.push_back("../third_party/LuisaRender/build/bin/libstucanvas_luisa_bridge.so");
-            candidates.push_back("../../third_party/LuisaRender/build/bin/libstucanvas_luisa_bridge.so");
-            candidates.push_back("./libstucanvas_luisa_bridge.so");
-            candidates.push_back("/opt/stucanvas/libexec/stucanvas/luisa/libstucanvas_luisa_bridge.so");
-            for (const auto& cand : candidates) {
-                if (::access(cand.c_str(), R_OK) == 0) {
-                    bridgePath = cand;
-                    break;
-                }
-            }
-        }
-        if (bridgePath.empty()) {
-            throw std::runtime_error("GraphicsHub: libstucanvas_luisa_bridge.so not found");
-        }
-        luisaBridgeHandle = ::dlopen(bridgePath.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (luisaBridgeHandle == nullptr) {
-            const char* err = ::dlerror();
-            throw std::runtime_error(
-                std::string("GraphicsHub: dlopen(libstucanvas_luisa_bridge.so) failed: ") +
-                (err ? err : "unknown error"));
-        }
-        luisaFnCreate = reinterpret_cast<PFN_stucanvas_luisa_create>(
-            ::dlsym(luisaBridgeHandle, "stucanvas_luisa_create"));
-        luisaFnDestroy = reinterpret_cast<PFN_stucanvas_luisa_destroy>(
-            ::dlsym(luisaBridgeHandle, "stucanvas_luisa_destroy"));
-        luisaFnRender = reinterpret_cast<PFN_stucanvas_luisa_render>(
-            ::dlsym(luisaBridgeHandle, "stucanvas_luisa_render"));
-        if (luisaFnCreate == nullptr || luisaFnDestroy == nullptr || luisaFnRender == nullptr) {
-            shutdownLuisaBridge();
-            throw std::runtime_error("GraphicsHub: missing symbols in libstucanvas_luisa_bridge.so");
-        }
-        const std::size_t slashPos = bridgePath.find_last_of('/');
-        const std::string runtimeDir = (slashPos != std::string::npos) ? bridgePath.substr(0, slashPos) : ".";
-        luisaBridgeCtx = luisaFnCreate(runtimeDir.c_str());
-        if (luisaBridgeCtx == nullptr) {
-            shutdownLuisaBridge();
-            throw std::runtime_error("GraphicsHub: stucanvas_luisa_create failed");
-        }
-    }
 
     static void computeCreaseSplitCornerNormals(
         const double* pPtr,
@@ -1944,20 +2407,29 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         }
     }
 
-    GpuImageHandle dispatchLuisaScene3D(
-        std::uint32_t width,
-        std::uint32_t height,
-        const stucanvas::geometry::GeometryGraph& geometry,
-        const stucanvas::art::ArtStore& art,
-        const ArtScene3DConfig& config);
+    struct SubmittedBatch {
+        std::uint64_t batchId{0};
+        std::uint64_t epoch{0};
+        std::vector<PendingTask> tasks{};
+    };
 
-    std::vector<ImageSlot> images;
+    StuCanvas::utils::PinnedVector<ImageSlot, 1> images;
     std::vector<BufferSlot> buffers;
     std::vector<PresentWindowSlot> presentWindows;
     std::vector<PendingTask> pendingTasks;
     std::vector<RetiredGpuResources> retireQueue;
     std::uint64_t lastSubmittedSignal{0};
-    std::uint64_t currentEpoch{1};
+    std::atomic<std::uint64_t> currentEpoch{1};
+
+    std::deque<SubmittedBatch> batchQueue;
+    std::size_t batchQueueCapacity{1};
+    std::uint64_t nextBatchId{0};
+    std::uint64_t completedBatchId{0};
+    std::mutex batchSyncMutex;
+    std::condition_variable batchSyncCv;
+    std::exception_ptr workerException{};
+    std::atomic<bool> workerStopRequested{false};
+    std::jthread gpuWorkerThread;
 
     explicit Impl(const GraphicsHubConfig& config)
         : enableShaderCache(config.enableShaderBinaryCache) {
@@ -2174,6 +2646,9 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             if (std::strcmp(ext.extensionName, VK_EXT_SHADER_OBJECT_EXTENSION_NAME) == 0) {
                 enabledDevExts.push_back(VK_EXT_SHADER_OBJECT_EXTENSION_NAME);
                 shaderObjectEnabled = true;
+            } else if (std::strcmp(ext.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
+                enabledDevExts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+                externalMemoryHostEnabled = true;
             } else if (sdlInitialized && std::strcmp(ext.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
                 enabledDevExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
                 windowPresentationEnabled = true;
@@ -2303,6 +2778,22 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
                 shaderObjectEnabled = false;
             }
         }
+        if (externalMemoryHostEnabled) {
+            pfnGetMemoryHostPointerPropertiesEXT = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+                vkGetDeviceProcAddr(device, "vkGetMemoryHostPointerPropertiesEXT"));
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT hostProps{};
+            hostProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 props2{};
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &hostProps;
+            vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+            if (hostProps.minImportedHostPointerAlignment > 0U) {
+                minImportedHostPointerAlignment = static_cast<std::size_t>(hostProps.minImportedHostPointerAlignment);
+            }
+            if (pfnGetMemoryHostPointerPropertiesEXT == nullptr) {
+                externalMemoryHostEnabled = false;
+            }
+        }
 
         if (!config.cacheDirectory.empty()) {
             cacheDirStr = config.cacheDirectory;
@@ -2318,11 +2809,12 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             }
         }
         configuredCyclesWorkerPath = config.cyclesWorkerPath;
-        configuredLuisaBridgePath = config.luisaBridgePath;
+        cyclesReplyTimeoutMs = config.cyclesReplyTimeoutMs;
 
         if (shaderObjectEnabled) {
             initBlendPipeline();
             initNv12Pipeline();
+            initCyclesResolvePipeline();
             initScanvasPipelines();
         }
 
@@ -2388,12 +2880,17 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             cleanup();
             throw std::runtime_error("GraphicsHub: GrDirectContexts::MakeVulkan failed");
         }
+
+        batchQueueCapacity = std::max<std::size_t>(1, config.maxFramesInFlight);
+        gpuWorkerThread = std::jthread([this](std::stop_token) {
+            runGpuWorker();
+        });
     }
 
     ~Impl() {
-        shutdownLuisaBridge();
-        shutdownCyclesWorker();
+        stopGpuWorker();
         cleanup();
+        shutdownCyclesWorker();
     }
 
     static constexpr std::uint64_t kMaxIdlePoolBytes = 256ULL * 1024ULL * 1024ULL;
@@ -2471,7 +2968,9 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             if (r.cmd != VK_NULL_HANDLE) {
                 vkFreeCommandBuffers(device, commandPool, 1, &r.cmd);
             }
-            if (r.descSet != VK_NULL_HANDLE) {
+            if (r.ownsDescPool && r.descPool != VK_NULL_HANDLE) {
+                vkDestroyDescriptorPool(device, r.descPool, nullptr);
+            } else if (r.descSet != VK_NULL_HANDLE) {
                 vkFreeDescriptorSets(device, r.descPool != VK_NULL_HANDLE ? r.descPool : blendDescPool, 1, &r.descSet);
             }
             for (VkImageView v : r.views) {
@@ -2505,7 +3004,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
                 continue;
             }
             if (slot.lastSignalVal <= completed &&
-                (forceAll || (currentEpoch >= slot.lastUsedEpoch + 600U))) {
+                (forceAll || (currentEpoch.load(std::memory_order_relaxed) >= slot.lastUsedEpoch + 600U))) {
                 destroyImageSlot(slot);
             } else if (slot.lastSignalVal <= completed) {
                 idlePoolBytes += estimateSlotBytes(slot);
@@ -2536,7 +3035,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
                 continue;
             }
             if (bslot.lastSignalVal <= completed &&
-                (forceAll || (currentEpoch >= bslot.lastUsedEpoch + 64U))) {
+                (forceAll || (currentEpoch.load(std::memory_order_relaxed) >= bslot.lastUsedEpoch + 64U))) {
                 if (allocator != nullptr && bslot.buffer != VK_NULL_HANDLE) {
                     vma_bridge::destroyBuffer(allocator, bslot.buffer, bslot.allocation);
                 }
@@ -2545,8 +3044,86 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         }
     }
 
+    void stopGpuWorker() noexcept {
+        {
+            std::lock_guard lock(batchSyncMutex);
+            workerStopRequested.store(true, std::memory_order_release);
+        }
+        batchSyncCv.notify_all();
+        if (gpuWorkerThread.joinable()) {
+            gpuWorkerThread.join();
+        }
+        batchQueue.clear();
+    }
+
+    void drainGpuWorker() {
+        if (std::this_thread::get_id() == gpuWorkerThread.get_id()) {
+            throw std::logic_error("GraphicsHub: cannot call blocking wait/readback from inside gpuWorkerThread callback");
+        }
+        std::unique_lock<std::mutex> lk(batchSyncMutex);
+        const std::uint64_t targetBatch = nextBatchId;
+        batchSyncCv.wait(lk, [&]() {
+            return completedBatchId >= targetBatch || workerStopRequested.load(std::memory_order_acquire);
+        });
+        if (workerException) {
+            std::exception_ptr err = workerException;
+            workerException = nullptr;
+            std::rethrow_exception(err);
+        }
+    }
+
+    void waitTimelineCounter(std::uint64_t value) {
+        if (value == 0 || timelineSemaphore == VK_NULL_HANDLE) {
+            return;
+        }
+        VkSemaphoreWaitInfo waitInfo{};
+        waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        waitInfo.semaphoreCount = 1;
+        waitInfo.pSemaphores = &timelineSemaphore;
+        waitInfo.pValues = &value;
+        if (vkWaitSemaphores(device, &waitInfo, UINT64_MAX) != VK_SUCCESS) {
+            throw std::runtime_error("GraphicsHub::waitTimeline: vkWaitSemaphores failed");
+        }
+    }
+
+    void runGpuWorker() noexcept {
+        for (;;) {
+            SubmittedBatch batch{};
+            {
+                std::unique_lock lock(batchSyncMutex);
+                batchSyncCv.wait(lock, [&] {
+                    return workerStopRequested.load(std::memory_order_acquire) || !batchQueue.empty();
+                });
+                if (workerStopRequested.load(std::memory_order_acquire)) break;
+                batch = std::move(batchQueue.front());
+                batchQueue.pop_front();
+            }
+            batchSyncCv.notify_all();
+            std::exception_ptr err;
+            try {
+                executeBatch(batch);
+            } catch (...) {
+                err = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lk(batchSyncMutex);
+                if (err && !workerException) {
+                    workerException = err;
+                }
+                completedBatchId = std::max(completedBatchId, batch.batchId);
+            }
+            batchSyncCv.notify_all();
+        }
+        // Filament requires Engine::shutdown() on the exact thread that called Engine::create().
+        filamentCtx.reset();
+    }
+
+    void executeBatch(SubmittedBatch& batch);
+
     void cleanup() noexcept {
+        stopGpuWorker();
         pendingTasks.clear();
+        if (ffmpegCtx) ffmpegCtx->drainAndStopWorkers();
         filamentCtx.reset();
         if (device != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(device);
@@ -2567,6 +3144,12 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         }
         presentWindows.clear();
         reclaimCompleted(true);
+        for (auto& sp : cyclesOutPool) {
+            if (sp) {
+                destroyCyclesOutSlot(*sp);
+            }
+        }
+        cyclesOutPool.clear();
         if (grContext) {
             grContext->flushAndSubmit(GrSyncCpu::kYes);
             grContext->releaseResourcesAndAbandonContext();
@@ -2601,6 +3184,18 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         if (nv12Shader != VK_NULL_HANDLE && pfnDestroyShader != nullptr && device != VK_NULL_HANDLE) {
             pfnDestroyShader(device, nv12Shader, nullptr);
             nv12Shader = VK_NULL_HANDLE;
+        }
+        if (cyclesResolveShader != VK_NULL_HANDLE && pfnDestroyShader != nullptr && device != VK_NULL_HANDLE) {
+            pfnDestroyShader(device, cyclesResolveShader, nullptr);
+            cyclesResolveShader = VK_NULL_HANDLE;
+        }
+        if (cyclesResolvePipeLayout != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device, cyclesResolvePipeLayout, nullptr);
+            cyclesResolvePipeLayout = VK_NULL_HANDLE;
+        }
+        if (cyclesResolveDescLayout != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device, cyclesResolveDescLayout, nullptr);
+            cyclesResolveDescLayout = VK_NULL_HANDLE;
         }
         auto destroyScShader = [&](VkShaderEXT& sh) {
             if (sh != VK_NULL_HANDLE && pfnDestroyShader != nullptr && device != VK_NULL_HANDLE) {
@@ -2641,6 +3236,12 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             pfnDestroyShader(device, blendShader, nullptr);
             blendShader = VK_NULL_HANDLE;
         }
+        for (auto& [_, cs] : customBlendShaderCache) {
+            if (cs != VK_NULL_HANDLE && pfnDestroyShader != nullptr && device != VK_NULL_HANDLE) {
+                pfnDestroyShader(device, cs, nullptr);
+            }
+        }
+        customBlendShaderCache.clear();
         if (blendDescPool != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
             vkDestroyDescriptorPool(device, blendDescPool, nullptr);
             blendDescPool = VK_NULL_HANDLE;
@@ -2726,7 +3327,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         VkPushConstantRange pcRange{};
         pcRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         pcRange.offset = 0;
-        pcRange.size = 24; // uint64_t layersAddr + 4x uint32_t
+        pcRange.size = 48; // 2x uint64_t BDA + 4x uint32_t + uint32_t + 2x float + pad
 
         VkPipelineLayoutCreateInfo plInfo{};
         plInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -2819,6 +3420,43 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             "GraphicsHub: vkCreateShadersEXT (nv12 SPIR-V) failed");
     }
 
+    void initCyclesResolvePipeline() {
+        VkDescriptorSetLayoutBinding binding{};
+        binding.binding = 0;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+        VkDescriptorSetLayoutCreateInfo dslInfo{};
+        dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslInfo.bindingCount = 1;
+        dslInfo.pBindings = &binding;
+        if (vkCreateDescriptorSetLayout(device, &dslInfo, nullptr, &cyclesResolveDescLayout) != VK_SUCCESS) {
+            throw std::runtime_error("GraphicsHub: vkCreateDescriptorSetLayout(cycles_resolve) failed");
+        }
+
+        VkPushConstantRange pcRange{};
+        pcRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcRange.offset = 0;
+        pcRange.size = 24; // VkDeviceAddress srcPixels (8) + width, height, flipY, pad0 (16)
+
+        VkPipelineLayoutCreateInfo plInfo{};
+        plInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plInfo.setLayoutCount = 1;
+        plInfo.pSetLayouts = &cyclesResolveDescLayout;
+        plInfo.pushConstantRangeCount = 1;
+        plInfo.pPushConstantRanges = &pcRange;
+        if (vkCreatePipelineLayout(device, &plInfo, nullptr, &cyclesResolvePipeLayout) != VK_SUCCESS) {
+            throw std::runtime_error("GraphicsHub: vkCreatePipelineLayout(cycles_resolve) failed");
+        }
+
+        cyclesResolveShader = createOrLoadComputeShader(
+            "cycles_resolve",
+            kCyclesResolveSpirv, sizeof(kCyclesResolveSpirv),
+            cyclesResolveDescLayout, pcRange,
+            "GraphicsHub: vkCreateShadersEXT (cycles_resolve SPIR-V) failed");
+    }
+
     void initScanvasPipelines() {
         if (!shaderObjectEnabled || pfnCreateShaders == nullptr || device == VK_NULL_HANDLE) {
             return;
@@ -2874,6 +3512,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
     }
 
     ImageSlot& getImageSlot(const GpuImageHandle& handle) {
+        std::lock_guard<std::mutex> lock(poolMutex);
         if (handle.slot == 0 || handle.slot > images.size() || !handle.owner) {
             throw std::runtime_error("GraphicsHub: invalid or reclaimed GpuImageHandle");
         }
@@ -2893,8 +3532,6 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         const std::uint8_t normalizedMsaa =
             (msaaSamples >= 8) ? 8 : ((msaaSamples >= 4) ? 4 : ((msaaSamples >= 2) ? 2 : 1));
 
-        reclaimCompleted(false);
-
         std::uint64_t completed = 0;
         if (timelineSemaphore != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
             vkGetSemaphoreCounterValue(device, timelineSemaphore, &completed);
@@ -2912,6 +3549,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
                     slot.pendingWrite = true;
                     slot.lastUsedEpoch = currentEpoch;
                     slot.generation = std::max<std::uint32_t>(1U, slot.generation + 1U);
+                    slot.rawLinearRgba32f.clear();
                     return makeImageHandle(i, slot.generation);
                 }
             }
@@ -3222,7 +3860,10 @@ bool GraphicsHub::hardwareVideoEncodeActive() const noexcept {
            impl_->shaderObjectEnabled && impl_->nv12Shader != VK_NULL_HANDLE;
 }
 
-VideoEncoderHandle GraphicsHub::createVideoEncoder(const VideoEncodeConfig& config) {
+GraphicsHub::GraphicsHub(std::shared_ptr<Impl> existingImpl) noexcept
+    : impl_(std::move(existingImpl)) {}
+
+VideoEncoder GraphicsHub::createVideoEncoder(const VideoEncodeConfig& config) {
     if (!hardwareVideoEncodeActive()) {
         throw std::runtime_error("GraphicsHub::createVideoEncoder: Vulkan Video hardware encode not active");
     }
@@ -3235,14 +3876,43 @@ VideoEncoderHandle GraphicsHub::createVideoEncoder(const VideoEncodeConfig& conf
     vc.gopSize = config.gopSize;
     vc.codec = static_cast<ffmpeg_bridge::VideoCodecKind>(config.codec);
     const std::uint32_t sid = impl_->ffmpegCtx->createSession(vc);
-    return VideoEncoderHandle{sid};
+    VideoEncoder enc{};
+    enc.sessionId_ = sid;
+    std::weak_ptr<Impl> weakImpl = impl_;
+    enc.lifetime_ = std::shared_ptr<void>(reinterpret_cast<void*>(1), [weakImpl, sid](void*) noexcept {
+        try {
+            if (auto locked = weakImpl.lock()) {
+                if (locked->ffmpegCtx && sid != 0) {
+                    if (!locked->pendingTasks.empty()) {
+                        GraphicsHub tempHub(locked);
+                        tempHub.submitAndReclaim();
+                    }
+                    locked->drainGpuWorker();
+                    locked->waitTimelineCounter(locked->lastSubmittedSignal);
+                    locked->reclaimCompleted(false);
+                    locked->ffmpegCtx->finishSession(sid);
+                }
+            }
+        } catch (...) {
+            // Never let exceptions escape a shared_ptr deleter.
+        }
+    });
+    return enc;
+}
+
+void GraphicsHub::cmdEncodeVideoFrame(const VideoEncoder& encoder, GpuImageHandle frameImage, std::int64_t pts) {
+    if (!encoder.valid()) {
+        throw std::runtime_error("GraphicsHub::cmdEncodeVideoFrame: invalid VideoEncoder");
+    }
+    encodeVideoFrame(VideoEncoderHandle{encoder.sessionId()}, frameImage, pts);
 }
 
 void GraphicsHub::encodeVideoFrame(VideoEncoderHandle encoder, GpuImageHandle frameImage, std::int64_t pts) {
     if (!hardwareVideoEncodeActive() || encoder.sessionId == 0) {
         throw std::runtime_error("GraphicsHub::encodeVideoFrame: invalid encoder or hardware encode inactive");
     }
-    static_cast<void>(impl_->getImageSlot(frameImage));
+    const auto& source = impl_->getImageSlot(frameImage);
+    impl_->ffmpegCtx->validateFrameSize(encoder.sessionId, source.width, source.height);
 
     const std::uint64_t signalVal = impl_->nextTimelineVal.fetch_add(1, std::memory_order_relaxed) + 1;
 
@@ -3260,9 +3930,11 @@ void GraphicsHub::finishVideoEncoder(VideoEncoderHandle encoder) {
         return;
     }
     if (!impl_->pendingTasks.empty()) {
-        static_cast<void>(submitAndReclaim());
+        submitAndReclaim();
     }
-    waitIdle();
+    impl_->drainGpuWorker();
+    waitTimeline(impl_->lastSubmittedSignal);
+    impl_->reclaimCompleted(false);
     impl_->ffmpegCtx->finishSession(encoder.sessionId);
 }
 
@@ -3356,8 +4028,9 @@ void GraphicsHub::destroyPresentWindow(PresentWindowHandle window) {
         return;
     }
     if (!impl_->pendingTasks.empty()) {
-        static_cast<void>(submitAndReclaim());
+        submitAndReclaim();
     }
+    impl_->drainGpuWorker();
     if (impl_->device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(impl_->device);
     }
@@ -3395,21 +4068,30 @@ std::vector<WindowEvent> GraphicsHub::pollWindowEvents() {
         return 0;
     };
 
+    if (impl_->imguiInitialized) {
+        impl_->drainGpuWorker();
+    }
     SDL_Event ev{};
     while (SDL_PollEvent(&ev)) {
         if (impl_->imguiInitialized) {
             ImGui_ImplSDL3_ProcessEvent(&ev);
         }
         if (ev.type == SDL_EVENT_QUIT) {
+            std::vector<std::uint32_t> toDestroy;
             for (std::size_t i = 0; i < impl_->presentWindows.size(); ++i) {
                 auto& ws = impl_->presentWindows[i];
                 if (ws.alive && !ws.closedByUser) {
                     ws.closedByUser = true;
+                    const std::uint32_t wid = static_cast<std::uint32_t>(i + 1U);
                     WindowEvent we{};
-                    we.window = PresentWindowHandle{static_cast<std::uint32_t>(i + 1U)};
+                    we.window = PresentWindowHandle{wid};
                     we.closed = true;
                     out.push_back(we);
+                    toDestroy.push_back(wid);
                 }
+            }
+            for (const std::uint32_t wid : toDestroy) {
+                destroyPresentWindow(PresentWindowHandle{wid});
             }
         } else if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             const std::uint32_t wid = findBySdlId(ev.window.windowID);
@@ -3420,6 +4102,7 @@ std::vector<WindowEvent> GraphicsHub::pollWindowEvents() {
                 we.window = PresentWindowHandle{wid};
                 we.closed = true;
                 out.push_back(we);
+                destroyPresentWindow(PresentWindowHandle{wid});
             }
         } else if (ev.type == SDL_EVENT_WINDOW_RESIZED ||
                    ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
@@ -3542,11 +4225,11 @@ GpuImageHandle GraphicsHub::drawVector3D(
         for (const auto& item : config.items) {
             evalTargets.push_back(item.geometryNodeId);
         }
-        geometry.evaluate(evalTargets);
+        stucanvas::geometry::DagEvaluationAccess::evaluateTargets(geometry, evalTargets);
     }
 
     const auto& assets = geometry.assets();
-    auto xformPt = [](const Mat4d& m, double x, double y, double z) -> std::array<double, 3> {
+    auto xformPt = [](const Mat4dColMajor& m, double x, double y, double z) -> std::array<double, 3> {
         return {
             m.cols[0] * x + m.cols[4] * y + m.cols[8] * z + m.cols[12],
             m.cols[1] * x + m.cols[5] * y + m.cols[9] * z + m.cols[13],
@@ -3561,7 +4244,7 @@ GpuImageHandle GraphicsHub::drawVector3D(
     struct ResolvedItem {
         stucanvas::geometry::AssetKind kind;
         stucanvas::geometry::AssetId assetId;
-        Mat4d model;
+        Mat4dColMajor model;
         stucanvas::art::VectorArtNode art;
         bool isCustom{false};
         stucanvas::art::CustomShaderArtNode customArt{};
@@ -3577,16 +4260,12 @@ GpuImageHandle GraphicsHub::drawVector3D(
         }
         const auto kind = gnode.outputTag;
         using AK = stucanvas::geometry::AssetKind;
-        if ((vArtId & stucanvas::art::kCustomShaderArtIdTag) != 0U) {
-            const auto* cArt = art.findCustomShaderArt(vArtId);
-            if (cArt == nullptr) {
-                throw std::invalid_argument("GraphicsHub::drawVector3D: invalid CustomShaderArtNode id");
-            }
+        if (const auto* cArt = art.findCustomShaderArt(vArtId); cArt != nullptr) {
             if (kind != AK::Triangle2d && kind != AK::Triangle3d && kind != AK::Mesh3d) {
                 throw std::invalid_argument(
                     "GraphicsHub::drawVector3D: CustomShaderArtNode requires Triangle2d/Triangle3d/Mesh3d (discretize surface/B-Rep first)");
             }
-            resolved.push_back(ResolvedItem{kind, gnode.output, item.modelMatrix, {}, true, *cArt});
+            resolved.push_back(ResolvedItem{kind, gnode.output, item.modelMatrixColMajor, {}, true, *cArt});
         } else {
             const auto* vArt = art.findVectorArt(vArtId);
             if (vArt == nullptr) {
@@ -3602,7 +4281,7 @@ GpuImageHandle GraphicsHub::drawVector3D(
                 throw std::invalid_argument(
                     "GraphicsHub::drawVector3D: non-discrete geometry node rejected; use createDiscretizeCurve3 or createDiscretizeSurface3");
             }
-            resolved.push_back(ResolvedItem{kind, gnode.output, item.modelMatrix, *vArt, false, {}});
+            resolved.push_back(ResolvedItem{kind, gnode.output, item.modelMatrixColMajor, *vArt, false, {}});
         }
 
         auto accum = [&](const std::array<double, 3>& p) {
@@ -3611,47 +4290,47 @@ GpuImageHandle GraphicsHub::drawVector3D(
         };
         if (kind == AK::Point2d) {
             const auto p = assets.point2(gnode.output);
-            accum(xformPt(item.modelMatrix, p.x, p.y, 0.0));
+            accum(xformPt(item.modelMatrixColMajor, p.x, p.y, 0.0));
         } else if (kind == AK::Point3d) {
             const auto p = assets.point3(gnode.output);
-            accum(xformPt(item.modelMatrix, p.x, p.y, p.z));
+            accum(xformPt(item.modelMatrixColMajor, p.x, p.y, p.z));
         } else if (kind == AK::Segment2d) {
             const auto s = assets.segment2(gnode.output);
-            accum(xformPt(item.modelMatrix, s.a.x, s.a.y, 0.0));
-            accum(xformPt(item.modelMatrix, s.b.x, s.b.y, 0.0));
+            accum(xformPt(item.modelMatrixColMajor, s.a.x, s.a.y, 0.0));
+            accum(xformPt(item.modelMatrixColMajor, s.b.x, s.b.y, 0.0));
         } else if (kind == AK::Segment3d) {
             const auto s = assets.segment3(gnode.output);
-            accum(xformPt(item.modelMatrix, s.a.x, s.a.y, s.a.z));
-            accum(xformPt(item.modelMatrix, s.b.x, s.b.y, s.b.z));
+            accum(xformPt(item.modelMatrixColMajor, s.a.x, s.a.y, s.a.z));
+            accum(xformPt(item.modelMatrixColMajor, s.b.x, s.b.y, s.b.z));
         } else if (kind == AK::LineSegments2d) {
             const auto& ls = assets.lineSegments2(gnode.output);
             const auto* segs = assets.lineSegments2Data(ls);
             if (ls.count > 0 && segs != nullptr) {
-                accum(xformPt(item.modelMatrix, segs[0].a.x, segs[0].a.y, 0.0));
+                accum(xformPt(item.modelMatrixColMajor, segs[0].a.x, segs[0].a.y, 0.0));
             }
         } else if (kind == AK::Polyline3d) {
             const auto& pl = assets.polyline3(gnode.output);
             const auto* pts = assets.polyline3Points(pl);
             if (pl.count > 0 && pts != nullptr) {
-                accum(xformPt(item.modelMatrix, pts[0].x, pts[0].y, pts[0].z));
+                accum(xformPt(item.modelMatrixColMajor, pts[0].x, pts[0].y, pts[0].z));
             }
         } else if (kind == AK::PointCloud2d) {
             const auto& cl = assets.pointCloud2(gnode.output);
             const auto* pts = assets.pointCloud2Points(cl);
             if (cl.count > 0 && pts != nullptr) {
-                accum(xformPt(item.modelMatrix, pts[0].x, pts[0].y, 0.0));
+                accum(xformPt(item.modelMatrixColMajor, pts[0].x, pts[0].y, 0.0));
             }
         } else if (kind == AK::PointCloud3d) {
             const auto& cl = assets.pointCloud3(gnode.output);
             const auto* pts = assets.pointCloud3Points(cl);
             if (cl.count > 0 && pts != nullptr) {
-                accum(xformPt(item.modelMatrix, pts[0].x, pts[0].y, pts[0].z));
+                accum(xformPt(item.modelMatrixColMajor, pts[0].x, pts[0].y, pts[0].z));
             }
         } else if (kind == AK::Mesh3d) {
             const auto& m = assets.mesh3(gnode.output);
             const double* pPtr = assets.mesh3Positions(m);
             if (m.positionCount > 0 && pPtr != nullptr) {
-                accum(xformPt(item.modelMatrix, pPtr[0], pPtr[1], pPtr[2]));
+                accum(xformPt(item.modelMatrixColMajor, pPtr[0], pPtr[1], pPtr[2]));
             }
         }
     }
@@ -3661,11 +4340,11 @@ GpuImageHandle GraphicsHub::drawVector3D(
     const double cz = sampleCount > 0 ? (sumZ / static_cast<double>(sampleCount)) : 0.0;
 
     // Normalize VP matrix by T(+C) in f64 before casting to f32: vpNorm = vp * T(cx, cy, cz)
-    const Mat4d& vp = config.viewProjectionMatrix;
-    Mat4d vpNorm = vp;
-    for (int row = 0; row < 4; ++row) {
-        vpNorm.cols[12 + row] = vp.cols[0 + row] * cx + vp.cols[4 + row] * cy +
-                                vp.cols[8 + row] * cz + vp.cols[12 + row];
+    const Mat4dColMajor& vp = config.viewProjectionMatrixColMajor;
+    Mat4dColMajor vpNorm = vp;
+    for (std::size_t row = 0; row < 4U; ++row) {
+        vpNorm.cols[12U + row] = vp.cols[0U + row] * cx + vp.cols[4U + row] * cy +
+                                 vp.cols[8U + row] * cz + vp.cols[12U + row];
     }
 
     const GpuImageHandle target = impl_->acquirePooledImage(width, height, 1);
@@ -3911,11 +4590,21 @@ GpuImageHandle GraphicsHub::drawVector3D(
                     Impl::computeCreaseSplitCornerNormals(
                         pPtr, m.positionCount, iPtr, m.triangleCount, cornerNormals);
 
-                    // Transform normal by model upper-3x3 (handles uniform/rigid rotation cleanly)
+                    // Transform normal by cofactor (inverse-transpose) of model upper-3x3 to preserve non-uniform scale normals
+                    const double* mCols = r.model.cols.data();
+                    const double c00 = mCols[5] * mCols[10] - mCols[6] * mCols[9];
+                    const double c01 = mCols[6] * mCols[8]  - mCols[4] * mCols[10];
+                    const double c02 = mCols[4] * mCols[9]  - mCols[5] * mCols[8];
+                    const double c10 = mCols[2] * mCols[9]  - mCols[1] * mCols[10];
+                    const double c11 = mCols[0] * mCols[10] - mCols[2] * mCols[8];
+                    const double c12 = mCols[1] * mCols[8]  - mCols[0] * mCols[9];
+                    const double c20 = mCols[1] * mCols[6]  - mCols[2] * mCols[5];
+                    const double c21 = mCols[2] * mCols[4]  - mCols[0] * mCols[6];
+                    const double c22 = mCols[0] * mCols[5]  - mCols[1] * mCols[4];
                     auto xformNormal = [&](float nx, float ny, float nz) -> std::array<float, 3> {
-                        const double tx = r.model.cols[0] * nx + r.model.cols[4] * ny + r.model.cols[8] * nz;
-                        const double ty = r.model.cols[1] * nx + r.model.cols[5] * ny + r.model.cols[9] * nz;
-                        const double tz = r.model.cols[2] * nx + r.model.cols[6] * ny + r.model.cols[10] * nz;
+                        const double tx = c00 * nx + c10 * ny + c20 * nz;
+                        const double ty = c01 * nx + c11 * ny + c21 * nz;
+                        const double tz = c02 * nx + c12 * ny + c22 * nz;
                         const double len = std::sqrt(tx * tx + ty * ty + tz * tz);
                         if (len > 1e-12) {
                             return {static_cast<float>(tx / len), static_cast<float>(ty / len), static_cast<float>(tz / len)};
@@ -3967,8 +4656,7 @@ GpuImageHandle GraphicsHub::drawVector3D(
             bool merged = false;
             if (batch.kind == BK::Mesh) {
                 for (auto& prev : vpOut.batches) {
-                    if (prev.kind == BK::Mesh &&
-                        std::memcmp(&prev.art, &batch.art, sizeof(stucanvas::art::VectorArtNode)) == 0) {
+                    if (prev.kind == BK::Mesh && prev.art == batch.art) {
                         const std::uint32_t vOffset = static_cast<std::uint32_t>(prev.data.size() / 12U);
                         prev.data.insert(prev.data.end(), batch.data.begin(), batch.data.end());
                         prev.indices.reserve(prev.indices.size() + batch.indices.size());
@@ -3997,19 +4685,44 @@ GpuImageHandle GraphicsHub::drawVector3D(
     const stucanvas::geometry::GeometryGraph& geometry,
     const stucanvas::art::ArtStore& art,
     std::uint32_t geometryNodeId,
-    const Mat4d& viewProjectionMatrix,
-    const Mat4d& modelMatrix,
+    const Mat4dColMajor& viewProjectionMatrixColMajor,
+    const Mat4dColMajor& modelMatrixColMajor,
     std::uint32_t overrideVectorArtId,
     std::array<float, 4> clearColor) {
     VectorScene3DConfig cfg{};
-    cfg.viewProjectionMatrix = viewProjectionMatrix;
+    cfg.viewProjectionMatrixColMajor = viewProjectionMatrixColMajor;
     cfg.clearColor = clearColor;
     cfg.items.push_back(VectorScene3DItem{
         .geometryNodeId = geometryNodeId,
-        .modelMatrix = modelMatrix,
+        .modelMatrixColMajor = modelMatrixColMajor,
         .overrideVectorArtId = overrideVectorArtId,
     });
     return drawVector3D(width, height, geometry, art, cfg);
+}
+
+GpuImageHandle GraphicsHub::cmdDraw(const DrawRequest& request) {
+    if (request.items.empty() && request.imguiCallback) {
+        return drawImGui(request.imguiWindow, request.width, request.height, request.imguiCallback);
+    }
+    const GpuImageHandle sceneImg = draw(request);
+    if (request.imguiCallback) {
+        const GpuImageHandle uiOverlay = drawImGui(request.imguiWindow, request.width, request.height, request.imguiCallback);
+        return blendImages(sceneImg, {{.image = uiOverlay}});
+    }
+    return sceneImg;
+}
+
+GpuImageHandle GraphicsHub::cmdBlendImages(GpuImageHandle background,
+                                           const std::vector<BlendLayer>& layers,
+                                           std::uint32_t width,
+                                           std::uint32_t height,
+                                           std::uint8_t msaaSamples,
+                                           const BlendCustomShader* customShader) {
+    return blendImages(background, layers, width, height, msaaSamples, customShader);
+}
+
+void GraphicsHub::cmdPresentImage(PresentWindowHandle window, GpuImageHandle image) {
+    presentImage(window, image);
 }
 
 GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
@@ -4017,7 +4730,7 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
         throw std::runtime_error("GraphicsHub::draw: null hub");
     }
 
-    auto buildVpFromCamera = [&](const Camera3DConfig& cam) -> Mat4d {
+    auto buildVpFromCamera = [&](const Camera3DConfig& cam) -> Mat4dColMajor {
         double fx = cam.target.x - cam.eye.x;
         double fy = cam.target.y - cam.eye.y;
         double fz = cam.target.z - cam.eye.z;
@@ -4040,24 +4753,29 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
         const double uy = rz * fx - rx * fz;
         const double uz = rx * fy - ry * fx;
 
-        Mat4d view = Mat4d::identity();
-        view.cols[0] = rx;  view.cols[4] = ry;  view.cols[8]  = rz;  view.cols[12] = -(rx * cam.eye.x + ry * cam.eye.y + rz * cam.eye.z);
-        view.cols[1] = ux;  view.cols[5] = uy;  view.cols[9]  = uz;  view.cols[13] = -(ux * cam.eye.x + uy * cam.eye.y + uz * cam.eye.z);
-        view.cols[2] = -fx; view.cols[6] = -fy; view.cols[10] = -fz; view.cols[14] = (fx * cam.eye.x + fy * cam.eye.y + fz * cam.eye.z);
+        Mat4dColMajor view{.cols = {
+            rx,  ux,  -fx, 0.0,
+            ry,  uy,  -fy, 0.0,
+            rz,  uz,  -fz, 0.0,
+            -(rx * cam.eye.x + ry * cam.eye.y + rz * cam.eye.z),
+            -(ux * cam.eye.x + uy * cam.eye.y + uz * cam.eye.z),
+            (fx * cam.eye.x + fy * cam.eye.y + fz * cam.eye.z),
+            1.0
+        }};
 
         const double aspect = static_cast<double>(std::max(1U, request.width)) /
                               static_cast<double>(std::max(1U, request.height));
         const double f = 1.0 / std::tan((cam.fovDegrees * 0.5) * (3.14159265358979323846 / 180.0));
         const double n = std::max(1e-4, static_cast<double>(cam.nearPlane));
         const double farP = std::max(n + 1.0, static_cast<double>(cam.farPlane));
-        Mat4d proj{};
-        proj.cols[0] = f / aspect;
-        proj.cols[5] = -f;
-        proj.cols[10] = farP / (n - farP);
-        proj.cols[11] = -1.0;
-        proj.cols[14] = (n * farP) / (n - farP);
+        Mat4dColMajor proj{.cols = {
+            f / aspect, 0.0, 0.0,                  0.0,
+            0.0,        -f,  0.0,                  0.0,
+            0.0,        0.0, farP / (n - farP),   -1.0,
+            0.0,        0.0, (n * farP) / (n - farP), 0.0
+        }};
 
-        Mat4d vp{};
+        Mat4dColMajor vp{};
         for (int col = 0; col < 4; ++col) {
             for (int row = 0; row < 4; ++row) {
                 double s = 0.0;
@@ -4071,229 +4789,195 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
         return vp;
     };
 
-    // First-level dispatch: Inline SvgX vs Out-of-line Geometry3D
-    return std::visit(
-        [&](const auto& d) -> GpuImageHandle {
-            using T = std::decay_t<decltype(d)>;
-            if constexpr (std::is_same_v<T, DrawSvgXDesc>) {
-                return renderSvgX(request.width, request.height, d.doc, d.msaaSamples, d.perspectiveMatrix);
-            } else {
-                if (d.geometry == nullptr || d.art == nullptr) {
-                    throw std::invalid_argument("GraphicsHub::draw(DrawGeometryDesc): geometry and art must be non-null");
-                }
+    if (request.dag == nullptr) {
+        throw std::invalid_argument("GraphicsHub::draw: dag must be non-null");
+    }
+    if (request.items.empty()) {
+        throw std::invalid_argument("GraphicsHub::draw: items must not be empty");
+    }
 
-                std::vector<GeometryRenderItem> filamentItems;
-                std::vector<GeometryRenderItem> cyclesItems;
-                std::vector<GeometryRenderItem> luisaItems;
-                std::vector<GeometryRenderItem> volumeItems;
-                std::vector<VectorScene3DItem> vectorItems;
+    const auto& dag = *request.dag;
+    {
+        std::vector<std::uint32_t> evalTargets;
+        evalTargets.reserve(request.items.size());
+        for (const auto& item : request.items) {
+            evalTargets.push_back(item.nodeId);
+        }
+        stucanvas::geometry::DagEvaluationAccess::evaluateTargets(dag, evalTargets);
+    }
 
-                for (const auto& item : d.items) {
-                    const auto& gnode = d.geometry->node(item.geometryNodeId);
-                    RenderPayloadFormat fmt = item.formatHint;
-                    if (fmt == RenderPayloadFormat::Auto) {
-                        switch (gnode.outputTag) {
-                            case stucanvas::geometry::AssetKind::Volume3d: fmt = RenderPayloadFormat::Volume3d; break;
-                            case stucanvas::geometry::AssetKind::Brep3d: fmt = RenderPayloadFormat::Brep3d; break;
-                            case stucanvas::geometry::AssetKind::PointCloud3d: fmt = RenderPayloadFormat::PointCloud3d; break;
-                            case stucanvas::geometry::AssetKind::Polyline3d: fmt = RenderPayloadFormat::Polyline3d; break;
-                            default: fmt = RenderPayloadFormat::Mesh3d; break;
-                        }
-                    }
+    enum class TargetEngine : std::uint8_t { Unset, SvgX, Cycles, Filament, SCanvasVector };
+    TargetEngine chosenEngine = TargetEngine::Unset;
+    auto bindEngine = [&](TargetEngine eng) {
+        if (chosenEngine == TargetEngine::Unset) {
+            chosenEngine = eng;
+        } else if (chosenEngine != eng) {
+            throw std::invalid_argument(
+                "GraphicsHub::draw: all items in a single draw() call must target the same render engine");
+        }
+    };
 
-                    std::uint32_t artId = item.overrideArtId;
-                    if (artId == 0) {
-                        artId = (gnode.customShaderArtId != 0)
-                            ? gnode.customShaderArtId
-                            : ((gnode.vectorArtId != 0)
-                                ? gnode.vectorArtId
-                                : (gnode.artMaterialId != 0 ? gnode.artMaterialId : d.art->boundMaterialForGeometry(item.geometryNodeId)));
-                    }
+    std::vector<GeometryRenderItem> pbrItems;
+    std::vector<VectorScene3DItem> vectorItems;
+    std::vector<std::size_t> svgxIndices;
 
-                    const auto artOpt = d.art->findArt(artId);
-                    if (fmt == RenderPayloadFormat::Volume3d) {
-                        volumeItems.push_back(GeometryRenderItem{
-                            .geometryNodeId = item.geometryNodeId,
-                            .modelMatrix = item.modelMatrix,
-                            .overrideMaterialId = artId,
-                            .formatHint = fmt,
-                            .castShadows = item.castShadows,
-                            .receiveShadows = item.receiveShadows,
-                            .customUvs = item.customUvs,
-                        });
-                        continue;
-                    }
-                    if (!artOpt.has_value()) {
-                        // Default fallback when artId == 0: follow d.pbrBackend
-                        auto& targetBucket = (d.pbrBackend == Scene3DBackend::Cycles)
-                            ? cyclesItems
-                            : ((d.pbrBackend == Scene3DBackend::LuisaRender) ? luisaItems : filamentItems);
-                        targetBucket.push_back(GeometryRenderItem{
-                            .geometryNodeId = item.geometryNodeId,
-                            .modelMatrix = item.modelMatrix,
-                            .overrideMaterialId = artId,
-                            .formatHint = fmt,
-                            .castShadows = item.castShadows,
-                            .receiveShadows = item.receiveShadows,
-                            .customUvs = item.customUvs,
-                        });
-                        continue;
-                    }
+    for (std::size_t idx = 0; idx < request.items.size(); ++idx) {
+        const auto& item = request.items[idx];
+        const auto& gnode = dag.node(item.nodeId);
 
-                    // Format + ArtPayload dispatch:
-                    //   Volume3d / VolumeMaterialNode -> Cycles or LuisaRender (deferred below)
-                    //   FilamentMaterialNode          -> Filament PBR
-                    //   CyclesMaterialNode            -> Cycles Path Tracing
-                    //   LuisaMaterialNode             -> LuisaRender Vulkan Path Tracing
-                    //   VectorArtNode / CustomShaderArtNode -> SCanvas
-                    std::visit(
-                        [&](const auto& artVal) {
-                            using A = std::decay_t<decltype(artVal)>;
-                            if constexpr (std::is_same_v<A, stucanvas::art::VectorArtNode> ||
-                                          std::is_same_v<A, stucanvas::art::CustomShaderArtNode>) {
-                                vectorItems.push_back(VectorScene3DItem{
-                                    .geometryNodeId = item.geometryNodeId,
-                                    .modelMatrix = item.modelMatrix,
-                                    .overrideVectorArtId = artId,
-                                });
-                            } else if constexpr (std::is_same_v<A, stucanvas::art::VolumeMaterialNode>) {
-                                volumeItems.push_back(GeometryRenderItem{
-                                    .geometryNodeId = item.geometryNodeId,
-                                    .modelMatrix = item.modelMatrix,
-                                    .overrideMaterialId = artId,
-                                    .formatHint = fmt,
-                                    .castShadows = item.castShadows,
-                                    .receiveShadows = item.receiveShadows,
-                                    .customUvs = item.customUvs,
-                                });
-                            } else if constexpr (std::is_same_v<A, stucanvas::art::CyclesMaterialNode>) {
-                                cyclesItems.push_back(GeometryRenderItem{
-                                    .geometryNodeId = item.geometryNodeId,
-                                    .modelMatrix = item.modelMatrix,
-                                    .overrideMaterialId = artId,
-                                    .formatHint = fmt,
-                                    .castShadows = item.castShadows,
-                                    .receiveShadows = item.receiveShadows,
-                                    .customUvs = item.customUvs,
-                                });
-                            } else if constexpr (std::is_same_v<A, stucanvas::art::LuisaMaterialNode>) {
-                                luisaItems.push_back(GeometryRenderItem{
-                                    .geometryNodeId = item.geometryNodeId,
-                                    .modelMatrix = item.modelMatrix,
-                                    .overrideMaterialId = artId,
-                                    .formatHint = fmt,
-                                    .castShadows = item.castShadows,
-                                    .receiveShadows = item.receiveShadows,
-                                    .customUvs = item.customUvs,
-                                });
-                            } else {
-                                filamentItems.push_back(GeometryRenderItem{
-                                    .geometryNodeId = item.geometryNodeId,
-                                    .modelMatrix = item.modelMatrix,
-                                    .overrideMaterialId = artId,
-                                    .formatHint = fmt,
-                                    .castShadows = item.castShadows && artVal.castShadows,
-                                    .receiveShadows = item.receiveShadows && artVal.receiveShadows,
-                                    .customUvs = item.customUvs,
-                                });
-                            }
-                        },
-                        *artOpt);
-                }
+        if (gnode.outputTag == stucanvas::geometry::AssetKind::SvgX2d) {
+            bindEngine(TargetEngine::SvgX);
+            svgxIndices.push_back(idx);
+            continue;
+        }
 
-                // Route format-wrapped Volume3d items to the active volumetric raytracer (Cycles or LuisaRender)
-                if (!volumeItems.empty()) {
-                    const bool routeToCycles =
-                        (!cyclesItems.empty() && luisaItems.empty()) ||
-                        (cyclesItems.empty() && luisaItems.empty() && d.pbrBackend == Scene3DBackend::Cycles);
-                    auto& dst = routeToCycles ? cyclesItems : luisaItems;
-                    dst.insert(dst.end(),
-                               std::make_move_iterator(volumeItems.begin()),
-                               std::make_move_iterator(volumeItems.end()));
-                }
+        const std::uint32_t artId = (gnode.customShaderArtId != 0)
+            ? gnode.customShaderArtId
+            : ((gnode.vectorArtId != 0)
+                ? gnode.vectorArtId
+                : (gnode.artMaterialId != 0 ? gnode.artMaterialId : dag.art().boundMaterialForGeometry(item.nodeId)));
+        if (artId == 0) {
+            throw std::invalid_argument(
+                "GraphicsHub::draw: geometry node has no Art mounted; call dag.modifyArt(nodeId, artId)");
+        }
+        const auto artOpt = dag.art().findArt(artId);
+        if (!artOpt.has_value()) {
+            throw std::invalid_argument("GraphicsHub::draw: mounted ArtId not found in dag.art()");
+        }
 
-                auto buildPbrCfg = [&](Scene3DBackend backend,
-                                       std::vector<GeometryRenderItem> itemsVec,
-                                       std::array<float, 4> clearCol) {
-                    ArtScene3DConfig pbrCfg{};
-                    pbrCfg.backend = backend;
-                    pbrCfg.camera = d.camera;
-                    pbrCfg.clearColor = clearCol;
-                    pbrCfg.rayTraceSamples = d.rayTraceSamples;
-                    pbrCfg.rayTraceMaxBounces = d.rayTraceMaxBounces;
-                    pbrCfg.rayTraceDenoise = d.rayTraceDenoise;
-                    pbrCfg.items = std::move(itemsVec);
-                    return pbrCfg;
-                };
-
-                auto buildVecCfg = [&](std::vector<VectorScene3DItem> itemsVec, std::array<float, 4> clearCol) {
-                    VectorScene3DConfig vecCfg{};
-                    vecCfg.viewProjectionMatrix = d.useExplicitViewProjection
-                        ? d.viewProjectionMatrix
-                        : buildVpFromCamera(d.camera);
-                    vecCfg.cameraPosition = d.camera.eye;
-                    vecCfg.lightDirection = d.lightDirection;
-                    vecCfg.ambientColor = d.ambientColor;
-                    vecCfg.ambientIntensity = d.ambientIntensity;
-                    vecCfg.lights = d.vectorLights;
-                    vecCfg.clearColor = clearCol;
-                    vecCfg.items = std::move(itemsVec);
-                    return vecCfg;
-                };
-
-                std::vector<GpuImageHandle> renderedLayers;
-                auto nextClearColor = [&]() -> std::array<float, 4> {
-                    return renderedLayers.empty() ? d.clearColor : std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f};
-                };
-
-                if (!cyclesItems.empty()) {
-                    renderedLayers.push_back(renderGeometryScene3D(
-                        request.width, request.height, *d.geometry, *d.art,
-                        buildPbrCfg(Scene3DBackend::Cycles, std::move(cyclesItems), nextClearColor())));
-                }
-                if (!luisaItems.empty()) {
-                    renderedLayers.push_back(renderGeometryScene3D(
-                        request.width, request.height, *d.geometry, *d.art,
-                        buildPbrCfg(Scene3DBackend::LuisaRender, std::move(luisaItems), nextClearColor())));
-                }
-                if (!filamentItems.empty()) {
-                    renderedLayers.push_back(renderGeometryScene3D(
-                        request.width, request.height, *d.geometry, *d.art,
-                        buildPbrCfg(Scene3DBackend::Filament, std::move(filamentItems), nextClearColor())));
-                }
-                if (!vectorItems.empty()) {
-                    renderedLayers.push_back(drawVector3D(
-                        request.width, request.height, *d.geometry, *d.art,
-                        buildVecCfg(std::move(vectorItems), nextClearColor())));
-                }
-
-                if (renderedLayers.empty()) {
-                    return renderGeometryScene3D(
-                        request.width, request.height, *d.geometry, *d.art,
-                        buildPbrCfg(d.pbrBackend, {}, d.clearColor));
-                }
-                if (renderedLayers.size() == 1U) {
-                    return renderedLayers.front();
-                }
-
-                std::vector<BlendLayer> overlays;
-                overlays.reserve(renderedLayers.size() - 1U);
-                for (std::size_t i = 1U; i < renderedLayers.size(); ++i) {
-                    BlendLayer layer{};
-                    layer.image = renderedLayers[i];
-                    overlays.push_back(layer);
-                }
-                return blendImages(renderedLayers.front(), overlays, request.width, request.height);
+        RenderPayloadFormat fmt = item.formatHint;
+        if (fmt == RenderPayloadFormat::Auto) {
+            switch (gnode.outputTag) {
+                case stucanvas::geometry::AssetKind::Volume3d: fmt = RenderPayloadFormat::Volume3d; break;
+                case stucanvas::geometry::AssetKind::Brep3d: fmt = RenderPayloadFormat::Brep3d; break;
+                case stucanvas::geometry::AssetKind::PointCloud3d: fmt = RenderPayloadFormat::PointCloud3d; break;
+                case stucanvas::geometry::AssetKind::Polyline3d: fmt = RenderPayloadFormat::Polyline3d; break;
+                default: fmt = RenderPayloadFormat::Mesh3d; break;
             }
-        },
-        request.desc);
+        }
+
+        std::visit(
+            [&](const auto& artVal) {
+                using A = std::decay_t<decltype(artVal)>;
+                if constexpr (std::is_same_v<A, stucanvas::art::VectorArtNode> ||
+                              std::is_same_v<A, stucanvas::art::CustomShaderArtNode>) {
+                    bindEngine(TargetEngine::SCanvasVector);
+                    vectorItems.push_back(VectorScene3DItem{
+                        .geometryNodeId = item.nodeId,
+                        .modelMatrixColMajor = item.modelMatrixColMajor,
+                        .overrideVectorArtId = artId,
+                    });
+                } else if constexpr (std::is_same_v<A, stucanvas::art::VolumeMaterialNode> ||
+                                     std::is_same_v<A, stucanvas::art::CyclesMaterialNode>) {
+                    bindEngine(TargetEngine::Cycles);
+                    pbrItems.push_back(GeometryRenderItem{
+                        .geometryNodeId = item.nodeId,
+                        .modelMatrixColMajor = item.modelMatrixColMajor,
+                        .overrideMaterialId = artId,
+                        .formatHint = fmt,
+                        .castShadows = item.castShadows,
+                        .receiveShadows = item.receiveShadows,
+                        .customUvs = item.customUvs,
+                        .objectColor = item.objectColor,
+                        .objectPassId = item.objectPassId,
+                        .objectRandomId = item.objectRandomId,
+                    });
+                } else {
+                    if (fmt == RenderPayloadFormat::Volume3d) {
+                        throw std::invalid_argument(
+                            "GraphicsHub::draw: Volume3d node requires VolumeMaterialNode (Cycles)");
+                    }
+                    bindEngine(TargetEngine::Filament);
+                    pbrItems.push_back(GeometryRenderItem{
+                        .geometryNodeId = item.nodeId,
+                        .modelMatrixColMajor = item.modelMatrixColMajor,
+                        .overrideMaterialId = artId,
+                        .formatHint = fmt,
+                        .castShadows = item.castShadows && artVal.castShadows,
+                        .receiveShadows = item.receiveShadows && artVal.receiveShadows,
+                        .customUvs = item.customUvs,
+                    });
+                }
+            },
+            *artOpt);
+    }
+
+    if (chosenEngine == TargetEngine::SvgX) {
+        std::vector<GpuImageHandle> layers;
+        layers.reserve(svgxIndices.size());
+        for (const std::size_t idx : svgxIndices) {
+            const auto& item = request.items[idx];
+            const GpuImageHandle target = impl_->acquirePooledImage(request.width, request.height, item.msaaSamples);
+            Impl::PendingTask task{};
+            task.kind = Impl::PendingTask::Kind::RenderSvgX;
+            task.target = target;
+            task.svgDoc = dag.assets().svgxCow(dag.node(item.nodeId).output);
+            if (item.perspectiveMatrixColMajor.cols != Mat4dColMajor::identity().cols) {
+                task.svgPerspective = item.perspectiveMatrixColMajor;
+                task.hasSvgPerspective = true;
+            }
+            task.assignedTimeline = ++impl_->nextTimelineVal;
+            impl_->pendingTasks.push_back(std::move(task));
+            layers.push_back(target);
+        }
+        if (layers.size() == 1U) {
+            return layers.front();
+        }
+        std::vector<BlendLayer> overlays;
+        overlays.reserve(layers.size() - 1U);
+        for (std::size_t i = 1U; i < layers.size(); ++i) {
+            BlendLayer layer{};
+            layer.image = layers[i];
+            overlays.push_back(layer);
+        }
+        return blendImages(layers.front(), overlays, request.width, request.height);
+    }
+
+    if (chosenEngine == TargetEngine::SCanvasVector) {
+        VectorScene3DConfig vecCfg{};
+        vecCfg.viewProjectionMatrixColMajor = request.useExplicitViewProjection
+            ? request.viewProjectionMatrixColMajor
+            : buildVpFromCamera(request.camera);
+        vecCfg.cameraPosition = request.camera.eye;
+        vecCfg.lightDirection = request.lightDirection;
+        vecCfg.ambientColor = request.ambientColor;
+        vecCfg.ambientIntensity = request.ambientIntensity;
+        vecCfg.lights = request.vectorLights;
+        vecCfg.clearColor = request.clearColor;
+        vecCfg.items = std::move(vectorItems);
+        return drawVector3D(request.width, request.height, dag, dag.art(), vecCfg);
+    }
+
+    ArtScene3DConfig pbrCfg{};
+    pbrCfg.backend = (chosenEngine == TargetEngine::Cycles) ? Scene3DBackend::Cycles : Scene3DBackend::Filament;
+    pbrCfg.camera = request.camera;
+    pbrCfg.clearColor = request.clearColor;
+    pbrCfg.rayTraceSamples = request.rayTraceSamples;
+    pbrCfg.rayTraceMaxBounces = request.rayTraceMaxBounces;
+    pbrCfg.rayTraceDenoise = request.rayTraceDenoise;
+    pbrCfg.cyclesPass = request.cyclesConfig ? request.cyclesConfig->passKind : request.cyclesPass;
+    pbrCfg.cyclesAovName = request.cyclesConfig ? request.cyclesConfig->aovName : request.cyclesAovName;
+    pbrCfg.cyclesTransparentFilm = request.cyclesConfig ? request.cyclesConfig->transparentFilm : request.cyclesTransparentFilm;
+    pbrCfg.cyclesSceneTime = request.cyclesConfig ? request.cyclesConfig->sceneTime : request.cyclesSceneTime;
+    pbrCfg.cyclesSceneFrame = request.cyclesConfig ? request.cyclesConfig->sceneFrame : request.cyclesSceneFrame;
+    if (request.cyclesConfig) {
+        pbrCfg.cyclesCameraType = request.cyclesConfig->cameraType;
+        pbrCfg.cyclesDofApertureRadius = request.cyclesConfig->dofApertureRadius;
+        pbrCfg.cyclesDofFocusDistance = request.cyclesConfig->dofFocusDistance;
+    } else {
+        pbrCfg.cyclesCameraType = (request.camera.projection == CameraProjection::Orthographic)
+            ? CyclesCameraType::Orthographic
+            : CyclesCameraType::Perspective;
+    }
+    pbrCfg.items = std::move(pbrItems);
+    return renderGeometryScene3D(request.width, request.height, dag, dag.art(), pbrCfg);
 }
 
 GpuImageHandle GraphicsHub::renderSvgX(std::uint32_t width,
                                          std::uint32_t height,
                                          const stucanvas::svgx::SvgXDocument& doc,
                                          std::uint8_t msaaSamples,
-                                         const Mat4d& perspectiveMatrix) {
+                                         const Mat4dColMajor& perspectiveMatrixColMajor) {
     if (impl_ == nullptr) {
         throw std::runtime_error("GraphicsHub::renderSvgX: null hub");
     }
@@ -4302,9 +4986,9 @@ GpuImageHandle GraphicsHub::renderSvgX(std::uint32_t width,
     Impl::PendingTask task{};
     task.kind = Impl::PendingTask::Kind::RenderSvgX;
     task.target = target;
-    task.svgDoc = doc;
-    if (perspectiveMatrix.cols != Mat4d::identity().cols) {
-        task.svgPerspective = perspectiveMatrix;
+    task.svgDoc = StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument>(doc);
+    if (perspectiveMatrixColMajor.cols != Mat4dColMajor::identity().cols) {
+        task.svgPerspective = perspectiveMatrixColMajor;
         task.hasSvgPerspective = true;
     }
     task.assignedTimeline = ++impl_->nextTimelineVal;
@@ -4315,9 +4999,9 @@ GpuImageHandle GraphicsHub::renderSvgX(std::uint32_t width,
 GpuImageHandle GraphicsHub::drawSvgX(std::uint32_t width,
                                        std::uint32_t height,
                                        const stucanvas::svgx::SvgXDocument& doc,
-                                       const Mat4d& perspectiveMatrix,
+                                       const Mat4dColMajor& perspectiveMatrixColMajor,
                                        std::uint8_t msaaSamples) {
-    return renderSvgX(width, height, doc, msaaSamples, perspectiveMatrix);
+    return renderSvgX(width, height, doc, msaaSamples, perspectiveMatrixColMajor);
 }
 
 GpuImageHandle GraphicsHub::renderScene3D(std::uint32_t width,
@@ -4333,6 +5017,7 @@ GpuImageHandle GraphicsHub::renderScene3D(std::uint32_t width,
     task.kind = Impl::PendingTask::Kind::RenderScene3D;
     task.target = target;
     task.scene3d = scene;
+    task.assignedTimeline = ++impl_->nextTimelineVal;
     impl_->pendingTasks.push_back(std::move(task));
     return target;
 }
@@ -4358,9 +5043,6 @@ GpuImageHandle GraphicsHub::renderGeometryScene3D(
     if (config.backend == Scene3DBackend::Cycles) {
         return impl_->dispatchCyclesScene3D(width, height, geometry, art, config);
     }
-    if (config.backend == Scene3DBackend::LuisaRender) {
-        return impl_->dispatchLuisaScene3D(width, height, geometry, art, config);
-    }
     const GpuImageHandle target =
         impl_->acquirePooledImage(width, height, config.msaaSamples);
 
@@ -4373,6 +5055,7 @@ GpuImageHandle GraphicsHub::renderGeometryScene3D(
     task.kind = Impl::PendingTask::Kind::RenderScene3D;
     task.target = target;
     task.hasArtData = true;
+    task.assignedTimeline = ++impl_->nextTimelineVal;
 
     std::unordered_map<std::uint32_t, std::int32_t> textureIdToIdx;
     auto resolveTexture = [&](std::uint32_t texId) -> std::int32_t {
@@ -4396,13 +5079,9 @@ GpuImageHandle GraphicsHub::renderGeometryScene3D(
         ti.minFilter = static_cast<std::uint8_t>(tex->minFilter);
         ti.magFilter = static_cast<std::uint8_t>(tex->magFilter);
         ti.contentHash = tex->contentHash;
-        const bool alreadyOnGpu =
-            (tex->contentHash != 0 && impl_->filamentCtx != nullptr &&
-             impl_->filamentCtx->hasCachedTexture(tex->contentHash));
-        if (!alreadyOnGpu) {
-            ti.rgbaBytes = tex->rgbaBytes;
-            ti.floatPixels = tex->floatPixels;
-        }
+        // Earlier queued frames can evict this texture before this frame is submitted.
+        ti.rgbaBytes = tex->rgbaBytes;
+        ti.floatPixels = tex->floatPixels;
         task.artTextures.push_back(std::move(ti));
         textureIdToIdx.emplace(texId, idx);
         return idx;
@@ -4414,7 +5093,7 @@ GpuImageHandle GraphicsHub::renderGeometryScene3D(
         for (const auto& item : config.items) {
             evalTargets.push_back(item.geometryNodeId);
         }
-        geometry.evaluate(evalTargets);
+        stucanvas::geometry::DagEvaluationAccess::evaluateTargets(geometry, evalTargets);
     }
     const auto& assets = geometry.assets();
     scene.meshes.reserve(config.items.size());
@@ -4466,7 +5145,7 @@ GpuImageHandle GraphicsHub::renderGeometryScene3D(
         }
 
         Mesh3DInstance mi{};
-        mi.modelMatrix = item.modelMatrix;
+        mi.modelMatrixColMajor = item.modelMatrixColMajor;
         mi.castShadows = item.castShadows;
         mi.receiveShadows = item.receiveShadows;
         if (!item.customUvs.empty()) {
@@ -4758,30 +5437,104 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
     const stucanvas::geometry::GeometryGraph& geometry,
     const stucanvas::art::ArtStore& art,
     const ArtScene3DConfig& config) {
-    if (width == 0 || height == 0) {
+    if (width == 0 || height == 0 || width > INT_MAX || height > INT_MAX ||
+        static_cast<std::uint64_t>(width) * height > std::numeric_limits<std::size_t>::max() / 16U) {
         throw std::runtime_error("GraphicsHub::drawScene3D(Cycles): invalid arguments");
     }
-    const GpuImageHandle target = acquirePooledImage(width, height, 1);
+    VkPhysicalDeviceProperties resolveDevice{};
+    vkGetPhysicalDeviceProperties(physicalDevice, &resolveDevice);
+    if (!shaderObjectEnabled || cyclesResolveShader == VK_NULL_HANDLE ||
+        resolveDevice.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+        throw std::runtime_error("GraphicsHub: Cycles requires a Vulkan GPU for output resolve; CPU fallback is disabled");
+    }
+    const auto passComponentCount = cycles_ipc::passComponents(static_cast<std::uint8_t>(config.cyclesPass));
+    if (passComponentCount == 0U) throw std::invalid_argument("GraphicsHub: unknown Cycles render pass");
+    if (config.cyclesAovName.size() >= sizeof(cycles_ipc::RenderRequestHeader::aovName) ||
+        config.cyclesAovName.find('\0') != std::string::npos) {
+        throw std::invalid_argument("GraphicsHub: Cycles AOV name must be at most 63 bytes without NULs");
+    }
 
-    auto fnv1a64 = [](const void* data, std::size_t bytes, std::uint64_t seed = 14695981039346656037ULL) noexcept {
-        const auto* p = static_cast<const std::uint8_t*>(data);
-        std::uint64_t h = seed;
-        for (std::size_t i = 0; i < bytes; ++i) {
-            h ^= static_cast<std::uint64_t>(p[i]);
-            h *= 1099511628211ULL;
+    // f64 -> f32 extreme-world normalization centered at camera.eye with global scale
+    const double originX = config.camera.eye.x;
+    const double originY = config.camera.eye.y;
+    const double originZ = config.camera.eye.z;
+
+    double maxWorldExtent = std::max({
+        std::abs(config.camera.target.x - originX),
+        std::abs(config.camera.target.y - originY),
+        std::abs(config.camera.target.z - originZ),
+    });
+    for (const auto& l : art.lights()) {
+        maxWorldExtent = std::max({
+            maxWorldExtent,
+            std::abs(l.position[0] - originX),
+            std::abs(l.position[1] - originY),
+            std::abs(l.position[2] - originZ),
+        });
+    }
+    for (const auto& item : config.items) {
+        const auto& mc = item.modelMatrixColMajor.cols;
+        const auto& gn = geometry.node(item.geometryNodeId);
+        if (gn.outputTag == stucanvas::geometry::AssetKind::Volume3d) {
+            const auto& vr = geometry.assets().volume3(gn.output);
+            const double vcx = 0.5 * (vr.boundsMin.x + vr.boundsMax.x);
+            const double vcy = 0.5 * (vr.boundsMin.y + vr.boundsMax.y);
+            const double vcz = 0.5 * (vr.boundsMin.z + vr.boundsMax.z);
+            const double tx = mc[0] * vcx + mc[4] * vcy + mc[8]  * vcz + mc[12] - originX;
+            const double ty = mc[1] * vcx + mc[5] * vcy + mc[9]  * vcz + mc[13] - originY;
+            const double tz = mc[2] * vcx + mc[6] * vcy + mc[10] * vcz + mc[14] - originZ;
+            const double hx = 0.5 * (vr.boundsMax.x - vr.boundsMin.x);
+            const double hy = 0.5 * (vr.boundsMax.y - vr.boundsMin.y);
+            const double hz = 0.5 * (vr.boundsMax.z - vr.boundsMin.z);
+            const double sx = std::sqrt(mc[0]*mc[0] + mc[1]*mc[1] + mc[2]*mc[2]);
+            const double sy = std::sqrt(mc[4]*mc[4] + mc[5]*mc[5] + mc[6]*mc[6]);
+            const double sz = std::sqrt(mc[8]*mc[8] + mc[9]*mc[9] + mc[10]*mc[10]);
+            maxWorldExtent = std::max({maxWorldExtent, std::abs(tx), std::abs(ty), std::abs(tz), hx * sx, hy * sy, hz * sz});
+        } else if (gn.outputTag == stucanvas::geometry::AssetKind::Mesh3d) {
+            const auto& mr = geometry.assets().mesh3(gn.output);
+            const double* pPtr = geometry.assets().mesh3Positions(mr);
+            if (mr.positionCount > 0 && pPtr != nullptr) {
+                double sx = 0.0, sy = 0.0, sz = 0.0;
+                for (std::uint32_t vi = 0; vi < mr.positionCount; ++vi) {
+                    sx += pPtr[static_cast<std::size_t>(vi) * 3U + 0U];
+                    sy += pPtr[static_cast<std::size_t>(vi) * 3U + 1U];
+                    sz += pPtr[static_cast<std::size_t>(vi) * 3U + 2U];
+                }
+                const double invV = 1.0 / static_cast<double>(mr.positionCount);
+                const double cx = sx * invV, cy = sy * invV, cz = sz * invV;
+                double maxR = 0.0;
+                for (std::uint32_t vi = 0; vi < mr.positionCount; ++vi) {
+                    const std::size_t b = static_cast<std::size_t>(vi) * 3U;
+                    maxR = std::max({maxR, std::abs(pPtr[b] - cx), std::abs(pPtr[b + 1U] - cy), std::abs(pPtr[b + 2U] - cz)});
+                }
+                const double tx = mc[0] * cx + mc[4] * cy + mc[8]  * cz + mc[12] - originX;
+                const double ty = mc[1] * cx + mc[5] * cy + mc[9]  * cz + mc[13] - originY;
+                const double tz = mc[2] * cx + mc[6] * cy + mc[10] * cz + mc[14] - originZ;
+                const double msx = std::sqrt(mc[0]*mc[0] + mc[1]*mc[1] + mc[2]*mc[2]);
+                const double msy = std::sqrt(mc[4]*mc[4] + mc[5]*mc[5] + mc[6]*mc[6]);
+                const double msz = std::sqrt(mc[8]*mc[8] + mc[9]*mc[9] + mc[10]*mc[10]);
+                maxWorldExtent = std::max({maxWorldExtent, std::abs(tx), std::abs(ty), std::abs(tz), maxR * std::max({msx, msy, msz})});
+            }
         }
-        return h;
-    };
+    }
+    const double globalInvScale =
+        (std::isfinite(maxWorldExtent) && (maxWorldExtent > 1e5 || (maxWorldExtent > 0.0 && maxWorldExtent < 1e-4)))
+            ? (1.0 / std::pow(10.0, std::floor(std::log10(maxWorldExtent))))
+            : 1.0;
+
 
     std::vector<cycles_ipc::TextureRecord> texRecs;
     std::vector<std::uint8_t> texBlob;
-    std::unordered_map<std::uint32_t, std::int32_t> texMap;
-    auto resolveTex = [&](std::uint32_t texId) -> std::int32_t {
-        if (texId == 0) return -1;
+    std::unordered_map<std::uint32_t, std::uint32_t> texMap;
+    const auto resolveTex = [&](std::uint32_t texId) -> std::uint32_t {
         if (auto it = texMap.find(texId); it != texMap.end()) return it->second;
         const auto* t = art.findTexture(texId);
-        if (t == nullptr) return -1;
-        const auto idx = static_cast<std::int32_t>(texRecs.size());
+        if (t == nullptr) {
+            throw std::invalid_argument("GraphicsHub: Cycles shader graph references unknown texture ID " + std::to_string(texId));
+        }
+        if (texRecs.size() >= std::numeric_limits<std::uint32_t>::max()) {
+            throw std::length_error("GraphicsHub: too many Cycles scene textures");
+        }
         cycles_ipc::TextureRecord tr{};
         tr.width = t->width;
         tr.height = t->height;
@@ -4799,31 +5552,62 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
 
         std::uint64_t th = t->contentHash;
         if (th == 0) {
-            th = fnv1a64(&tr.width, sizeof(tr.width));
-            th = fnv1a64(&tr.height, sizeof(tr.height), th);
-            th = fnv1a64(&tr.format, sizeof(tr.format), th);
-            th = fnv1a64(&rawBytes, sizeof(rawBytes), th);
+            th = StuCanvas::utils::xxh3HashPod(tr.width, 0x9E3779B97F4A7C15ULL);
+            th = StuCanvas::utils::xxh3HashPod(tr.height, th);
+            th = StuCanvas::utils::xxh3HashPod(tr.format, th);
+            th = StuCanvas::utils::xxh3HashPod(rawBytes, th);
             if (rawBytes > 0 && rawPtr != nullptr) {
-                th = fnv1a64(rawPtr, rawBytes, th);
+                th = StuCanvas::utils::xxh3HashBytes(rawPtr, rawBytes, th);
             }
         }
         tr.contentHash = th;
 
-        // Only serialize pixel payload the first time this worker sees this texture hash
-        if (rawBytes > 0 && rawPtr != nullptr && cyclesSentTextureHashes.insert(th).second) {
-            tr.dataOffset = texBlob.size();
-            tr.dataBytes = rawBytes;
-            texBlob.insert(texBlob.end(), rawPtr, rawPtr + rawBytes);
-        } else {
-            tr.dataOffset = 0;
-            tr.dataBytes = 0;
+        if (rawBytes == 0 || rawPtr == nullptr) {
+            throw std::invalid_argument("GraphicsHub: Cycles shader graph references empty texture ID " + std::to_string(texId));
         }
+        tr.dataOffset = texBlob.size();
+        tr.dataBytes = rawBytes;
+        texBlob.insert(texBlob.end(), rawPtr, rawPtr + rawBytes);
         texRecs.push_back(tr);
-        texMap.emplace(texId, idx);
-        return idx;
+        const auto sceneIndex = static_cast<std::uint32_t>(texRecs.size()); // zero means no texture
+        texMap.emplace(texId, sceneIndex);
+        return sceneIndex;
     };
 
     std::vector<cycles_ipc::MaterialRecord> matRecs;
+    std::string graphBlob;
+    std::unordered_map<std::uint32_t, std::uint32_t> matMap;
+    const auto resolveMaterial = [&](std::uint32_t artId) -> std::uint32_t {
+        if (const auto it = matMap.find(artId); it != matMap.end()) return it->second;
+        if (matRecs.size() >= std::numeric_limits<std::uint32_t>::max()) {
+            throw std::length_error("GraphicsHub: too many Cycles scene materials");
+        }
+        std::uint8_t dispMethod = 0U;
+        std::int32_t matPassId = 0;
+        const auto encodeGraph = [&]() -> std::string {
+            if (const auto* material = art.findCyclesMaterial(artId)) {
+                dispMethod = static_cast<std::uint8_t>(material->displacementMethod);
+                matPassId = material->materialPassId;
+                return cycles_graph::encode(material->graph, resolveTex);
+            }
+            if (const auto* material = art.findMaterial(artId)) {
+                const auto desc = stucanvas::art::CyclesPrincipledDesc::fromMaterialNode(*material);
+                return cycles_graph::encode(stucanvas::art::makeCyclesPrincipled(desc).graph, resolveTex);
+            }
+            return cycles_graph::encode(stucanvas::art::makeCyclesPrincipled().graph, resolveTex);
+        };
+        const auto graphBytes = encodeGraph();
+        const auto index = static_cast<std::uint32_t>(matRecs.size());
+        matRecs.push_back({
+            .graphOffset = graphBlob.size(),
+            .graphBytes = graphBytes.size(),
+            .displacementMethod = dispMethod,
+            .materialPassId = matPassId,
+        });
+        graphBlob.append(graphBytes);
+        matMap.emplace(artId, index);
+        return index;
+    };
     std::vector<cycles_ipc::MeshRecord> meshRecs;
     std::vector<float> posBlob;
     std::vector<std::uint32_t> idxBlob;
@@ -4831,7 +5615,12 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
     std::vector<cycles_ipc::VolumeMaterialRecord> volMatRecs;
     std::vector<cycles_ipc::VolumeRecord> volRecs;
     std::vector<float> volBlob;
-    std::unordered_map<std::uint32_t, std::uint32_t> geomMap;
+    struct CachedCyclesMesh {
+        std::uint32_t meshIdx{0};
+        std::array<double, 3> center{0.0, 0.0, 0.0};
+        double invScale{1.0};
+    };
+    std::unordered_multimap<std::uint32_t, CachedCyclesMesh> geomMap;
 
     {
         std::vector<std::uint32_t> evalTargets;
@@ -4839,7 +5628,7 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
         for (const auto& item : config.items) {
             evalTargets.push_back(item.geometryNodeId);
         }
-        geometry.evaluate(evalTargets);
+        stucanvas::geometry::DagEvaluationAccess::evaluateTargets(geometry, evalTargets);
     }
     const auto& assets = geometry.assets();
     for (const auto& item : config.items) {
@@ -4864,8 +5653,18 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
                 for (int c = 0; c < 3; ++c) vmr.emissionColor[c] = vm->emissionColor[static_cast<std::size_t>(c)];
                 vmr.blackbodyIntensity = vm->blackbodyIntensity;
                 for (int c = 0; c < 3; ++c) vmr.blackbodyTint[c] = vm->blackbodyTint[static_cast<std::size_t>(c)];
-                vmr.temperatureScale = vm->temperatureScale;
+                vmr.temperatureScaleKelvin = vm->temperatureScaleKelvin;
                 vmr.stepSize = vm->stepSize;
+                vmr.mode = static_cast<std::uint8_t>(vm->mode);
+                vmr.densitySource = static_cast<std::uint8_t>(vm->densitySource);
+                vmr.temperatureSource = vrec.hasTemperature ? static_cast<std::uint8_t>(vm->temperatureSource) : 0U;
+                vmr.emissionSource = static_cast<std::uint8_t>(vm->emissionSource);
+                vmr.sampling = static_cast<std::uint8_t>(vm->sampling);
+                vmr.interpolation = static_cast<std::uint8_t>(vm->interpolation);
+                vmr.objectSpace = vm->objectSpace ? 1U : 0U;
+                vmr.temperatureKelvin = vm->temperatureKelvin;
+                vmr.stepSizeMeters = vm->stepSizeMeters;
+                vmr.stepRate = vm->stepRate;
             }
             const auto vmIdx = static_cast<std::uint32_t>(volMatRecs.size());
             volMatRecs.push_back(vmr);
@@ -4875,15 +5674,26 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
             vr.height = vrec.height;
             vr.depth = vrec.depth;
             vr.volumeMaterialIdx = vmIdx;
-            vr.boundsMin[0] = static_cast<float>(vrec.boundsMin.x);
-            vr.boundsMin[1] = static_cast<float>(vrec.boundsMin.y);
-            vr.boundsMin[2] = static_cast<float>(vrec.boundsMin.z);
-            vr.boundsMax[0] = static_cast<float>(vrec.boundsMax.x);
-            vr.boundsMax[1] = static_cast<float>(vrec.boundsMax.y);
-            vr.boundsMax[2] = static_cast<float>(vrec.boundsMax.z);
-            for (int c = 0; c < 16; ++c) {
-                vr.modelMatrixCols[c] = static_cast<float>(item.modelMatrix.cols[static_cast<std::size_t>(c)]);
+            const double vcx = 0.5 * (vrec.boundsMin.x + vrec.boundsMax.x);
+            const double vcy = 0.5 * (vrec.boundsMin.y + vrec.boundsMax.y);
+            const double vcz = 0.5 * (vrec.boundsMin.z + vrec.boundsMax.z);
+            const double hx = 0.5 * (vrec.boundsMax.x - vrec.boundsMin.x);
+            const double hy = 0.5 * (vrec.boundsMax.y - vrec.boundsMin.y);
+            const double hz = 0.5 * (vrec.boundsMax.z - vrec.boundsMin.z);
+            vr.boundsMin[0] = static_cast<float>(-hx * globalInvScale);
+            vr.boundsMin[1] = static_cast<float>(-hy * globalInvScale);
+            vr.boundsMin[2] = static_cast<float>(-hz * globalInvScale);
+            vr.boundsMax[0] = static_cast<float>(hx * globalInvScale);
+            vr.boundsMax[1] = static_cast<float>(hy * globalInvScale);
+            vr.boundsMax[2] = static_cast<float>(hz * globalInvScale);
+            const auto& mc = item.modelMatrixColMajor.cols;
+            for (int c = 0; c < 12; ++c) {
+                vr.modelMatrixCols[c] = static_cast<float>(mc[static_cast<std::size_t>(c)]);
             }
+            vr.modelMatrixCols[12] = static_cast<float>((mc[0] * vcx + mc[4] * vcy + mc[8]  * vcz + mc[12] - originX) * globalInvScale);
+            vr.modelMatrixCols[13] = static_cast<float>((mc[1] * vcx + mc[5] * vcy + mc[9]  * vcz + mc[13] - originY) * globalInvScale);
+            vr.modelMatrixCols[14] = static_cast<float>((mc[2] * vcx + mc[6] * vcy + mc[10] * vcz + mc[14] - originZ) * globalInvScale);
+            vr.modelMatrixCols[15] = static_cast<float>(mc[15]);
             vr.contentHash = vrec.contentHash;
             vr.densityOffset = volBlob.size() * sizeof(float);
             if (vrec.fieldKind == stucanvas::geometry::VolumeFieldKind::LevelSet) {
@@ -4909,77 +5719,117 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
             volRecs.push_back(vr);
             continue;
         }
+        const auto& meshRec = assets.mesh3(gnode.output);
+        const auto& uvs = item.customUvs;
+        if (!uvs.empty() &&
+            (uvs.size() != static_cast<std::size_t>(meshRec.positionCount) * 2U ||
+             !std::all_of(uvs.begin(), uvs.end(), [](float uv) { return std::isfinite(uv); }))) {
+            throw std::invalid_argument("GraphicsHub::draw (Cycles): customUvs must contain one finite (u,v) pair per vertex");
+        }
         std::uint32_t meshIdx = 0;
-        if (auto it = geomMap.find(item.geometryNodeId); it != geomMap.end()) {
-            meshIdx = it->second;
+        std::array<double, 3> meshCenter{0.0, 0.0, 0.0};
+        double meshInvScale = 1.0;
+        const auto [first, last] = geomMap.equal_range(item.geometryNodeId);
+        const auto it = std::find_if(first, last, [&](const auto& entry) {
+            const auto offset = meshRecs[entry.second.meshIdx].uvsOffset;
+            return uvs.empty() ? offset == 0U :
+                offset != 0U && std::memcmp(posBlob.data() + offset / sizeof(float), uvs.data(),
+                                            uvs.size() * sizeof(float)) == 0;
+        });
+        if (it != last) {
+            meshIdx = it->second.meshIdx;
+            meshCenter = it->second.center;
+            meshInvScale = it->second.invScale;
         } else {
-            const auto& meshRec = assets.mesh3(gnode.output);
             const double* pPtr = assets.mesh3Positions(meshRec);
             const std::uint32_t* iPtr = assets.mesh3Indices(meshRec);
             meshIdx = static_cast<std::uint32_t>(meshRecs.size());
 
+            double meshRadius = 0.0;
+            if (meshRec.positionCount > 0 && pPtr != nullptr) {
+                double sx = 0.0, sy = 0.0, sz = 0.0;
+                for (std::uint32_t vi = 0; vi < meshRec.positionCount; ++vi) {
+                    sx += pPtr[static_cast<std::size_t>(vi) * 3U + 0U];
+                    sy += pPtr[static_cast<std::size_t>(vi) * 3U + 1U];
+                    sz += pPtr[static_cast<std::size_t>(vi) * 3U + 2U];
+                }
+                const double invV = 1.0 / static_cast<double>(meshRec.positionCount);
+                meshCenter = {sx * invV, sy * invV, sz * invV};
+                for (std::uint32_t vi = 0; vi < meshRec.positionCount; ++vi) {
+                    const std::size_t b = static_cast<std::size_t>(vi) * 3U;
+                    meshRadius = std::max({meshRadius, std::abs(pPtr[b] - meshCenter[0]), std::abs(pPtr[b + 1U] - meshCenter[1]), std::abs(pPtr[b + 2U] - meshCenter[2])});
+                }
+                if (std::isfinite(meshRadius) && (meshRadius > 1e5 || (meshRadius > 0.0 && meshRadius < 1e-4))) {
+                    meshInvScale = 1.0 / std::pow(10.0, std::floor(std::log10(meshRadius)));
+                }
+            }
+
             cycles_ipc::MeshRecord mr{};
             const std::size_t pCount = static_cast<std::size_t>(meshRec.positionCount) * 3U;
             const std::size_t iCount = static_cast<std::size_t>(meshRec.triangleCount) * 3U;
-            std::uint64_t mh = fnv1a64(&meshRec.positionCount, sizeof(meshRec.positionCount));
-            mh = fnv1a64(&meshRec.triangleCount, sizeof(meshRec.triangleCount), mh);
-            mh = fnv1a64(pPtr, pCount * sizeof(double), mh);
-            mh = fnv1a64(iPtr, iCount * sizeof(std::uint32_t), mh);
+            std::uint64_t mh = StuCanvas::utils::xxh3HashPod(meshRec.positionCount, 0x9E3779B97F4A7C15ULL);
+            mh = StuCanvas::utils::xxh3HashPod(meshRec.triangleCount, mh);
+            if (pCount > 0 && pPtr != nullptr) {
+                mh = StuCanvas::utils::xxh3HashBytes(pPtr, pCount * sizeof(double), mh);
+            }
+            if (iCount > 0 && iPtr != nullptr) {
+                mh = StuCanvas::utils::xxh3HashBytes(iPtr, iCount * sizeof(std::uint32_t), mh);
+            }
+            mh = StuCanvas::utils::xxh3HashPod(uvs.size(), mh);
+            if (!uvs.empty()) mh = StuCanvas::utils::xxh3HashBytes(uvs.data(), uvs.size() * sizeof(float), mh);
             mr.contentHash = mh;
 
-            // Only serialize vertex/index payload the first time this worker sees this mesh hash
-            if (cyclesSentMeshHashes.insert(mh).second) {
-                mr.vertexCount = meshRec.positionCount;
-                mr.triangleCount = meshRec.triangleCount;
-                mr.positionsOffset = posBlob.size() * sizeof(float);
-                mr.indicesOffset = idxBlob.size() * sizeof(std::uint32_t);
-                for (std::size_t k = 0; k < pCount; ++k) {
-                    posBlob.push_back(static_cast<float>(pPtr[k]));
-                }
-                idxBlob.insert(idxBlob.end(), iPtr, iPtr + iCount);
-            } else {
-                mr.vertexCount = 0;
-                mr.triangleCount = 0;
-                mr.positionsOffset = 0;
-                mr.indicesOffset = 0;
+            if (pCount == 0 || iCount == 0 || pPtr == nullptr || iPtr == nullptr) continue;
+            if (pCount > INT_MAX || iCount > INT_MAX ||
+                !std::all_of(iPtr, iPtr + iCount, [&](std::uint32_t index) { return index < meshRec.positionCount; })) {
+                throw std::invalid_argument("GraphicsHub::draw (Cycles): invalid mesh size or triangle index");
             }
+            mr.vertexCount = meshRec.positionCount;
+            mr.triangleCount = meshRec.triangleCount;
+            mr.positionsOffset = posBlob.size() * sizeof(float);
+            mr.indicesOffset = idxBlob.size() * sizeof(std::uint32_t);
+            posBlob.reserve(posBlob.size() + pCount);
+            for (std::uint32_t vi = 0; vi < meshRec.positionCount; ++vi) {
+                const std::size_t base = static_cast<std::size_t>(vi) * 3U;
+                posBlob.push_back(static_cast<float>((pPtr[base + 0U] - meshCenter[0]) * meshInvScale));
+                posBlob.push_back(static_cast<float>((pPtr[base + 1U] - meshCenter[1]) * meshInvScale));
+                posBlob.push_back(static_cast<float>((pPtr[base + 2U] - meshCenter[2]) * meshInvScale));
+            }
+            if (!uvs.empty()) {
+                mr.uvsOffset = posBlob.size() * sizeof(float);
+                posBlob.insert(posBlob.end(), uvs.begin(), uvs.end());
+            }
+            idxBlob.insert(idxBlob.end(), iPtr, iPtr + iCount);
             meshRecs.push_back(mr);
-            geomMap.emplace(item.geometryNodeId, meshIdx);
+            geomMap.emplace(item.geometryNodeId, CachedCyclesMesh{meshIdx, meshCenter, meshInvScale});
         }
 
         const std::uint32_t matId =
             (item.overrideMaterialId != 0)
                 ? item.overrideMaterialId
                 : (gnode.artMaterialId != 0 ? gnode.artMaterialId : art.boundMaterialForGeometry(item.geometryNodeId));
-        cycles_ipc::MaterialRecord matRec{};
-        if (const auto* mn = art.findMaterial(matId); mn != nullptr) {
-            for (int c = 0; c < 4; ++c) matRec.baseColor[c] = mn->baseColor[static_cast<std::size_t>(c)];
-            matRec.metallic = mn->metallic;
-            matRec.roughness = mn->roughness;
-            matRec.ior = mn->ior;
-            for (int c = 0; c < 3; ++c) matRec.emissive[c] = mn->emissive[static_cast<std::size_t>(c)];
-            matRec.emissiveIntensity = mn->emissiveIntensity;
-            matRec.clearCoat = mn->clearCoat;
-            matRec.clearCoatRoughness = mn->clearCoatRoughness;
-            for (int c = 0; c < 3; ++c) matRec.sheenColor[c] = mn->sheenColor[static_cast<std::size_t>(c)];
-            matRec.sheenRoughness = mn->sheenRoughness;
-            matRec.anisotropy = mn->anisotropy;
-            matRec.normalScale = mn->normalScale;
-            matRec.uvScale[0] = mn->uvScaleX;
-            matRec.uvScale[1] = mn->uvScaleY;
-            matRec.baseColorTexIdx = resolveTex(mn->baseColorMapId);
-            matRec.normalTexIdx = resolveTex(mn->normalMapId);
-            matRec.mrTexIdx = resolveTex(mn->metallicRoughnessMapId);
-        }
-        const auto matIdx = static_cast<std::uint32_t>(matRecs.size());
-        matRecs.push_back(matRec);
+        const auto matIdx = resolveMaterial(matId);
 
         cycles_ipc::InstanceRecord inst{};
         inst.meshIdx = meshIdx;
         inst.materialIdx = matIdx;
-        for (int c = 0; c < 16; ++c) {
-            inst.modelMatrixCols[c] = static_cast<float>(item.modelMatrix.cols[static_cast<std::size_t>(c)]);
+        const auto& mc = item.modelMatrixColMajor.cols;
+        const double linScale = globalInvScale / meshInvScale;
+        for (int c = 0; c < 12; ++c) {
+            inst.modelMatrixCols[c] = static_cast<float>(mc[static_cast<std::size_t>(c)] * linScale);
         }
+        inst.modelMatrixCols[12] = static_cast<float>((mc[0] * meshCenter[0] + mc[4] * meshCenter[1] + mc[8]  * meshCenter[2] + mc[12] - originX) * globalInvScale);
+        inst.modelMatrixCols[13] = static_cast<float>((mc[1] * meshCenter[0] + mc[5] * meshCenter[1] + mc[9]  * meshCenter[2] + mc[13] - originY) * globalInvScale);
+        inst.modelMatrixCols[14] = static_cast<float>((mc[2] * meshCenter[0] + mc[6] * meshCenter[1] + mc[10] * meshCenter[2] + mc[14] - originZ) * globalInvScale);
+        inst.modelMatrixCols[15] = static_cast<float>(mc[15]);
+        for (int c = 0; c < 4; ++c) {
+            inst.objectColor[c] = item.objectColor[static_cast<std::size_t>(c)];
+        }
+        inst.objectPassId = item.objectPassId;
+        if (!std::isfinite(item.objectRandomId) || item.objectRandomId < 0.0f || item.objectRandomId > 1.0f) {
+            throw std::invalid_argument("GraphicsHub::draw (Cycles): objectRandomId must be finite and in [0.0, 1.0]");
+        }
+        inst.objectRandomId = item.objectRandomId;
         instRecs.push_back(inst);
     }
 
@@ -4987,18 +5837,31 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
     for (const auto& l : art.lights()) {
         cycles_ipc::LightRecord lr{};
         lr.kind = static_cast<std::uint8_t>(l.kind);
+        lr.position[0] = static_cast<float>((l.position[0] - originX) * globalInvScale);
+        lr.position[1] = static_cast<float>((l.position[1] - originY) * globalInvScale);
+        lr.position[2] = static_cast<float>((l.position[2] - originZ) * globalInvScale);
         for (int c = 0; c < 3; ++c) {
-            lr.position[c] = static_cast<float>(l.position[static_cast<std::size_t>(c)]);
             lr.direction[c] = static_cast<float>(l.direction[static_cast<std::size_t>(c)]);
             lr.color[c] = l.color[static_cast<std::size_t>(c)];
         }
         // Normalize Filament lux/cd scale into physical Cycles strength
+        const double lightScale = (l.kind == stucanvas::art::LightKind::Directional) ? 1.0 : (globalInvScale * globalInvScale);
         lr.intensity = (l.kind == stucanvas::art::LightKind::Directional)
             ? static_cast<float>(std::max(0.5, l.intensity * 0.000025))
-            : static_cast<float>(std::max(1.0, l.intensity * 0.00025));
+            : static_cast<float>(std::max(1e-30, l.intensity * 0.00025 * lightScale));
         lr.spotInnerConeRad = l.spotInnerConeRad;
         lr.spotOuterConeRad = l.spotOuterConeRad;
         lightRecs.push_back(lr);
+    }
+
+    const auto& env = art.environment();
+    std::uint64_t worldGraphLocalOffset = 0U;
+    std::uint64_t worldGraphBytesLen = 0U;
+    if (!env.worldGraph.nodes.empty()) {
+        const auto encodedWorld = cycles_graph::encode(env.worldGraph, resolveTex);
+        worldGraphLocalOffset = graphBlob.size();
+        worldGraphBytesLen = encodedWorld.size();
+        graphBlob.append(encodedWorld);
     }
 
     const std::size_t headerTableBytes =
@@ -5016,12 +5879,17 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
     const std::size_t texOffset = idxOffset + idxBytes;
     const std::size_t volOffset = texOffset + texBlob.size();
     const std::size_t volBytes = volBlob.size() * sizeof(float);
-    const std::size_t totalSceneBytes = std::max<std::size_t>(64U, volOffset + volBytes);
+    const std::size_t graphOffset = volOffset + volBytes;
+    const std::size_t totalSceneBytes = std::max<std::size_t>(64U, graphOffset + graphBlob.size());
+    for (auto& material : matRecs) {
+        material.graphOffset += graphOffset;
+    }
 
     for (auto& mr : meshRecs) {
         if (mr.vertexCount > 0 || mr.triangleCount > 0) {
             mr.positionsOffset += posOffset;
             mr.indicesOffset += idxOffset;
+            if (mr.uvsOffset != 0U) mr.uvsOffset += posOffset;
         }
     }
     for (auto& tr : texRecs) {
@@ -5065,12 +5933,12 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
         writeVec(idxBlob.data(), idxBytes);
         writeVec(texBlob.data(), texBlob.size());
         writeVec(volBlob.data(), volBytes);
+        writeVec(graphBlob.data(), graphBlob.size());
         ::munmap(sceneMap, totalSceneBytes);
     }
 
     Impl::PendingTask task{};
     task.kind = Impl::PendingTask::Kind::RenderCycles3D;
-    task.target = target;
     task.cyclesSceneFd = Impl::wrapFd(sceneFd);
     task.assignedTimeline = ++nextTimelineVal;
 
@@ -5083,20 +5951,36 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
     h.maxBounces = std::max(1U, config.rayTraceMaxBounces);
     h.deviceKind = static_cast<std::uint8_t>(cycles_ipc::DeviceKind::Auto);
     h.useDenoise = config.rayTraceDenoise ? 1U : 0U;
+    h.cameraOrthographic = (config.camera.projection == CameraProjection::Orthographic ||
+                            config.cyclesCameraType == CyclesCameraType::Orthographic) ? 1U : 0U;
+    h.cameraPanoramic = (config.cyclesCameraType == CyclesCameraType::PanoramicEquirectangular) ? 1U : 0U;
+    h.dofApertureRadius = std::max(0.0f, config.cyclesDofApertureRadius);
+    h.dofFocusDistance = std::max(0.01f, config.cyclesDofFocusDistance);
     h.volumeMaterialCount = static_cast<std::uint32_t>(volMatRecs.size());
     h.volumeCount = static_cast<std::uint32_t>(volRecs.size());
     h.exposure = 1.0f;
-    h.cameraEye[0] = config.camera.eye.x;
-    h.cameraEye[1] = config.camera.eye.y;
-    h.cameraEye[2] = config.camera.eye.z;
-    h.cameraTarget[0] = config.camera.target.x;
-    h.cameraTarget[1] = config.camera.target.y;
-    h.cameraTarget[2] = config.camera.target.z;
+    h.cameraEye[0] = 0.0;
+    h.cameraEye[1] = 0.0;
+    h.cameraEye[2] = 0.0;
+    h.cameraTarget[0] = (config.camera.target.x - originX) * globalInvScale;
+    h.cameraTarget[1] = (config.camera.target.y - originY) * globalInvScale;
+    h.cameraTarget[2] = (config.camera.target.z - originZ) * globalInvScale;
     h.cameraUp[0] = config.camera.up.x;
     h.cameraUp[1] = config.camera.up.y;
     h.cameraUp[2] = config.camera.up.z;
     h.fovDegrees = config.camera.fovDegrees;
-    const auto& env = art.environment();
+    const double scaledNear = config.camera.nearPlane * globalInvScale;
+    const double scaledFar = config.camera.farPlane * globalInvScale;
+    h.cameraNearPlane = (globalInvScale != 1.0 && scaledNear < 1e-5) ? config.camera.nearPlane : scaledNear;
+    h.cameraFarPlane = (globalInvScale != 1.0 && scaledFar < 1.0) ? std::max(config.camera.farPlane, 1000.0) : scaledFar;
+    const double orthoScale = (globalInvScale != 1.0 &&
+        std::max({std::abs(config.camera.orthoLeft), std::abs(config.camera.orthoRight),
+                  std::abs(config.camera.orthoBottom), std::abs(config.camera.orthoTop)}) > 1e5)
+        ? globalInvScale : 1.0;
+    h.orthoLeft = config.camera.orthoLeft * orthoScale;
+    h.orthoRight = config.camera.orthoRight * orthoScale;
+    h.orthoBottom = config.camera.orthoBottom * orthoScale;
+    h.orthoTop = config.camera.orthoTop * orthoScale;
     for (int c = 0; c < 3; ++c) {
         h.envSkyColor[c] = env.skyColor[static_cast<std::size_t>(c)];
         h.envHorizonColor[c] = env.horizonColor[static_cast<std::size_t>(c)];
@@ -5111,421 +5995,24 @@ GpuImageHandle GraphicsHub::Impl::dispatchCyclesScene3D(
     h.meshCount = static_cast<std::uint32_t>(meshRecs.size());
     h.instanceCount = static_cast<std::uint32_t>(instRecs.size());
     h.lightCount = static_cast<std::uint32_t>(lightRecs.size());
+    h.passKind = static_cast<std::uint8_t>(config.cyclesPass);
+    h.transparentFilm = config.cyclesTransparentFilm ? 1U : 0U;
+    h.sceneTime = config.cyclesSceneTime;
+    h.sceneFrame = config.cyclesSceneFrame;
+    if (!config.cyclesAovName.empty()) {
+        std::memcpy(h.aovName, config.cyclesAovName.data(), config.cyclesAovName.size());
+    }
     h.sceneMemfdBytes = totalSceneBytes;
-    h.outputMemfdBytes = static_cast<std::uint64_t>(width) * height * 4U;
+    h.outputMemfdBytes = static_cast<std::uint64_t>(width) * height * passComponentCount * sizeof(float);
+    h.worldGraphOffset = worldGraphBytesLen > 0U ? (graphOffset + worldGraphLocalOffset) : 0U;
+    h.worldGraphBytes = worldGraphBytesLen;
 
-    pendingTasks.push_back(std::move(task));
-    return target;
-}
-
-GpuImageHandle GraphicsHub::Impl::dispatchLuisaScene3D(
-    std::uint32_t width,
-    std::uint32_t height,
-    const stucanvas::geometry::GeometryGraph& geometry,
-    const stucanvas::art::ArtStore& art,
-    const ArtScene3DConfig& config) {
-    if (width == 0 || height == 0) {
-        throw std::runtime_error("GraphicsHub::drawScene3D(LuisaRender): invalid arguments");
+    // Do not mark an image pending until serialization and all other fallible preparation have succeeded.
+    if (pendingTasks.size() == pendingTasks.capacity()) {
+        pendingTasks.reserve(pendingTasks.size() + std::max<std::size_t>(1U, pendingTasks.size() / 2U));
     }
-    const GpuImageHandle target = acquirePooledImage(width, height, 1);
-
-    {
-        std::vector<std::uint32_t> evalTargets;
-        evalTargets.reserve(config.items.size());
-        for (const auto& item : config.items) {
-            evalTargets.push_back(item.geometryNodeId);
-        }
-        geometry.evaluate(evalTargets);
-    }
-
-    Impl::PendingTask::LuisaScenePayload payload{};
-    payload.width = width;
-    payload.height = height;
-    payload.samples = std::max(1U, config.rayTraceSamples);
-    payload.maxBounces = std::max(1U, config.rayTraceMaxBounces);
-    payload.denoise = config.rayTraceDenoise;
-    payload.cameraEye = {
-        static_cast<float>(config.camera.eye.x),
-        static_cast<float>(config.camera.eye.y),
-        static_cast<float>(config.camera.eye.z),
-    };
-    payload.cameraTarget = {
-        static_cast<float>(config.camera.target.x),
-        static_cast<float>(config.camera.target.y),
-        static_cast<float>(config.camera.target.z),
-    };
-    payload.cameraUp = {
-        static_cast<float>(config.camera.up.x),
-        static_cast<float>(config.camera.up.y),
-        static_cast<float>(config.camera.up.z),
-    };
-    payload.fovDeg = config.camera.fovDegrees;
-    payload.clearColor = config.clearColor;
-
-    auto fnv1a64 = [](const void* data, std::size_t bytes, std::uint64_t seed = 14695981039346656037ULL) noexcept {
-        const auto* p = static_cast<const std::uint8_t*>(data);
-        std::uint64_t h = seed;
-        for (std::size_t i = 0; i < bytes; ++i) {
-            h ^= static_cast<std::uint64_t>(p[i]);
-            h *= 1099511628211ULL;
-        }
-        return h;
-    };
-
-    std::unordered_map<std::uint32_t, std::int32_t> texMap;
-    auto resolveTexture = [&](std::uint32_t texId) -> std::int32_t {
-        if (texId == 0) return -1;
-        if (auto it = texMap.find(texId); it != texMap.end()) return it->second;
-        const auto* t = art.findTexture(texId);
-        if (t == nullptr) return -1;
-        const auto idx = static_cast<std::int32_t>(payload.textures.size());
-        Impl::PendingTask::LuisaTextureStorage ts{};
-        ts.width = t->width;
-        ts.height = t->height;
-        ts.format = (t->format == stucanvas::art::TextureFormat::Float32Rgba) ? 1U : 0U;
-        ts.srgb = (t->format == stucanvas::art::TextureFormat::Rgba8Srgb) ? 1U : 0U;
-        ts.wrapU = static_cast<std::uint8_t>(t->wrapU);
-        ts.wrapV = static_cast<std::uint8_t>(t->wrapV);
-        ts.filter = (t->minFilter == stucanvas::art::TextureFilter::Nearest) ? 0U : 1U;
-
-        const std::uint8_t* rawPtr = nullptr;
-        std::size_t rawBytes = 0;
-        if (t->format == stucanvas::art::TextureFormat::Float32Rgba) {
-            rawBytes = t->floatPixels.size() * sizeof(float);
-            rawPtr = reinterpret_cast<const std::uint8_t*>(t->floatPixels.data());
-        } else {
-            rawBytes = t->rgbaBytes.size();
-            rawPtr = t->rgbaBytes.data();
-        }
-        std::uint64_t th = t->contentHash;
-        if (th == 0) {
-            th = fnv1a64(&ts.width, sizeof(ts.width));
-            th = fnv1a64(&ts.height, sizeof(ts.height), th);
-            th = fnv1a64(&ts.format, sizeof(ts.format), th);
-            th = fnv1a64(&rawBytes, sizeof(rawBytes), th);
-            if (rawBytes > 0 && rawPtr != nullptr) {
-                th = fnv1a64(rawPtr, rawBytes, th);
-            }
-        }
-        ts.contentHash = th;
-        // Only copy pixel payload the first time LuisaRender sees this texture hash
-        if (rawBytes > 0 && rawPtr != nullptr && luisaSentTextureHashes.insert(th).second) {
-            ts.bytes.assign(rawPtr, rawPtr + rawBytes);
-        }
-        payload.textures.push_back(std::move(ts));
-        texMap.emplace(texId, idx);
-        return idx;
-    };
-
-    std::unordered_map<std::uint32_t, std::uint32_t> matMap;
-    auto resolveMaterial = [&](std::uint32_t matId) -> std::uint32_t {
-        if (auto it = matMap.find(matId); it != matMap.end()) {
-            return it->second;
-        }
-        StucanvasLuisaMaterialDesc mdesc{};
-        mdesc.baseColor[0] = 0.8f;
-        mdesc.baseColor[1] = 0.8f;
-        mdesc.baseColor[2] = 0.85f;
-        mdesc.baseColor[3] = 1.0f;
-        mdesc.roughness = 0.45f;
-        mdesc.ior = 1.5f;
-        mdesc.normalScale = 1.0f;
-        mdesc.baseColorTexIdx = -1;
-        mdesc.normalTexIdx = -1;
-        mdesc.metallicRoughnessTexIdx = -1;
-        mdesc.aoTexIdx = -1;
-        mdesc.emissiveTexIdx = -1;
-        mdesc.doubleSided = 1;
-        mdesc.remapRoughness = 1;
-        mdesc.mappingMode = static_cast<std::uint8_t>(stucanvas::art::TextureMappingMode::TriplanarSmart);
-        mdesc.triplanarSharpness = 6.0f;
-        mdesc.uvScaleX = 1.0f;
-        mdesc.uvScaleY = 1.0f;
-
-        if (const auto* lm = art.findLuisaMaterial(matId); lm != nullptr) {
-            for (int c = 0; c < 4; ++c) mdesc.baseColor[c] = lm->baseColor[static_cast<std::size_t>(c)];
-            mdesc.metallic = lm->metallic;
-            mdesc.roughness = lm->roughness;
-            mdesc.ior = lm->ior;
-            for (int c = 0; c < 3; ++c) mdesc.emissive[c] = lm->emissive[static_cast<std::size_t>(c)];
-            mdesc.emissiveIntensity = lm->emissiveIntensity;
-            mdesc.normalScale = lm->normalScale;
-            mdesc.clearCoat = lm->clearCoat;
-            mdesc.clearCoatRoughness = lm->clearCoatRoughness;
-            for (int c = 0; c < 3; ++c) mdesc.sheenColor[c] = lm->sheenColor[static_cast<std::size_t>(c)];
-            mdesc.sheenRoughness = lm->sheenRoughness;
-            mdesc.anisotropy = lm->anisotropy;
-            mdesc.specularTransmission = lm->specularTransmission;
-            mdesc.diffuseTransmission = lm->diffuseTransmission;
-            mdesc.specularTint = lm->specularTint;
-            mdesc.sheenTint = lm->sheenTint;
-            mdesc.flatness = lm->flatness;
-            mdesc.baseColorTexIdx = resolveTexture(lm->baseColorMapId);
-            mdesc.normalTexIdx = resolveTexture(lm->normalMapId);
-            mdesc.metallicRoughnessTexIdx = resolveTexture(lm->metallicRoughnessMapId);
-            mdesc.aoTexIdx = resolveTexture(lm->aoMapId);
-            mdesc.emissiveTexIdx = resolveTexture(lm->emissiveMapId);
-            mdesc.surfaceModel = static_cast<std::uint8_t>(lm->surfaceModel);
-            mdesc.thin = lm->thin ? 1U : 0U;
-            mdesc.remapRoughness = lm->remapRoughness ? 1U : 0U;
-            mdesc.doubleSided = lm->doubleSided ? 1U : 0U;
-            mdesc.mappingMode = static_cast<std::uint8_t>(lm->mappingMode);
-            mdesc.triplanarSharpness = lm->triplanarSharpness;
-            mdesc.uvScaleX = lm->uvScaleX;
-            mdesc.uvScaleY = lm->uvScaleY;
-            mdesc.uvOffsetX = lm->uvOffsetX;
-            mdesc.uvOffsetY = lm->uvOffsetY;
-            mdesc.uvRotationRad = lm->uvRotationRad;
-        } else if (const auto* fm = art.findMaterial(matId); fm != nullptr) {
-            for (int c = 0; c < 4; ++c) mdesc.baseColor[c] = fm->baseColor[static_cast<std::size_t>(c)];
-            mdesc.metallic = fm->metallic;
-            mdesc.roughness = fm->roughness;
-            mdesc.ior = fm->ior;
-            for (int c = 0; c < 3; ++c) mdesc.emissive[c] = fm->emissive[static_cast<std::size_t>(c)];
-            mdesc.emissiveIntensity = fm->emissiveIntensity;
-            mdesc.normalScale = fm->normalScale;
-            mdesc.clearCoat = fm->clearCoat;
-            mdesc.clearCoatRoughness = fm->clearCoatRoughness;
-            for (int c = 0; c < 3; ++c) mdesc.sheenColor[c] = fm->sheenColor[static_cast<std::size_t>(c)];
-            mdesc.sheenRoughness = fm->sheenRoughness;
-            mdesc.anisotropy = fm->anisotropy;
-            mdesc.baseColorTexIdx = resolveTexture(fm->baseColorMapId);
-            mdesc.normalTexIdx = resolveTexture(fm->normalMapId);
-            mdesc.metallicRoughnessTexIdx = resolveTexture(fm->metallicRoughnessMapId);
-            mdesc.aoTexIdx = resolveTexture(fm->aoMapId);
-            mdesc.emissiveTexIdx = resolveTexture(fm->emissiveMapId);
-            mdesc.doubleSided = fm->doubleSided ? 1U : 0U;
-            mdesc.mappingMode = static_cast<std::uint8_t>(fm->mappingMode);
-            mdesc.triplanarSharpness = fm->triplanarSharpness;
-            mdesc.uvScaleX = fm->uvScaleX;
-            mdesc.uvScaleY = fm->uvScaleY;
-            mdesc.uvOffsetX = fm->uvOffsetX;
-            mdesc.uvOffsetY = fm->uvOffsetY;
-            mdesc.uvRotationRad = fm->uvRotationRad;
-        }
-
-        const auto idx = static_cast<std::uint32_t>(payload.materials.size());
-        payload.materials.push_back(mdesc);
-        matMap.emplace(matId, idx);
-        return idx;
-    };
-
-    const auto& assets = geometry.assets();
-    std::unordered_map<std::uint64_t, std::uint32_t> meshMap;
-    for (const auto& item : config.items) {
-        const auto& gnode = geometry.node(item.geometryNodeId);
-        std::uint32_t matId = item.overrideMaterialId;
-        if (matId == 0) {
-            matId = (gnode.artMaterialId != 0) ? gnode.artMaterialId : art.boundMaterialForGeometry(item.geometryNodeId);
-        }
-        if (gnode.outputTag == stucanvas::geometry::AssetKind::Volume3d) {
-            const auto& vrec = assets.volume3(gnode.output);
-            const float* dPtr = assets.volume3Density(vrec);
-            if (vrec.width == 0 || vrec.height == 0 || vrec.depth == 0 || dPtr == nullptr) {
-                continue;
-            }
-            Impl::PendingTask::LuisaVolumeStorage vs{};
-            vs.desc.width = vrec.width;
-            vs.desc.height = vrec.height;
-            vs.desc.depth = vrec.depth;
-            vs.desc.boundsMin[0] = static_cast<float>(vrec.boundsMin.x);
-            vs.desc.boundsMin[1] = static_cast<float>(vrec.boundsMin.y);
-            vs.desc.boundsMin[2] = static_cast<float>(vrec.boundsMin.z);
-            vs.desc.boundsMax[0] = static_cast<float>(vrec.boundsMax.x);
-            vs.desc.boundsMax[1] = static_cast<float>(vrec.boundsMax.y);
-            vs.desc.boundsMax[2] = static_cast<float>(vrec.boundsMax.z);
-            for (int r = 0; r < 4; ++r) {
-                for (int c = 0; c < 4; ++c) {
-                    vs.desc.modelMatrixRowMajor[r * 4 + c] =
-                        static_cast<float>(item.modelMatrix.cols[static_cast<std::size_t>(c * 4 + r)]);
-                }
-            }
-            // Affine inverse (rotation/scale + translation)
-            {
-                const float* m = vs.desc.modelMatrixRowMajor;
-                const float a00 = m[0], a01 = m[1], a02 = m[2];
-                const float a10 = m[4], a11 = m[5], a12 = m[6];
-                const float a20 = m[8], a21 = m[9], a22 = m[10];
-                const float det =
-                    a00 * (a11 * a22 - a12 * a21) -
-                    a01 * (a10 * a22 - a12 * a20) +
-                    a02 * (a10 * a21 - a11 * a20);
-                float* inv = vs.desc.invModelMatrixRowMajor;
-                if (std::abs(det) > 1e-8f) {
-                    const float idet = 1.0f / det;
-                    inv[0] = (a11 * a22 - a12 * a21) * idet;
-                    inv[1] = (a02 * a21 - a01 * a22) * idet;
-                    inv[2] = (a01 * a12 - a02 * a11) * idet;
-                    inv[4] = (a12 * a20 - a10 * a22) * idet;
-                    inv[5] = (a00 * a22 - a02 * a20) * idet;
-                    inv[6] = (a02 * a10 - a00 * a12) * idet;
-                    inv[8] = (a10 * a21 - a11 * a20) * idet;
-                    inv[9] = (a01 * a20 - a00 * a21) * idet;
-                    inv[10] = (a00 * a11 - a01 * a10) * idet;
-                    inv[3] = -(inv[0] * m[3] + inv[1] * m[7] + inv[2] * m[11]);
-                    inv[7] = -(inv[4] * m[3] + inv[5] * m[7] + inv[6] * m[11]);
-                    inv[11] = -(inv[8] * m[3] + inv[9] * m[7] + inv[10] * m[11]);
-                } else {
-                    inv[0] = inv[5] = inv[10] = inv[15] = 1.0f;
-                }
-                inv[12] = inv[13] = inv[14] = 0.0f;
-                inv[15] = 1.0f;
-            }
-            vs.desc.contentHash = vrec.contentHash;
-            stucanvas::art::VolumeMaterialNode vm{};
-            if (const auto* foundVm = art.findVolumeMaterial(matId); foundVm != nullptr) {
-                vm = *foundVm;
-            }
-            for (int c = 0; c < 3; ++c) {
-                vs.desc.scatteringColor[c] = vm.scatteringColor[static_cast<std::size_t>(c)];
-                vs.desc.absorptionColor[c] = vm.absorptionColor[static_cast<std::size_t>(c)];
-                vs.desc.emissionColor[c] = vm.emissionColor[static_cast<std::size_t>(c)];
-            }
-            vs.desc.densityScale = vm.densityScale;
-            vs.desc.anisotropy = vm.anisotropy;
-            vs.desc.emissionStrength = vm.emissionStrength;
-            vs.desc.blackbodyIntensity = vm.blackbodyIntensity;
-
-            const float* tPtr = assets.volume3Temperature(vrec);
-            const float* fPtr = assets.volume3Flame(vrec);
-            const float band = static_cast<float>(std::max(1e-4, vrec.voxelSize * 2.0));
-            vs.voxelsRgba.resize(static_cast<std::size_t>(vrec.voxelCount) * 4U);
-            float maxD = 0.0f;
-            for (std::uint32_t k = 0; k < vrec.voxelCount; ++k) {
-                const float d = (vrec.fieldKind == stucanvas::geometry::VolumeFieldKind::LevelSet)
-                    ? std::clamp(1.0f - dPtr[k] / band, 0.0f, 1.0f)
-                    : std::max(0.0f, dPtr[k]);
-                maxD = std::max(maxD, d);
-                vs.voxelsRgba[k * 4U + 0U] = d;
-                vs.voxelsRgba[k * 4U + 1U] = tPtr ? tPtr[k] : 0.0f;
-                vs.voxelsRgba[k * 4U + 2U] = fPtr ? fPtr[k] : 0.0f;
-                vs.voxelsRgba[k * 4U + 3U] = 0.0f;
-            }
-            vs.desc.maxDensity = std::max(1e-4f, maxD);
-            payload.volumes.push_back(std::move(vs));
-            continue;
-        }
-        const std::uint32_t matIdx = resolveMaterial(matId);
-        const auto& matDesc = payload.materials[matIdx];
-
-        const std::uint64_t meshKey =
-            (static_cast<std::uint64_t>(item.geometryNodeId) << 32U) | static_cast<std::uint64_t>(matIdx);
-        std::uint32_t meshIdx = 0;
-        if (auto it = meshMap.find(meshKey); it != meshMap.end() && item.customUvs.empty()) {
-            meshIdx = it->second;
-        } else {
-            const auto& meshRec = assets.mesh3(gnode.output);
-            const double* pPtr = assets.mesh3Positions(meshRec);
-            const std::uint32_t* iPtr = assets.mesh3Indices(meshRec);
-            if (meshRec.positionCount == 0 || meshRec.triangleCount == 0 || pPtr == nullptr || iPtr == nullptr) {
-                continue;
-            }
-            Impl::PendingTask::LuisaMeshStorage ms{};
-            const std::uint32_t vCount = meshRec.positionCount;
-            const std::uint32_t tCount = meshRec.triangleCount;
-            computeCreaseSplitCornerNormals(pPtr, vCount, iPtr, tCount, ms.normals);
-
-            const bool hasCustomUvs =
-                (!item.customUvs.empty() && item.customUvs.size() == static_cast<std::size_t>(vCount) * 2U);
-            const bool useTriplanar =
-                !hasCustomUvs &&
-                matDesc.mappingMode == static_cast<std::uint8_t>(stucanvas::art::TextureMappingMode::TriplanarSmart);
-            const float cosR = std::cos(matDesc.uvRotationRad);
-            const float sinR = std::sin(matDesc.uvRotationRad);
-            auto transformUv = [&](float u, float v) -> std::pair<float, float> {
-                const float su = u * matDesc.uvScaleX;
-                const float sv = v * matDesc.uvScaleY;
-                const float ru = su * cosR - sv * sinR + matDesc.uvOffsetX;
-                const float rv = su * sinR + sv * cosR + matDesc.uvOffsetY;
-                return {ru, rv};
-            };
-
-            ms.positions.reserve(static_cast<std::size_t>(tCount) * 9U);
-            ms.uvs.reserve(static_cast<std::size_t>(tCount) * 6U);
-            ms.indices.resize(static_cast<std::size_t>(tCount) * 3U);
-
-            std::uint32_t outVert = 0;
-            for (std::uint32_t t = 0; t < tCount; ++t) {
-                // Compute triangle face normal for Smart Triplanar projection
-                int domAxis = 1; // 0=X, 1=Y, 2=Z
-                if (useTriplanar) {
-                    const std::uint32_t i0 = iPtr[t * 3U + 0U];
-                    const std::uint32_t i1 = iPtr[t * 3U + 1U];
-                    const std::uint32_t i2 = iPtr[t * 3U + 2U];
-                    if (i0 < vCount && i1 < vCount && i2 < vCount) {
-                        const double ax = pPtr[i1 * 3U + 0U] - pPtr[i0 * 3U + 0U];
-                        const double ay = pPtr[i1 * 3U + 1U] - pPtr[i0 * 3U + 1U];
-                        const double az = pPtr[i1 * 3U + 2U] - pPtr[i0 * 3U + 2U];
-                        const double bx = pPtr[i2 * 3U + 0U] - pPtr[i0 * 3U + 0U];
-                        const double by = pPtr[i2 * 3U + 1U] - pPtr[i0 * 3U + 1U];
-                        const double bz = pPtr[i2 * 3U + 2U] - pPtr[i0 * 3U + 2U];
-                        const double fnx = std::abs(ay * bz - az * by);
-                        const double fny = std::abs(az * bx - ax * bz);
-                        const double fnz = std::abs(ax * by - ay * bx);
-                        if (fnx >= fny && fnx >= fnz) domAxis = 0;
-                        else if (fny >= fnx && fny >= fnz) domAxis = 1;
-                        else domAxis = 2;
-                    }
-                }
-                for (std::uint32_t c = 0; c < 3U; ++c) {
-                    const std::uint32_t vi = iPtr[t * 3U + c];
-                    if (vi < vCount) {
-                        const float px = static_cast<float>(pPtr[vi * 3U + 0U]);
-                        const float py = static_cast<float>(pPtr[vi * 3U + 1U]);
-                        const float pz = static_cast<float>(pPtr[vi * 3U + 2U]);
-                        ms.positions.push_back(px);
-                        ms.positions.push_back(py);
-                        ms.positions.push_back(pz);
-                        float rawU = 0.0f, rawV = 0.0f;
-                        if (hasCustomUvs) {
-                            rawU = item.customUvs[vi * 2U + 0U];
-                            rawV = item.customUvs[vi * 2U + 1U];
-                        } else if (useTriplanar) {
-                            if (domAxis == 0) { rawU = pz; rawV = py; }
-                            else if (domAxis == 1) { rawU = px; rawV = pz; }
-                            else { rawU = px; rawV = py; }
-                        } else {
-                            rawU = px;
-                            rawV = pz;
-                        }
-                        const auto [tu, tv] = transformUv(rawU, rawV);
-                        ms.uvs.push_back(tu);
-                        ms.uvs.push_back(tv);
-                    } else {
-                        ms.positions.push_back(0.0f);
-                        ms.positions.push_back(0.0f);
-                        ms.positions.push_back(0.0f);
-                        ms.uvs.push_back(0.0f);
-                        ms.uvs.push_back(0.0f);
-                    }
-                    ms.indices[t * 3U + c] = outVert++;
-                }
-            }
-            meshIdx = static_cast<std::uint32_t>(payload.meshes.size());
-            payload.meshes.push_back(std::move(ms));
-            if (item.customUvs.empty()) {
-                meshMap.emplace(meshKey, meshIdx);
-            }
-        }
-
-        StucanvasLuisaInstanceDesc inst{};
-        inst.meshIndex = meshIdx;
-        inst.materialIndex = matIdx;
-        // Convert column-major Mat4d to row-major float[16]
-        for (int r = 0; r < 4; ++r) {
-            for (int c = 0; c < 4; ++c) {
-                inst.modelMatrixRowMajor[r * 4 + c] = static_cast<float>(item.modelMatrix.cols[static_cast<std::size_t>(c * 4 + r)]);
-            }
-        }
-        payload.instances.push_back(inst);
-    }
-
-    Impl::PendingTask task{};
-    task.kind = Impl::PendingTask::Kind::RenderLuisa3D;
+    const auto target = acquirePooledImage(width, height, 1);
     task.target = target;
-    task.assignedTimeline = ++nextTimelineVal;
-    task.luisaPayload = std::move(payload);
-
     pendingTasks.push_back(std::move(task));
     return target;
 }
@@ -5561,7 +6048,8 @@ GpuImageHandle GraphicsHub::blendImages(GpuImageHandle background,
                                           const std::vector<BlendLayer>& layers,
                                           std::uint32_t width,
                                           std::uint32_t height,
-                                          std::uint8_t msaaSamples) {
+                                          std::uint8_t msaaSamples,
+                                          const BlendCustomShader* customShader) {
     if (impl_ == nullptr || !impl_->shaderObjectEnabled || impl_->blendShader == VK_NULL_HANDLE) {
         throw std::runtime_error("GraphicsHub::blendImages: VK_EXT_shader_object not active");
     }
@@ -5575,12 +6063,13 @@ GpuImageHandle GraphicsHub::blendImages(GpuImageHandle background,
             outH = bgSlot.height;
         }
     }
-    if (layers.size() > 16) {
-        throw std::runtime_error("GraphicsHub::blendImages: max 16 layers per dispatch");
-    }
     for (const auto& l : layers) {
         auto& lSlot = impl_->getImageSlot(l.image);
         lSlot.lastUsedEpoch = impl_->currentEpoch;
+        if (l.maskMode != BlendMaskMode::None && l.maskImage.slot != 0) {
+            auto& mSlot = impl_->getImageSlot(l.maskImage);
+            mSlot.lastUsedEpoch = impl_->currentEpoch;
+        }
         if (outW == 0 || outH == 0) {
             outW = lSlot.width;
             outH = lSlot.height;
@@ -5590,17 +6079,81 @@ GpuImageHandle GraphicsHub::blendImages(GpuImageHandle background,
         throw std::runtime_error("GraphicsHub::blendImages: non-zero output dimensions required");
     }
 
-    const GpuImageHandle target = impl_->acquirePooledImage(outW, outH, msaaSamples);
-    const std::uint64_t signalVal = impl_->nextTimelineVal.fetch_add(1, std::memory_order_relaxed) + 1;
+    // Stateless zIndex ordering (preserve submission order for equal zIndex)
+    std::vector<BlendLayer> sortedLayers = layers;
+    if (sortedLayers.size() > 1U) {
+        std::stable_sort(sortedLayers.begin(), sortedLayers.end(), [](const BlendLayer& a, const BlendLayer& b) {
+            return a.zIndex < b.zIndex;
+        });
+    }
 
-    Impl::PendingTask task{};
-    task.kind = Impl::PendingTask::Kind::BlendImages;
-    task.target = target;
-    task.background = background;
-    task.blendLayers = layers;
-    task.assignedTimeline = signalVal;
-    impl_->pendingTasks.push_back(std::move(task));
-    return target;
+    auto texturesForLayer = [](const BlendLayer& l) -> std::size_t {
+        return (l.maskMode != BlendMaskMode::None && l.maskImage.slot != 0) ? 2U : 1U;
+    };
+
+    if (customShader != nullptr && !customShader->slangSource.empty()) {
+        std::size_t totalTex = 0U;
+        for (const auto& l : sortedLayers) totalTex += texturesForLayer(l);
+        if (totalTex > 16U) {
+            throw std::runtime_error("GraphicsHub::blendImages(customShader): max 16 sampled layer/mask textures per dispatch");
+        }
+        const GpuImageHandle target = impl_->acquirePooledImage(outW, outH, msaaSamples);
+        const std::uint64_t signalVal = impl_->nextTimelineVal.fetch_add(1, std::memory_order_relaxed) + 1;
+        Impl::PendingTask task{};
+        task.kind = Impl::PendingTask::Kind::BlendImages;
+        task.target = target;
+        task.background = background;
+        task.blendLayers = std::move(sortedLayers);
+        task.blendCustomShader = *customShader;
+        task.assignedTimeline = signalVal;
+        impl_->pendingTasks.push_back(std::move(task));
+        return target;
+    }
+
+    // Empty layers with background or multi-pass auto-chunking when > 16 sampled textures
+    if (sortedLayers.empty()) {
+        const GpuImageHandle target = impl_->acquirePooledImage(outW, outH, msaaSamples);
+        const std::uint64_t signalVal = impl_->nextTimelineVal.fetch_add(1, std::memory_order_relaxed) + 1;
+        Impl::PendingTask task{};
+        task.kind = Impl::PendingTask::Kind::BlendImages;
+        task.target = target;
+        task.background = background;
+        task.assignedTimeline = signalVal;
+        impl_->pendingTasks.push_back(std::move(task));
+        return target;
+    }
+
+    GpuImageHandle curBg = background;
+    std::uint64_t curBgTimeline = 0U;
+    std::size_t cursor = 0U;
+    while (cursor < sortedLayers.size()) {
+        std::vector<BlendLayer> batch;
+        std::size_t texCount = 0U;
+        while (cursor < sortedLayers.size()) {
+            const std::size_t needed = texturesForLayer(sortedLayers[cursor]);
+            if (!batch.empty() && texCount + needed > 16U) {
+                break;
+            }
+            batch.push_back(sortedLayers[cursor]);
+            if (curBgTimeline > 0U) {
+                batch.back().waitTimelineValue = std::max(batch.back().waitTimelineValue, curBgTimeline);
+            }
+            texCount += needed;
+            ++cursor;
+        }
+        const GpuImageHandle target = impl_->acquirePooledImage(outW, outH, msaaSamples);
+        const std::uint64_t signalVal = impl_->nextTimelineVal.fetch_add(1, std::memory_order_relaxed) + 1;
+        Impl::PendingTask task{};
+        task.kind = Impl::PendingTask::Kind::BlendImages;
+        task.target = target;
+        task.background = curBg;
+        task.blendLayers = std::move(batch);
+        task.assignedTimeline = signalVal;
+        impl_->pendingTasks.push_back(std::move(task));
+        curBg = target;
+        curBgTimeline = signalVal;
+    }
+    return curBg;
 }
 
 GpuImageHandle GraphicsHub::reduceCompositeDag(const std::vector<CompositeNode>& nodes,
@@ -5764,42 +6317,39 @@ GpuImageHandle GraphicsHub::reduceCompositeDag(const std::vector<CompositeNode>&
     return rootRes.image;
 }
 
-GpuTimelineSync GraphicsHub::submitAndReclaim() {
-    if (impl_ == nullptr) {
-        throw std::runtime_error("GraphicsHub::submitAndReclaim: null hub");
-    }
-
-    ++impl_->currentEpoch;
-    impl_->reclaimCompleted(false);
-    auto tasks = std::move(impl_->pendingTasks);
-    impl_->pendingTasks.clear();
+void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
+    reclaimCompleted(false);
+    auto& tasks = batch.tasks;
 
     for (auto& task : tasks) {
-        if (task.target.slot != 0 && task.target.slot <= impl_->images.size()) {
-            auto& ts = impl_->images[task.target.slot - 1];
-            if (ts.alive) {
-                ts.pendingWrite = false;
-                ts.lastUsedEpoch = impl_->currentEpoch;
+        {
+            std::lock_guard<std::mutex> lock(poolMutex);
+            if (task.target.slot != 0 && task.target.slot <= images.size()) {
+                auto& ts = images[task.target.slot - 1];
+                if (ts.alive) {
+                    ts.pendingWrite = false;
+                    ts.lastUsedEpoch = batch.epoch;
+                }
             }
-        }
-        if (task.background.slot != 0 && task.background.slot <= impl_->images.size()) {
-            auto& bs = impl_->images[task.background.slot - 1];
-            if (bs.alive) {
-                bs.lastUsedEpoch = impl_->currentEpoch;
+            if (task.background.slot != 0 && task.background.slot <= images.size()) {
+                auto& bs = images[task.background.slot - 1];
+                if (bs.alive) {
+                    bs.lastUsedEpoch = batch.epoch;
+                }
             }
-        }
-        for (const auto& bl : task.blendLayers) {
-            if (bl.image.slot != 0 && bl.image.slot <= impl_->images.size()) {
-                auto& ls = impl_->images[bl.image.slot - 1];
-                if (ls.alive) {
-                    ls.lastUsedEpoch = impl_->currentEpoch;
+            for (const auto& bl : task.blendLayers) {
+                if (bl.image.slot != 0 && bl.image.slot <= images.size()) {
+                    auto& ls = images[bl.image.slot - 1];
+                    if (ls.alive) {
+                        ls.lastUsedEpoch = batch.epoch;
+                    }
                 }
             }
         }
         switch (task.kind) {
             case Impl::PendingTask::Kind::RenderSvgX: {
-                auto& slot = impl_->getImageSlot(task.target);
-                auto surface = impl_->wrapImageSurface(slot);
+                auto& slot = getImageSlot(task.target);
+                auto surface = wrapImageSurface(slot);
                 if (!surface) {
                     throw std::runtime_error("GraphicsHub::submit(RenderSvgX): failed to wrap VkImage");
                 }
@@ -5813,149 +6363,46 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     }
                     canvas->concat(SkM44::ColMajor(colMajor));
                 }
-                if (task.svgDoc.width > 0.0 && task.svgDoc.height > 0.0) {
-                    const SkScalar sx = static_cast<SkScalar>(slot.width) / static_cast<SkScalar>(task.svgDoc.width);
-                    const SkScalar sy = static_cast<SkScalar>(slot.height) / static_cast<SkScalar>(task.svgDoc.height);
-                    canvas->scale(sx, sy);
+                const auto& svgDoc = task.svgDoc.read();
+                stucanvas::svgx::SvgXTransform rootTransform{};
+                if (svgDoc.width > 0.0 && svgDoc.height > 0.0) {
+                    rootTransform.sx = static_cast<double>(slot.width) / svgDoc.width;
+                    rootTransform.sy = static_cast<double>(slot.height) / svgDoc.height;
                 }
-                renderNode(canvas, task.svgDoc.root);
+                renderNode(canvas, svgDoc.root, rootTransform);
                 canvas->restore();
-                impl_->syncImageLayoutFromSurface(slot, surface.get());
-                impl_->grContext->flushAndSubmit(GrSyncCpu::kNo);
-                if (impl_->timelineSemaphore != VK_NULL_HANDLE && impl_->graphicsQueue != VK_NULL_HANDLE) {
+                syncImageLayoutFromSurface(slot, surface.get());
+                grContext->flushAndSubmit(GrSyncCpu::kNo);
+                if (timelineSemaphore != VK_NULL_HANDLE && graphicsQueue != VK_NULL_HANDLE) {
                     const std::uint64_t signalVal = task.assignedTimeline;
                     VkSemaphoreSubmitInfo sigInfo{
                         VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                        impl_->timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+                        timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
                     VkSubmitInfo2 syncSubmit{};
                     syncSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
                     syncSubmit.signalSemaphoreInfoCount = 1;
                     syncSubmit.pSignalSemaphoreInfos = &sigInfo;
-                    if (vkQueueSubmit2(impl_->graphicsQueue, 1, &syncSubmit, VK_NULL_HANDLE) == VK_SUCCESS) {
+                    if (vkQueueSubmit2(graphicsQueue, 1, &syncSubmit, VK_NULL_HANDLE) == VK_SUCCESS) {
                         slot.lastSignalVal = signalVal;
-                        impl_->lastSubmittedSignal = std::max(impl_->lastSubmittedSignal, signalVal);
-                    }
-                }
-                break;
-            }
-            case Impl::PendingTask::Kind::RenderLuisa3D: {
-                auto& slot = impl_->getImageSlot(task.target);
-                impl_->ensureLuisaBridge();
-
-                const auto& lp = task.luisaPayload;
-                std::vector<StucanvasLuisaTextureDesc> cTextures;
-                cTextures.reserve(lp.textures.size());
-                for (const auto& t : lp.textures) {
-                    StucanvasLuisaTextureDesc ct{};
-                    ct.width = t.width;
-                    ct.height = t.height;
-                    ct.format = t.format;
-                    ct.srgb = t.srgb;
-                    ct.wrapU = t.wrapU;
-                    ct.wrapV = t.wrapV;
-                    ct.filter = t.filter;
-                    ct.contentHash = t.contentHash;
-                    ct.data = t.bytes.empty() ? nullptr : t.bytes.data();
-                    ct.dataBytes = t.bytes.size();
-                    cTextures.push_back(ct);
-                }
-                std::vector<StucanvasLuisaMeshDesc> cMeshes;
-                cMeshes.reserve(lp.meshes.size());
-                for (const auto& m : lp.meshes) {
-                    StucanvasLuisaMeshDesc cm{};
-                    cm.positions = m.positions.data();
-                    cm.normals = m.normals.empty() ? nullptr : m.normals.data();
-                    cm.uvs = m.uvs.empty() ? nullptr : m.uvs.data();
-                    cm.indices = m.indices.data();
-                    cm.vertexCount = static_cast<std::uint32_t>(m.positions.size() / 3U);
-                    cm.triangleCount = static_cast<std::uint32_t>(m.indices.size() / 3U);
-                    cMeshes.push_back(cm);
-                }
-
-                StucanvasLuisaRenderRequest req{};
-                req.width = lp.width;
-                req.height = lp.height;
-                req.samples = lp.samples;
-                req.maxBounces = lp.maxBounces;
-                req.denoise = lp.denoise ? 1U : 0U;
-                for (int c = 0; c < 3; ++c) {
-                    req.cameraEye[c] = lp.cameraEye[static_cast<std::size_t>(c)];
-                    req.cameraTarget[c] = lp.cameraTarget[static_cast<std::size_t>(c)];
-                    req.cameraUp[c] = lp.cameraUp[static_cast<std::size_t>(c)];
-                }
-                req.fovDeg = lp.fovDeg;
-                for (int c = 0; c < 4; ++c) {
-                    req.clearColor[c] = lp.clearColor[static_cast<std::size_t>(c)];
-                }
-                req.textures = cTextures.empty() ? nullptr : cTextures.data();
-                req.textureCount = static_cast<std::uint32_t>(cTextures.size());
-                req.meshes = cMeshes.empty() ? nullptr : cMeshes.data();
-                req.meshCount = static_cast<std::uint32_t>(cMeshes.size());
-                req.materials = lp.materials.empty() ? nullptr : lp.materials.data();
-                req.materialCount = static_cast<std::uint32_t>(lp.materials.size());
-                std::vector<StucanvasLuisaVolumeDesc> cVolumes;
-                cVolumes.reserve(lp.volumes.size());
-                for (const auto& v : lp.volumes) {
-                    StucanvasLuisaVolumeDesc cv = v.desc;
-                    cv.voxelsRgba = v.voxelsRgba.empty() ? nullptr : v.voxelsRgba.data();
-                    cVolumes.push_back(cv);
-                }
-                req.instances = lp.instances.empty() ? nullptr : lp.instances.data();
-                req.instanceCount = static_cast<std::uint32_t>(lp.instances.size());
-                req.volumes = cVolumes.empty() ? nullptr : cVolumes.data();
-                req.volumeCount = static_cast<std::uint32_t>(cVolumes.size());
-
-                const std::size_t rgbaBytes = static_cast<std::size_t>(slot.width) * slot.height * 4U;
-                impl_->luisaScratchRgba.resize(rgbaBytes);
-                const int rc = impl_->luisaFnRender(
-                    impl_->luisaBridgeCtx, &req, impl_->luisaScratchRgba.data());
-                if (rc != 0) {
-                    throw std::runtime_error("GraphicsHub::submitAndReclaim(RenderLuisa3D): LuisaRender failed");
-                }
-
-                auto surface = impl_->wrapImageSurface(slot);
-                if (!surface) {
-                    throw std::runtime_error("GraphicsHub::submitAndReclaim(RenderLuisa3D): failed to wrap VkImage");
-                }
-                const SkImageInfo pmInfo = SkImageInfo::Make(
-                    static_cast<int>(slot.width),
-                    static_cast<int>(slot.height),
-                    kRGBA_8888_SkColorType,
-                    kUnpremul_SkAlphaType);
-                SkPixmap pm(pmInfo, impl_->luisaScratchRgba.data(), static_cast<std::size_t>(slot.width) * 4U);
-                surface->writePixels(pm, 0, 0);
-                impl_->syncImageLayoutFromSurface(slot, surface.get());
-                impl_->grContext->flushAndSubmit(GrSyncCpu::kNo);
-                if (impl_->timelineSemaphore != VK_NULL_HANDLE && impl_->graphicsQueue != VK_NULL_HANDLE) {
-                    const std::uint64_t signalVal = task.assignedTimeline;
-                    VkSemaphoreSubmitInfo sigInfo{
-                        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                        impl_->timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
-                    VkSubmitInfo2 syncSubmit{};
-                    syncSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-                    syncSubmit.signalSemaphoreInfoCount = 1;
-                    syncSubmit.pSignalSemaphoreInfos = &sigInfo;
-                    if (vkQueueSubmit2(impl_->graphicsQueue, 1, &syncSubmit, VK_NULL_HANDLE) == VK_SUCCESS) {
-                        slot.lastSignalVal = signalVal;
-                        impl_->lastSubmittedSignal = std::max(impl_->lastSubmittedSignal, signalVal);
+                        lastSubmittedSignal = std::max(lastSubmittedSignal, signalVal);
                     }
                 }
                 break;
             }
             case Impl::PendingTask::Kind::RenderScene3D: {
-                auto& slot = impl_->getImageSlot(task.target);
-                if (impl_->grContext) {
-                    impl_->grContext->flushAndSubmit(GrSyncCpu::kNo);
+                auto& slot = getImageSlot(task.target);
+                if (grContext) {
+                    grContext->flushAndSubmit(GrSyncCpu::kNo);
                 }
-                if (!impl_->filamentCtx) {
+                if (!filamentCtx) {
                     filament_bridge::FilamentInitInfo initInfo{};
-                    initInfo.instance = impl_->instance;
-                    initInfo.physicalDevice = impl_->physicalDevice;
-                    initInfo.device = impl_->device;
-                    initInfo.graphicsQueueFamily = impl_->graphicsQueueFamily;
+                    initInfo.instance = instance;
+                    initInfo.physicalDevice = physicalDevice;
+                    initInfo.device = device;
+                    initInfo.graphicsQueueFamily = graphicsQueueFamily;
                     initInfo.graphicsQueueIndex = 0;
-                    initInfo.debugUtilsEnabled = impl_->messengerActive;
-                    impl_->filamentCtx = std::make_unique<filament_bridge::FilamentContext>(initInfo);
+                    initInfo.debugUtilsEnabled = messengerActive;
+                    filamentCtx = std::make_unique<filament_bridge::FilamentContext>(initInfo);
                 }
                 if (slot.depthImage == VK_NULL_HANDLE) {
                     VkImageCreateInfo depthInfo{};
@@ -5970,7 +6417,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
                     depthInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
                     depthInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                    if (vma_bridge::createImage(impl_->allocator,
+                    if (vma_bridge::createImage(allocator,
                                                 &depthInfo,
                                                 &slot.depthImage,
                                                 &slot.depthAllocation) != VK_SUCCESS) {
@@ -6001,7 +6448,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 req.camera.orthoBottom = sc.camera.orthoBottom;
                 req.camera.orthoTop = sc.camera.orthoTop;
                 req.camera.exposureAperture = sc.camera.exposureAperture;
-                req.camera.exposureShutterSpeed = sc.camera.exposureShutterSpeed;
+                req.camera.exposureShutterSpeedSeconds = sc.camera.exposureShutterSpeedSeconds;
                 req.camera.exposureIso = sc.camera.exposureIso;
                 if (task.hasArtData) {
                     req.environment = task.artEnvironment;
@@ -6018,7 +6465,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     mi.uvs = m.uvs.empty() ? nullptr : m.uvs.data();
                     mi.indices = m.indices.data();
                     mi.indexCount = m.indices.size();
-                    mi.modelCols = m.modelMatrix.cols;
+                    mi.modelCols = m.modelMatrixColMajor.cols;
                     mi.castShadows = m.castShadows;
                     mi.receiveShadows = m.receiveShadows;
                     if (task.hasArtData && idx < task.artMeshMaterials.size()) {
@@ -6030,151 +6477,444 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     }
                     req.meshes.push_back(mi);
                 }
-                static_cast<void>(impl_->filamentCtx->render(req));
+                static_cast<void>(filamentCtx->render(req));
                 slot.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                break;
-            }
-            case Impl::PendingTask::Kind::RenderCycles3D: {
-                auto& slot = impl_->getImageSlot(task.target);
-                impl_->ensureCyclesWorker(task.cyclesWorkerPath);
-                impl_->ensureCyclesOutMemfd(task.cyclesHeader.outputMemfdBytes);
-
-                struct iovec iov{};
-                iov.iov_base = &task.cyclesHeader;
-                iov.iov_len = sizeof(task.cyclesHeader);
-
-                union {
-                    char buf[CMSG_SPACE(sizeof(int) * 2)];
-                    struct cmsghdr align;
-                } ctrl{};
-
-                struct msghdr msg{};
-                msg.msg_iov = &iov;
-                msg.msg_iovlen = 1;
-                msg.msg_control = ctrl.buf;
-                msg.msg_controllen = sizeof(ctrl.buf);
-
-                struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-                cmsg->cmsg_level = SOL_SOCKET;
-                cmsg->cmsg_type = SCM_RIGHTS;
-                cmsg->cmsg_len = CMSG_LEN(sizeof(int) * 2);
-                const int sceneFdVal = task.cyclesSceneFd ? *task.cyclesSceneFd : -1;
-                int fds[2]{sceneFdVal, impl_->cyclesOutFd};
-                std::memcpy(CMSG_DATA(cmsg), fds, sizeof(fds));
-
-                const ssize_t sent = ::sendmsg(impl_->cyclesSockFd, &msg, 0);
-                task.cyclesSceneFd.reset();
-                if (sent <= 0) {
-                    throw std::runtime_error("GraphicsHub::submit(RenderCycles3D): sendmsg failed");
-                }
-
-                cycles_ipc::RenderReply reply{};
-                auto* rptr = reinterpret_cast<std::uint8_t*>(&reply);
-                std::size_t got = 0;
-                while (got < sizeof(reply)) {
-                    const ssize_t r = ::recv(impl_->cyclesSockFd, rptr + got, sizeof(reply) - got, 0);
-                    if (r <= 0) {
-                        throw std::runtime_error("GraphicsHub::submit(RenderCycles3D): worker disconnected");
-                    }
-                    got += static_cast<std::size_t>(r);
-                }
-                if (reply.status != 0) {
-                    throw std::runtime_error("GraphicsHub::submit(RenderCycles3D): Cycles worker render failed");
-                }
-
-                auto surface = impl_->wrapImageSurface(slot);
-                if (!surface) {
-                    throw std::runtime_error("GraphicsHub::submit(RenderCycles3D): failed to wrap VkImage");
-                }
-                const SkImageInfo pmInfo = SkImageInfo::Make(
-                    static_cast<int>(slot.width),
-                    static_cast<int>(slot.height),
-                    kRGBA_8888_SkColorType,
-                    kUnpremul_SkAlphaType);
-                SkPixmap pm(pmInfo, impl_->cyclesOutMap, static_cast<std::size_t>(slot.width) * 4U);
-                surface->writePixels(pm, 0, 0);
-                impl_->syncImageLayoutFromSurface(slot, surface.get());
-                impl_->grContext->flushAndSubmit(GrSyncCpu::kNo);
-                if (impl_->timelineSemaphore != VK_NULL_HANDLE && impl_->graphicsQueue != VK_NULL_HANDLE) {
-                    const std::uint64_t signalVal = task.assignedTimeline;
+                if (timelineSemaphore != VK_NULL_HANDLE && graphicsQueue != VK_NULL_HANDLE) {
+                    const std::uint64_t signalVal =
+                        task.assignedTimeline > 0U ? task.assignedTimeline : ++nextTimelineVal;
                     VkSemaphoreSubmitInfo sigInfo{
                         VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                        impl_->timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+                        timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
                     VkSubmitInfo2 syncSubmit{};
                     syncSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
                     syncSubmit.signalSemaphoreInfoCount = 1;
                     syncSubmit.pSignalSemaphoreInfos = &sigInfo;
-                    if (vkQueueSubmit2(impl_->graphicsQueue, 1, &syncSubmit, VK_NULL_HANDLE) == VK_SUCCESS) {
+                    if (vkQueueSubmit2(graphicsQueue, 1, &syncSubmit, VK_NULL_HANDLE) == VK_SUCCESS) {
                         slot.lastSignalVal = signalVal;
-                        impl_->lastSubmittedSignal = std::max(impl_->lastSubmittedSignal, signalVal);
+                        lastSubmittedSignal = std::max(lastSubmittedSignal, signalVal);
                     }
                 }
                 break;
             }
-            case Impl::PendingTask::Kind::BlendImages: {
-                while (impl_->retireQueue.size() >= 8U) {
-                    const std::uint64_t oldestSig = impl_->retireQueue.front().signalValue;
-                    if (oldestSig > 0) {
-                        waitTimeline(oldestSig);
+            case Impl::PendingTask::Kind::RenderCycles3D: {
+                auto& slot = getImageSlot(task.target);
+                auto& header = task.cyclesHeader;
+                auto outSlotPtr = acquireCyclesOutSlot(header.outputMemfdBytes);
+                auto& outSlot = *outSlotPtr;
+                if (outSlot.hostBda == 0 && outSlot.stagingBda == 0) {
+                    throw std::runtime_error("GraphicsHub: could not allocate Cycles GPU output buffer; CPU fallback is disabled");
+                }
+                cycles_ipc::RenderReply reply{};
+                try {
+                    const auto deadline = cyclesDeadline();
+                    const int sceneFdVal = task.cyclesSceneFd ? *task.cyclesSceneFd : -1;
+                    ensureCyclesWorker(task.cyclesWorkerPath);
+                    if (!sendCyclesIpcRequest(header, sceneFdVal, outSlot.fd, deadline)) {
+                        shutdownCyclesWorker();
+                        ensureCyclesWorker(task.cyclesWorkerPath);
+                        if (!sendCyclesIpcRequest(header, sceneFdVal, outSlot.fd, deadline)) {
+                            throw std::runtime_error("GraphicsHub: Cycles request failed after worker restart");
+                        }
                     }
-                    impl_->reclaimCompleted(false);
+                    task.cyclesSceneFd.reset();
+                    auto* bytes = reinterpret_cast<std::uint8_t*>(&reply);
+                    std::size_t got = 0;
+                    while (got < sizeof(reply)) {
+                        if (!waitCyclesSocket(POLLIN, deadline)) {
+                            throw std::runtime_error("GraphicsHub: Cycles worker disconnected");
+                        }
+                        const ssize_t r = ::recv(cyclesSockFd, bytes + got, sizeof(reply) - got, MSG_DONTWAIT);
+                        if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                        if (r <= 0) throw std::runtime_error("GraphicsHub: Cycles worker disconnected");
+                        got += static_cast<std::size_t>(r);
+                    }
+                } catch (...) {
+                    shutdownCyclesWorker();
+                    throw;
+                }
+                reply.diagnostic[sizeof(reply.diagnostic) - 1U] = '\0';
+                if (reply.status == cycles_ipc::kStatusGpuUnavailable ||
+                    (reply.status == 0U && !cycles_ipc::isGpuDeviceKind(reply.activeDeviceKind))) {
+                    shutdownCyclesWorker();
+                    throw std::runtime_error(std::string("Cycles GPU unavailable: ") + (reply.diagnostic[0] != '\0'
+                        ? reply.diagnostic : "CPU fallback is disabled"));
+                }
+                if (reply.status != 0U) {
+                    if (reply.status == 4U) {
+                        throw std::invalid_argument(std::string("Cycles native shader graph: ") + reply.diagnostic);
+                    }
+                    shutdownCyclesWorker();
+                    if (reply.status == 2U) {
+                        throw std::runtime_error("GraphicsHub::submit(RenderCycles3D): Cycles worker protocol version mismatch; rebuild the worker");
+                    }
+                    throw std::runtime_error(std::string("GraphicsHub: Cycles worker render failed") +
+                        (reply.diagnostic[0] != '\0' ? std::string(": ") + reply.diagnostic : ""));
+                }
+                if (reply.width != header.width || reply.height != header.height) {
+                    shutdownCyclesWorker();
+                    throw std::runtime_error("GraphicsHub: Cycles worker replied with incorrect dimensions");
+                }
+
+                {
+                    VkDeviceAddress srcBda = outSlot.hostBda;
+                    if (srcBda == 0) {
+                        std::memcpy(outSlot.stagingMapped, outSlot.map, task.cyclesHeader.outputMemfdBytes);
+                        if (vma_bridge::flushAllocation(allocator, outSlot.stagingAlloc, 0,
+                                                        header.outputMemfdBytes) != VK_SUCCESS) {
+                            throw std::runtime_error("GraphicsHub: failed to flush Cycles staging buffer");
+                        }
+                        srcBda = outSlot.stagingBda;
+                    }
+
+                    Impl::RetiredGpuResources ret{};
+                    ret.pinnedHandles.push_back(task.target);
+                    {
+                        const std::size_t comps = cycles_ipc::passComponents(header.passKind);
+                        const std::size_t w = slot.width;
+                        const std::size_t hgt = slot.height;
+                        const auto* srcF = static_cast<const float*>(outSlot.map);
+                        if (srcF != nullptr && comps >= 1U && w > 0U && hgt > 0U) {
+                            slot.rawLinearRgba32f.resize(w * hgt * 4U);
+                            for (std::size_t y = 0U; y < hgt; ++y) {
+                                const std::size_t srcY = (hgt - 1U) - y;
+                                for (std::size_t x = 0U; x < w; ++x) {
+                                    const std::size_t si = (srcY * w + x) * comps;
+                                    const std::size_t di = (y * w + x) * 4U;
+                                    const float first = srcF[si];
+                                    slot.rawLinearRgba32f[di + 0U] = first;
+                                    slot.rawLinearRgba32f[di + 1U] = (comps >= 3U) ? srcF[si + 1U] : first;
+                                    slot.rawLinearRgba32f[di + 2U] = (comps >= 3U) ? srcF[si + 2U] : first;
+                                    slot.rawLinearRgba32f[di + 3U] = (comps == 4U) ? srcF[si + 3U] : 1.0f;
+                                }
+                            }
+                        }
+                    }
+                    ret.views.reserve(1U);
+                    retireQueue.reserve(retireQueue.size() + 1U);
+
+                    VkImageViewCreateInfo ivInfo{};
+                    ivInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                    ivInfo.image = slot.image;
+                    ivInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                    ivInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    ivInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    VkImageView dstView = VK_NULL_HANDLE;
+                    if (vkCreateImageView(device, &ivInfo, nullptr, &dstView) != VK_SUCCESS) {
+                        throw std::runtime_error("GraphicsHub::submit(RenderCycles3D): vkCreateImageView failed");
+                    }
+                    ret.views.push_back(dstView);
+
+                    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U};
+                    VkDescriptorPoolCreateInfo dpInfo{};
+                    dpInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+                    dpInfo.maxSets = 1U;
+                    dpInfo.poolSizeCount = 1U;
+                    dpInfo.pPoolSizes = &poolSize;
+                    if (vkCreateDescriptorPool(device, &dpInfo, nullptr, &ret.descPool) != VK_SUCCESS) {
+                        vkDestroyImageView(device, dstView, nullptr);
+                        throw std::runtime_error("GraphicsHub::submit(RenderCycles3D): vkCreateDescriptorPool failed");
+                    }
+                    ret.ownsDescPool = true;
+
+                    VkDescriptorSetAllocateInfo dsAlloc{};
+                    dsAlloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                    dsAlloc.descriptorPool = ret.descPool;
+                    dsAlloc.descriptorSetCount = 1U;
+                    dsAlloc.pSetLayouts = &cyclesResolveDescLayout;
+                    if (vkAllocateDescriptorSets(device, &dsAlloc, &ret.descSet) != VK_SUCCESS) {
+                        vkDestroyDescriptorPool(device, ret.descPool, nullptr);
+                        vkDestroyImageView(device, dstView, nullptr);
+                        throw std::runtime_error("GraphicsHub::submit(RenderCycles3D): vkAllocateDescriptorSets failed");
+                    }
+
+                    VkDescriptorImageInfo imgDesc{VK_NULL_HANDLE, dstView, VK_IMAGE_LAYOUT_GENERAL};
+                    VkWriteDescriptorSet write{};
+                    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    write.dstSet = ret.descSet;
+                    write.dstBinding = 0U;
+                    write.descriptorCount = 1U;
+                    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                    write.pImageInfo = &imgDesc;
+                    vkUpdateDescriptorSets(device, 1U, &write, 0U, nullptr);
+
+                    VkCommandBufferAllocateInfo cmdAlloc{};
+                    cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                    cmdAlloc.commandPool = commandPool;
+                    cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                    cmdAlloc.commandBufferCount = 1U;
+                    if (vkAllocateCommandBuffers(device, &cmdAlloc, &ret.cmd) != VK_SUCCESS) {
+                        vkDestroyDescriptorPool(device, ret.descPool, nullptr);
+                        vkDestroyImageView(device, dstView, nullptr);
+                        throw std::runtime_error("GraphicsHub::submit(RenderCycles3D): vkAllocateCommandBuffers failed");
+                    }
+
+                    VkCommandBufferBeginInfo beg{};
+                    beg.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                    beg.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    if (vkBeginCommandBuffer(ret.cmd, &beg) != VK_SUCCESS) {
+                        vkFreeCommandBuffers(device, commandPool, 1U, &ret.cmd);
+                        vkDestroyDescriptorPool(device, ret.descPool, nullptr);
+                        vkDestroyImageView(device, dstView, nullptr);
+                        throw std::runtime_error("GraphicsHub: failed to begin Cycles resolve command buffer");
+                    }
+
+                    VkImageMemoryBarrier2 preBarrier{};
+                    preBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    preBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    preBarrier.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                    preBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    preBarrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    preBarrier.oldLayout = slot.layout;
+                    preBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    preBarrier.image = slot.image;
+                    preBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    VkDependencyInfo preDep{};
+                    preDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    preDep.imageMemoryBarrierCount = 1U;
+                    preDep.pImageMemoryBarriers = &preBarrier;
+                    vkCmdPipelineBarrier2(ret.cmd, &preDep);
+
+                    const VkShaderStageFlagBits computeStage = VK_SHADER_STAGE_COMPUTE_BIT;
+                    pfnCmdBindShaders(ret.cmd, 1U, &computeStage, &cyclesResolveShader);
+                    vkCmdBindDescriptorSets(
+                        ret.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cyclesResolvePipeLayout,
+                        0U, 1U, &ret.descSet, 0U, nullptr);
+
+                    struct alignas(8) ResolvePush {
+                        VkDeviceAddress srcPixels;
+                        std::uint32_t width;
+                        std::uint32_t height;
+                        std::uint32_t flipY;
+                        std::uint32_t components;
+                    } pc{srcBda, slot.width, slot.height, 1U, cycles_ipc::passComponents(header.passKind)};
+                    static_assert(sizeof(ResolvePush) == 24);
+                    vkCmdPushConstants(
+                        ret.cmd, cyclesResolvePipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                        0U, sizeof(pc), &pc);
+                    vkCmdDispatch(ret.cmd, (slot.width + 15U) / 16U, (slot.height + 15U) / 16U, 1U);
+
+                    VkImageMemoryBarrier2 postBarrier{};
+                    postBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    postBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    postBarrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    postBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    postBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+                    postBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    postBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    postBarrier.image = slot.image;
+                    postBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    VkDependencyInfo postDep{};
+                    postDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    postDep.imageMemoryBarrierCount = 1U;
+                    postDep.pImageMemoryBarriers = &postBarrier;
+                    vkCmdPipelineBarrier2(ret.cmd, &postDep);
+
+                    if (vkEndCommandBuffer(ret.cmd) != VK_SUCCESS) {
+                        vkFreeCommandBuffers(device, commandPool, 1U, &ret.cmd);
+                        vkDestroyDescriptorPool(device, ret.descPool, nullptr);
+                        vkDestroyImageView(device, dstView, nullptr);
+                        throw std::runtime_error("GraphicsHub: failed to end Cycles resolve command buffer");
+                    }
+
+                    const std::uint64_t signalVal = task.assignedTimeline;
+                    VkCommandBufferSubmitInfo cmdInfo{
+                        VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, ret.cmd, 0U};
+                    VkSemaphoreSubmitInfo sigInfo{
+                        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                        timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0U};
+                    VkSubmitInfo2 submitInfo{};
+                    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+                    submitInfo.commandBufferInfoCount = 1U;
+                    submitInfo.pCommandBufferInfos = &cmdInfo;
+                    submitInfo.signalSemaphoreInfoCount = 1U;
+                    submitInfo.pSignalSemaphoreInfos = &sigInfo;
+                    if (vkQueueSubmit2(graphicsQueue, 1U, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+                        vkFreeCommandBuffers(device, commandPool, 1U, &ret.cmd);
+                        vkDestroyDescriptorPool(device, ret.descPool, nullptr);
+                        vkDestroyImageView(device, dstView, nullptr);
+                        throw std::runtime_error("GraphicsHub::submit(RenderCycles3D): vkQueueSubmit2 failed");
+                    }
+                    slot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    slot.lastSignalVal = signalVal;
+                    lastSubmittedSignal = std::max(lastSubmittedSignal, signalVal);
+                    outSlot.gpuTimelineVal = signalVal;
+                    ret.signalValue = signalVal;
+                    ret.pinnedCyclesSlot = std::move(outSlotPtr);
+                    retireQueue.push_back(std::move(ret));
+                }
+                break;
+            }
+            case Impl::PendingTask::Kind::BlendImages: {
+                while (retireQueue.size() >= 8U) {
+                    const std::uint64_t oldestSig = retireQueue.front().signalValue;
+                    if (oldestSig > 0) {
+                        waitTimelineCounter(oldestSig);
+                    }
+                    reclaimCompleted(false);
                     if (oldestSig == 0) {
                         break;
                     }
                 }
-                auto& targetSlot = impl_->getImageSlot(task.target);
+                auto& targetSlot = getImageSlot(task.target);
                 const bool hasBg = (task.background.slot != 0);
-                Impl::ImageSlot* bgSlot = hasBg ? &impl_->getImageSlot(task.background) : nullptr;
-                if (impl_->grContext) {
-                    impl_->grContext->flushAndSubmit(GrSyncCpu::kNo);
+                Impl::ImageSlot* bgSlot = hasBg ? &getImageSlot(task.background) : nullptr;
+                if (grContext) {
+                    grContext->flushAndSubmit(GrSyncCpu::kNo);
                 }
 
                 struct alignas(16) BlendLayerGpu {
-                    float position[2];
+                    float invHRow0[4];
+                    float invHRow1[4];
+                    float invHRow2[4];
+                    float uvRect[4];
                     float size[2];
-                    float scale[2];
+                    float dispSize[2];
                     float opacity;
                     std::uint32_t blendMode;
                     float borderRadius;
                     float borderWidth;
                     std::uint32_t texIndex;
-                    std::uint32_t pad0;
+                    std::uint32_t maskTexIndex;
+                    std::uint32_t maskMode;
+                    float shadowBlur;
                     float borderColor[4];
                     float shadowColor[4];
-                    float shadowBlur;
-                    float pad1[3];
+                    float colorGrade0[4];
+                    float colorGrade1[4];
+                    float fxParams[4];
+                    float chromaKey0[4];
+                    float chromaKey1[4];
                 };
-                static_assert(sizeof(BlendLayerGpu) == 96);
+                static_assert(sizeof(BlendLayerGpu) == 224);
+
+                auto computeInvH = [](const BlendLayer& l, float dispW, float dispH) -> std::array<float, 9> {
+                    if (l.useCustomHomography) {
+                        return l.customInvHomography;
+                    }
+                    if (dispW <= 1e-6f || dispH <= 1e-6f) {
+                        return {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+                    }
+                    const double ax = static_cast<double>(l.anchorX);
+                    const double ay = static_cast<double>(l.anchorY);
+                    const double pivotX = static_cast<double>(l.posX) + ax * static_cast<double>(dispW);
+                    const double pivotY = static_cast<double>(l.posY) + ay * static_cast<double>(dispH);
+
+                    const double cosR = std::cos(static_cast<double>(l.rotationRad));
+                    const double sinR = std::sin(static_cast<double>(l.rotationRad));
+                    const double cosP = std::cos(static_cast<double>(l.pitchRad));
+                    const double sinP = std::sin(static_cast<double>(l.pitchRad));
+                    const double cosY = std::cos(static_cast<double>(l.yawRad));
+                    const double sinY = std::sin(static_cast<double>(l.yawRad));
+                    const double invF = 1.0 / std::max(50.0, static_cast<double>(l.perspectiveDistance));
+
+                    auto evalPt = [&](double u, double v) -> std::array<double, 3> {
+                        const double lx = (u - ax) * static_cast<double>(dispW);
+                        const double ly = (v - ay) * static_cast<double>(dispH);
+                        const double sx_ = lx + static_cast<double>(l.skewX) * ly;
+                        const double sy_ = static_cast<double>(l.skewY) * lx + ly;
+                        const double rx = sx_ * cosR - sy_ * sinR;
+                        const double ry = sx_ * sinR + sy_ * cosR;
+                        const double x1 = rx * cosY;
+                        const double z1 = -rx * sinY;
+                        const double y2 = ry * cosP - z1 * sinP;
+                        const double z2 = ry * sinP + z1 * cosP;
+                        const double w = 1.0 + z2 * invF;
+                        return {pivotX * w + x1, pivotY * w + y2, w};
+                    };
+                    const auto c0 = evalPt(0.0, 0.0);
+                    const auto c1 = evalPt(1.0, 0.0);
+                    const auto c2 = evalPt(0.0, 1.0);
+                    // H columns: col0 = c1 - c0, col1 = c2 - c0, col2 = c0
+                    const double h00 = c1[0] - c0[0], h01 = c2[0] - c0[0], h02 = c0[0];
+                    const double h10 = c1[1] - c0[1], h11 = c2[1] - c0[1], h12 = c0[1];
+                    const double h20 = c1[2] - c0[2], h21 = c2[2] - c0[2], h22 = c0[2];
+
+                    const double det =
+                        h00 * (h11 * h22 - h12 * h21) -
+                        h01 * (h10 * h22 - h12 * h20) +
+                        h02 * (h10 * h21 - h11 * h20);
+                    if (std::abs(det) <= 1e-12) {
+                        return {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+                    }
+                    const double invDet = 1.0 / det;
+                    return {
+                        static_cast<float>((h11 * h22 - h12 * h21) * invDet),
+                        static_cast<float>((h02 * h21 - h01 * h22) * invDet),
+                        static_cast<float>((h01 * h12 - h02 * h11) * invDet),
+                        static_cast<float>((h12 * h20 - h10 * h22) * invDet),
+                        static_cast<float>((h00 * h22 - h02 * h20) * invDet),
+                        static_cast<float>((h02 * h10 - h00 * h12) * invDet),
+                        static_cast<float>((h10 * h21 - h11 * h20) * invDet),
+                        static_cast<float>((h01 * h20 - h00 * h21) * invDet),
+                        static_cast<float>((h00 * h11 - h01 * h10) * invDet),
+                    };
+                };
 
                 std::uint64_t maxWaitTimeline = 0;
                 std::vector<BlendLayerGpu> gpuLayers;
-                std::vector<Impl::ImageSlot*> layerSlots;
+                std::vector<Impl::ImageSlot*> sampledSlots;
                 gpuLayers.reserve(task.blendLayers.size());
-                layerSlots.reserve(task.blendLayers.size());
+                sampledSlots.reserve(16U);
 
                 for (std::size_t i = 0; i < task.blendLayers.size(); ++i) {
                     const auto& l = task.blendLayers[i];
                     maxWaitTimeline = std::max(maxWaitTimeline, l.waitTimelineValue);
-                    auto& lSlot = impl_->getImageSlot(l.image);
-                    layerSlots.push_back(&lSlot);
+                    auto& lSlot = getImageSlot(l.image);
+                    const std::uint32_t texIdx = static_cast<std::uint32_t>(sampledSlots.size());
+                    sampledSlots.push_back(&lSlot);
+
+                    std::uint32_t maskTexIdx = 0U;
+                    std::uint32_t effectiveMaskMode = 0U;
+                    if (l.maskMode != BlendMaskMode::None && l.maskImage.slot != 0) {
+                        auto& mSlot = getImageSlot(l.maskImage);
+                        maskTexIdx = static_cast<std::uint32_t>(sampledSlots.size());
+                        sampledSlots.push_back(&mSlot);
+                        effectiveMaskMode = static_cast<std::uint32_t>(l.maskMode);
+                    }
+
+                    const float dispW = static_cast<float>(lSlot.width) * l.scaleX;
+                    const float dispH = static_cast<float>(lSlot.height) * l.scaleY;
+                    const auto invH = computeInvH(l, dispW, dispH);
 
                     BlendLayerGpu gl{};
-                    gl.position[0] = l.posX;
-                    gl.position[1] = l.posY;
+                    gl.invHRow0[0] = invH[0]; gl.invHRow0[1] = invH[1]; gl.invHRow0[2] = invH[2]; gl.invHRow0[3] = 0.0f;
+                    gl.invHRow1[0] = invH[3]; gl.invHRow1[1] = invH[4]; gl.invHRow1[2] = invH[5]; gl.invHRow1[3] = 0.0f;
+                    gl.invHRow2[0] = invH[6]; gl.invHRow2[1] = invH[7]; gl.invHRow2[2] = invH[8]; gl.invHRow2[3] = 0.0f;
+                    for (std::size_t c = 0; c < 4U; ++c) {
+                        gl.uvRect[c] = l.uvRect[c];
+                        gl.borderColor[c] = l.borderColor[c];
+                        gl.shadowColor[c] = l.shadowColor[c];
+                    }
                     gl.size[0] = static_cast<float>(lSlot.width);
                     gl.size[1] = static_cast<float>(lSlot.height);
-                    gl.scale[0] = l.scaleX;
-                    gl.scale[1] = l.scaleY;
+                    gl.dispSize[0] = dispW;
+                    gl.dispSize[1] = dispH;
                     gl.opacity = l.opacity;
                     gl.blendMode = static_cast<std::uint32_t>(l.blendMode);
                     gl.borderRadius = l.borderRadius;
                     gl.borderWidth = l.borderWidth;
-                    gl.texIndex = static_cast<std::uint32_t>(i);
-                    for (int c = 0; c < 4; ++c) {
-                        gl.borderColor[c] = l.borderColor[c];
-                        gl.shadowColor[c] = l.shadowColor[c];
-                    }
+                    gl.texIndex = texIdx;
+                    gl.maskTexIndex = maskTexIdx;
+                    gl.maskMode = effectiveMaskMode;
                     gl.shadowBlur = l.shadowBlur;
+                    gl.colorGrade0[0] = l.filter.exposure;
+                    gl.colorGrade0[1] = l.filter.contrast;
+                    gl.colorGrade0[2] = l.filter.saturation;
+                    gl.colorGrade0[3] = l.filter.gamma;
+                    gl.colorGrade1[0] = l.filter.temperature;
+                    gl.colorGrade1[1] = l.filter.tint;
+                    gl.colorGrade1[2] = l.filter.hueShiftRad;
+                    gl.colorGrade1[3] = l.filter.invert;
+                    gl.fxParams[0] = l.filter.grayscale;
+                    gl.fxParams[1] = l.filter.vignette;
+                    gl.fxParams[2] = l.filter.blurRadius;
+                    gl.fxParams[3] = l.filter.chromaticAberration;
+                    gl.chromaKey0[0] = l.filter.chromaKeyColor[0];
+                    gl.chromaKey0[1] = l.filter.chromaKeyColor[1];
+                    gl.chromaKey0[2] = l.filter.chromaKeyColor[2];
+                    gl.chromaKey0[3] = l.filter.chromaKeyEnabled ? 1.0f : 0.0f;
+                    gl.chromaKey1[0] = l.filter.chromaKeySimilarity;
+                    gl.chromaKey1[1] = l.filter.chromaKeySmoothness;
                     gpuLayers.push_back(gl);
                 }
 
@@ -6188,23 +6928,51 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
 
                 VkBuffer layerBuf = VK_NULL_HANDLE;
                 void* layerAlloc = nullptr;
-                if (vma_bridge::createBuffer(impl_->allocator, &bufInfo, true, &layerBuf, &layerAlloc) != VK_SUCCESS) {
+                if (vma_bridge::createBuffer(allocator, &bufInfo, true, &layerBuf, &layerAlloc) != VK_SUCCESS) {
                     throw std::runtime_error("GraphicsHub::submit(BlendImages): BDA buffer alloc failed");
                 }
                 if (!gpuLayers.empty()) {
                     void* mapped = nullptr;
-                    if (vma_bridge::mapMemory(impl_->allocator, layerAlloc, &mapped) == VK_SUCCESS &&
+                    if (vma_bridge::mapMemory(allocator, layerAlloc, &mapped) == VK_SUCCESS &&
                         mapped != nullptr) {
                         std::memcpy(mapped, gpuLayers.data(), gpuLayers.size() * sizeof(BlendLayerGpu));
-                        vma_bridge::flushAllocation(impl_->allocator, layerAlloc, 0, layerBufSize);
-                        vma_bridge::unmapMemory(impl_->allocator, layerAlloc);
+                        vma_bridge::flushAllocation(allocator, layerAlloc, 0, layerBufSize);
+                        vma_bridge::unmapMemory(allocator, layerAlloc);
                     }
                 }
 
                 VkBufferDeviceAddressInfo bdaInfo{};
                 bdaInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
                 bdaInfo.buffer = layerBuf;
-                const VkDeviceAddress layersBda = vkGetBufferDeviceAddress(impl_->device, &bdaInfo);
+                const VkDeviceAddress layersBda = vkGetBufferDeviceAddress(device, &bdaInfo);
+
+                VkBuffer userParamsBuf = VK_NULL_HANDLE;
+                void* userParamsAlloc = nullptr;
+                VkDeviceAddress userParamsBda = 0;
+                std::uint32_t userParamsBytes = 0;
+                if (task.blendCustomShader.has_value() && !task.blendCustomShader->userParams.empty()) {
+                    userParamsBytes = static_cast<std::uint32_t>(task.blendCustomShader->userParams.size());
+                    VkBufferCreateInfo uBufInfo{};
+                    uBufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                    uBufInfo.size = userParamsBytes;
+                    uBufInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                    uBufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                    if (vma_bridge::createBuffer(allocator, &uBufInfo, true, &userParamsBuf, &userParamsAlloc) != VK_SUCCESS) {
+                        vma_bridge::destroyBuffer(allocator, layerBuf, layerAlloc);
+                        throw std::runtime_error("GraphicsHub::submit(BlendImages): custom userParams BDA alloc failed");
+                    }
+                    void* mapped = nullptr;
+                    if (vma_bridge::mapMemory(allocator, userParamsAlloc, &mapped) == VK_SUCCESS &&
+                        mapped != nullptr) {
+                        std::memcpy(mapped, task.blendCustomShader->userParams.data(), userParamsBytes);
+                        vma_bridge::flushAllocation(allocator, userParamsAlloc, 0, userParamsBytes);
+                        vma_bridge::unmapMemory(allocator, userParamsAlloc);
+                    }
+                    VkBufferDeviceAddressInfo uBdaInfo{};
+                    uBdaInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                    uBdaInfo.buffer = userParamsBuf;
+                    userParamsBda = vkGetBufferDeviceAddress(device, &uBdaInfo);
+                }
 
                 auto makeView = [&](VkImage img) -> VkImageView {
                     VkImageViewCreateInfo vi{};
@@ -6214,7 +6982,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     vi.format = VK_FORMAT_R8G8B8A8_UNORM;
                     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                     VkImageView view = VK_NULL_HANDLE;
-                    if (vkCreateImageView(impl_->device, &vi, nullptr, &view) != VK_SUCCESS) {
+                    if (vkCreateImageView(device, &vi, nullptr, &view) != VK_SUCCESS) {
                         throw std::runtime_error("GraphicsHub::submit(BlendImages): vkCreateImageView failed");
                     }
                     return view;
@@ -6223,22 +6991,23 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 VkImageView outView = makeView(targetSlot.image);
                 VkImageView bgView = hasBg ? makeView(bgSlot->image) : makeView(targetSlot.image);
                 std::vector<VkImageView> allViews;
-                allViews.reserve(layerSlots.size() + 2U);
+                allViews.reserve(sampledSlots.size() + 2U);
                 allViews.push_back(outView);
                 allViews.push_back(bgView);
-                for (auto* ls : layerSlots) {
+                for (auto* ls : sampledSlots) {
                     allViews.push_back(makeView(ls->image));
                 }
 
                 VkDescriptorSetAllocateInfo dsAlloc{};
                 dsAlloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-                dsAlloc.descriptorPool = impl_->blendDescPool;
+                dsAlloc.descriptorPool = blendDescPool;
                 dsAlloc.descriptorSetCount = 1;
-                dsAlloc.pSetLayouts = &impl_->blendDescLayout;
+                dsAlloc.pSetLayouts = &blendDescLayout;
                 VkDescriptorSet descSet = VK_NULL_HANDLE;
-                if (vkAllocateDescriptorSets(impl_->device, &dsAlloc, &descSet) != VK_SUCCESS) {
-                    for (auto v : allViews) vkDestroyImageView(impl_->device, v, nullptr);
-                    vma_bridge::destroyBuffer(impl_->allocator, layerBuf, layerAlloc);
+                if (vkAllocateDescriptorSets(device, &dsAlloc, &descSet) != VK_SUCCESS) {
+                    for (auto v : allViews) vkDestroyImageView(device, v, nullptr);
+                    vma_bridge::destroyBuffer(allocator, layerBuf, layerAlloc);
+                    if (userParamsBuf != VK_NULL_HANDLE) vma_bridge::destroyBuffer(allocator, userParamsBuf, userParamsAlloc);
                     throw std::runtime_error("GraphicsHub::submit(BlendImages): vkAllocateDescriptorSets failed");
                 }
 
@@ -6272,15 +7041,20 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 writes[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                 writes[2].pImageInfo = layerInfos.data();
                 vkUpdateDescriptorSets(
-                    impl_->device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+                    device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+                VkShaderEXT activeShader = blendShader;
+                if (task.blendCustomShader.has_value() && !task.blendCustomShader->slangSource.empty()) {
+                    activeShader = compileOrGetCustomBlendShader(task.blendCustomShader->slangSource);
+                }
 
                 VkCommandBufferAllocateInfo cmdAlloc{};
                 cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-                cmdAlloc.commandPool = impl_->commandPool;
+                cmdAlloc.commandPool = commandPool;
                 cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
                 cmdAlloc.commandBufferCount = 1;
                 VkCommandBuffer cmd = VK_NULL_HANDLE;
-                vkAllocateCommandBuffers(impl_->device, &cmdAlloc, &cmd);
+                vkAllocateCommandBuffers(device, &cmdAlloc, &cmd);
 
                 VkCommandBufferBeginInfo beginInfo{};
                 beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -6313,7 +7087,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
                     bgSlot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 }
-                for (auto* ls : layerSlots) {
+                for (auto* ls : sampledSlots) {
                     if (ls->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         pushBarrier(ls->image, ls->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -6329,24 +7103,35 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 vkCmdPipelineBarrier2(cmd, &dep);
 
                 const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
-                impl_->pfnCmdBindShaders(cmd, 1, &stage, &impl_->blendShader);
+                pfnCmdBindShaders(cmd, 1, &stage, &activeShader);
                 vkCmdBindDescriptorSets(
-                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->blendPipeLayout, 0, 1, &descSet, 0, nullptr);
+                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blendPipeLayout, 0, 1, &descSet, 0, nullptr);
 
                 struct BlendPush {
                     std::uint64_t layersAddress;
+                    std::uint64_t userParamsAddress;
                     std::uint32_t bgWidth;
                     std::uint32_t bgHeight;
                     std::uint32_t layerCount;
                     std::uint32_t hasBackground;
+                    std::uint32_t userParamsBytes;
+                    float timeSeconds;
+                    float progress;
+                    std::uint32_t pad0;
                 } push{
                     layersBda,
+                    userParamsBda,
                     targetSlot.width,
                     targetSlot.height,
                     static_cast<std::uint32_t>(gpuLayers.size()),
-                    hasBg ? 1U : 0U};
+                    hasBg ? 1U : 0U,
+                    userParamsBytes,
+                    task.blendCustomShader.has_value() ? task.blendCustomShader->timeSeconds : 0.0f,
+                    task.blendCustomShader.has_value() ? task.blendCustomShader->progress : 0.0f,
+                    0U};
+                static_assert(sizeof(BlendPush) == 48);
                 vkCmdPushConstants(
-                    cmd, impl_->blendPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+                    cmd, blendPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
                 vkCmdDispatch(cmd, (targetSlot.width + 15U) / 16U, (targetSlot.height + 15U) / 16U, 1U);
 
                 barriers.clear();
@@ -6363,7 +7148,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 const std::uint64_t signalVal = task.assignedTimeline;
                 VkSemaphoreSubmitInfo waitSemInfo{};
                 waitSemInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                waitSemInfo.semaphore = impl_->timelineSemaphore;
+                waitSemInfo.semaphore = timelineSemaphore;
                 waitSemInfo.value = maxWaitTimeline;
                 waitSemInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
@@ -6373,7 +7158,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
 
                 VkSemaphoreSubmitInfo sigSemInfo{};
                 sigSemInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                sigSemInfo.semaphore = impl_->timelineSemaphore;
+                sigSemInfo.semaphore = timelineSemaphore;
                 sigSemInfo.value = signalVal;
                 sigSemInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
@@ -6386,16 +7171,17 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 submit2.signalSemaphoreInfoCount = 1;
                 submit2.pSignalSemaphoreInfos = &sigSemInfo;
 
-                if (vkQueueSubmit2(impl_->graphicsQueue, 1, &submit2, VK_NULL_HANDLE) != VK_SUCCESS) {
-                    vkFreeCommandBuffers(impl_->device, impl_->commandPool, 1, &cmd);
-                    vkFreeDescriptorSets(impl_->device, impl_->blendDescPool, 1, &descSet);
-                    for (auto v : allViews) vkDestroyImageView(impl_->device, v, nullptr);
-                    vma_bridge::destroyBuffer(impl_->allocator, layerBuf, layerAlloc);
+                if (vkQueueSubmit2(graphicsQueue, 1, &submit2, VK_NULL_HANDLE) != VK_SUCCESS) {
+                    vkFreeCommandBuffers(device, commandPool, 1, &cmd);
+                    vkFreeDescriptorSets(device, blendDescPool, 1, &descSet);
+                    for (auto v : allViews) vkDestroyImageView(device, v, nullptr);
+                    vma_bridge::destroyBuffer(allocator, layerBuf, layerAlloc);
+                    if (userParamsBuf != VK_NULL_HANDLE) vma_bridge::destroyBuffer(allocator, userParamsBuf, userParamsAlloc);
                     throw std::runtime_error("GraphicsHub::submit(BlendImages): vkQueueSubmit2 failed");
                 }
 
                 targetSlot.lastSignalVal = signalVal;
-                impl_->lastSubmittedSignal = std::max(impl_->lastSubmittedSignal, signalVal);
+                lastSubmittedSignal = std::max(lastSubmittedSignal, signalVal);
 
                 Impl::RetiredGpuResources ret{};
                 ret.signalValue = signalVal;
@@ -6404,31 +7190,44 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 ret.views = std::move(allViews);
                 ret.layerBuf = layerBuf;
                 ret.layerAlloc = layerAlloc;
-                impl_->retireQueue.push_back(std::move(ret));
+                if (userParamsBuf != VK_NULL_HANDLE) {
+                    ret.extraBuffers.emplace_back(userParamsBuf, userParamsAlloc);
+                }
+                retireQueue.push_back(std::move(ret));
                 break;
             }
             case Impl::PendingTask::Kind::EncodeVideoFrame: {
-                while (impl_->retireQueue.size() >= 8U) {
-                    const std::uint64_t oldestSig = impl_->retireQueue.front().signalValue;
+                while (retireQueue.size() >= 8U) {
+                    const std::uint64_t oldestSig = retireQueue.front().signalValue;
                     if (oldestSig > 0) {
-                        waitTimeline(oldestSig);
+                        waitTimelineCounter(oldestSig);
                     }
-                    impl_->reclaimCompleted(false);
+                    reclaimCompleted(false);
                     if (oldestSig == 0) {
                         break;
                     }
                 }
-                if (!impl_->ffmpegCtx || !impl_->ffmpegCtx->isHardwareEncodeSupported() ||
-                    !impl_->shaderObjectEnabled || impl_->nv12Shader == VK_NULL_HANDLE) {
+                if (!ffmpegCtx || !ffmpegCtx->isHardwareEncodeSupported() ||
+                    !shaderObjectEnabled || nv12Shader == VK_NULL_HANDLE) {
                     throw std::runtime_error("GraphicsHub::submit(EncodeVideoFrame): Vulkan Video hardware encode not active");
                 }
-                auto& srcSlot = impl_->getImageSlot(task.target);
-                auto acquired = impl_->ffmpegCtx->acquireNv12Frame(task.videoEncoder.sessionId, task.videoPts);
+                auto& srcSlot = getImageSlot(task.target);
+                Impl::RetiredGpuResources ret{};
+                ret.pinnedHandles.push_back(task.target);
+                retireQueue.reserve(retireQueue.size() + 1U);
+                auto& allViews = ret.views;
+                allViews.reserve(3U);
+                std::vector<VkImageMemoryBarrier2> barriers;
+                barriers.reserve(3U);
+                std::vector<VkSemaphoreSubmitInfo> waitSems;
+                waitSems.reserve(3U);
+                std::vector<VkSemaphoreSubmitInfo> sigSems;
+                sigSems.reserve(3U);
+                auto acquired = ffmpegCtx->acquireNv12Frame(task.videoEncoder.sessionId, task.videoPts);
 
                 VkImageView srcView = VK_NULL_HANDLE;
                 VkImageView yView = VK_NULL_HANDLE;
                 VkImageView uvView = VK_NULL_HANDLE;
-                std::vector<VkImageView> allViews;
 
                 auto makeView = [&](VkImage img, VkFormat fmt, VkImageAspectFlags aspect) -> VkImageView {
                     VkImageViewCreateInfo ivInfo{};
@@ -6442,7 +7241,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     ivInfo.subresourceRange.baseArrayLayer = 0;
                     ivInfo.subresourceRange.layerCount = 1;
                     VkImageView view = VK_NULL_HANDLE;
-                    if (vkCreateImageView(impl_->device, &ivInfo, nullptr, &view) != VK_SUCCESS) {
+                    if (vkCreateImageView(device, &ivInfo, nullptr, &view) != VK_SUCCESS) {
                         throw std::runtime_error("GraphicsHub::submit(EncodeVideoFrame): vkCreateImageView failed");
                     }
                     allViews.push_back(view);
@@ -6450,6 +7249,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 };
 
                 try {
+                    ret.pinnedVideoFrame = ffmpegCtx->retainNv12Frame(acquired);
                     srcView = makeView(srcSlot.image, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
                     const VkImage nv12Img0 = reinterpret_cast<VkImage>(acquired.img0);
                     const VkImage nv12Img1 = acquired.multiplaneSingleImage
@@ -6462,20 +7262,20 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                         nv12Img1, VK_FORMAT_R8G8_UNORM,
                         acquired.multiplaneSingleImage ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
                 } catch (...) {
-                    for (auto v : allViews) vkDestroyImageView(impl_->device, v, nullptr);
-                    impl_->ffmpegCtx->releaseUnusedFrame(acquired);
+                    for (auto v : allViews) vkDestroyImageView(device, v, nullptr);
+                    ffmpegCtx->releaseUnusedFrame(acquired);
                     throw;
                 }
 
                 VkDescriptorSet descSet = VK_NULL_HANDLE;
                 VkDescriptorSetAllocateInfo dsAlloc{};
                 dsAlloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-                dsAlloc.descriptorPool = impl_->nv12DescPool;
+                dsAlloc.descriptorPool = nv12DescPool;
                 dsAlloc.descriptorSetCount = 1;
-                dsAlloc.pSetLayouts = &impl_->nv12DescLayout;
-                if (vkAllocateDescriptorSets(impl_->device, &dsAlloc, &descSet) != VK_SUCCESS) {
-                    for (auto v : allViews) vkDestroyImageView(impl_->device, v, nullptr);
-                    impl_->ffmpegCtx->releaseUnusedFrame(acquired);
+                dsAlloc.pSetLayouts = &nv12DescLayout;
+                if (vkAllocateDescriptorSets(device, &dsAlloc, &descSet) != VK_SUCCESS) {
+                    for (auto v : allViews) vkDestroyImageView(device, v, nullptr);
+                    ffmpegCtx->releaseUnusedFrame(acquired);
                     throw std::runtime_error("GraphicsHub::submit(EncodeVideoFrame): vkAllocateDescriptorSets failed");
                 }
 
@@ -6486,27 +7286,35 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &srcInfo, nullptr, nullptr};
                 writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &yInfo, nullptr, nullptr};
                 writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uvInfo, nullptr, nullptr};
-                vkUpdateDescriptorSets(impl_->device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+                vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
 
                 VkCommandBuffer cmd = VK_NULL_HANDLE;
                 VkCommandBufferAllocateInfo cmdAlloc{};
                 cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-                cmdAlloc.commandPool = impl_->commandPool;
+                cmdAlloc.commandPool = commandPool;
                 cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
                 cmdAlloc.commandBufferCount = 1;
-                if (vkAllocateCommandBuffers(impl_->device, &cmdAlloc, &cmd) != VK_SUCCESS) {
-                    vkFreeDescriptorSets(impl_->device, impl_->nv12DescPool, 1, &descSet);
-                    for (auto v : allViews) vkDestroyImageView(impl_->device, v, nullptr);
-                    impl_->ffmpegCtx->releaseUnusedFrame(acquired);
+                if (vkAllocateCommandBuffers(device, &cmdAlloc, &cmd) != VK_SUCCESS) {
+                    vkFreeDescriptorSets(device, nv12DescPool, 1, &descSet);
+                    for (auto v : allViews) vkDestroyImageView(device, v, nullptr);
+                    ffmpegCtx->releaseUnusedFrame(acquired);
                     throw std::runtime_error("GraphicsHub::submit(EncodeVideoFrame): vkAllocateCommandBuffers failed");
                 }
 
                 VkCommandBufferBeginInfo beginInfo{};
                 beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
                 beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                vkBeginCommandBuffer(cmd, &beginInfo);
+                const auto discardFrame = [&] {
+                    vkFreeCommandBuffers(device, commandPool, 1, &cmd);
+                    vkFreeDescriptorSets(device, nv12DescPool, 1, &descSet);
+                    for (auto v : allViews) vkDestroyImageView(device, v, nullptr);
+                    ffmpegCtx->releaseUnusedFrame(acquired);
+                };
+                if (vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
+                    discardFrame();
+                    throw std::runtime_error("GraphicsHub::submit(EncodeVideoFrame): vkBeginCommandBuffer failed");
+                }
 
-                std::vector<VkImageMemoryBarrier2> barriers;
                 auto pushBarrier = [&](VkImage img, VkImageLayout oldL, VkImageLayout newL,
                                        VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
                                        VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
@@ -6548,93 +7356,52 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     dep.pImageMemoryBarriers = barriers.data();
                     vkCmdPipelineBarrier2(cmd, &dep);
                 }
-                srcSlot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
                 const VkShaderStageFlagBits computeStage = VK_SHADER_STAGE_COMPUTE_BIT;
-                impl_->pfnCmdBindShaders(cmd, 1, &computeStage, &impl_->nv12Shader);
+                pfnCmdBindShaders(cmd, 1, &computeStage, &nv12Shader);
                 vkCmdBindDescriptorSets(
-                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->nv12PipeLayout, 0, 1, &descSet, 0, nullptr);
+                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, nv12PipeLayout, 0, 1, &descSet, 0, nullptr);
 
                 struct Nv12Push {
                     std::uint32_t width;
                     std::uint32_t height;
                 } push{srcSlot.width, srcSlot.height};
                 vkCmdPushConstants(
-                    cmd, impl_->nv12PipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+                    cmd, nv12PipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
                 vkCmdDispatch(cmd, ((srcSlot.width + 1U) / 2U + 7U) / 8U, ((srcSlot.height + 1U) / 2U + 7U) / 8U, 1U);
 
-                barriers.clear();
-                pushBarrier(nv12Img0, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
-                if (!acquired.multiplaneSingleImage && nv12Img1 != VK_NULL_HANDLE) {
-                    pushBarrier(nv12Img1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
-                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+                // FFmpeg transitions the input to the encode layout on its own queue.
+                if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+                    discardFrame();
+                    throw std::runtime_error("GraphicsHub::submit(EncodeVideoFrame): vkEndCommandBuffer failed");
                 }
-                VkDependencyInfo depPost{};
-                depPost.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                depPost.imageMemoryBarrierCount = static_cast<std::uint32_t>(barriers.size());
-                depPost.pImageMemoryBarriers = barriers.data();
-                vkCmdPipelineBarrier2(cmd, &depPost);
 
-                vkEndCommandBuffer(cmd);
-
-                std::vector<VkSemaphoreSubmitInfo> waitSems;
-                if (srcSlot.lastSignalVal > 0) {
-                    VkSemaphoreSubmitInfo ws{};
-                    ws.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                    ws.semaphore = impl_->timelineSemaphore;
-                    ws.value = srcSlot.lastSignalVal;
-                    ws.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                    waitSems.push_back(ws);
-                }
+                const auto addSemaphore = [](auto& semaphores, VkSemaphore semaphore, std::uint64_t value) {
+                    if (semaphore == VK_NULL_HANDLE || value == 0U) return;
+                    semaphores.push_back(VkSemaphoreSubmitInfo{
+                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                        .pNext = nullptr,
+                        .semaphore = semaphore,
+                        .value = value,
+                        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                        .deviceIndex = 0U,
+                    });
+                };
                 const VkSemaphore sem0 = reinterpret_cast<VkSemaphore>(acquired.sem0);
                 const VkSemaphore sem1 = reinterpret_cast<VkSemaphore>(acquired.sem1);
-                if (sem0 != VK_NULL_HANDLE && acquired.semValue0 > 0) {
-                    VkSemaphoreSubmitInfo ws{};
-                    ws.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                    ws.semaphore = sem0;
-                    ws.value = acquired.semValue0;
-                    ws.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                    waitSems.push_back(ws);
-                }
-                if (!acquired.multiplaneSingleImage && sem1 != VK_NULL_HANDLE && sem1 != sem0 && acquired.semValue1 > 0) {
-                    VkSemaphoreSubmitInfo ws{};
-                    ws.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                    ws.semaphore = sem1;
-                    ws.value = acquired.semValue1;
-                    ws.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                    waitSems.push_back(ws);
-                }
-
+                const bool sharedPlaneSemaphore = !acquired.multiplaneSingleImage && sem0 == sem1;
+                const auto waitValue0 = sharedPlaneSemaphore ? std::max(acquired.semValue0, acquired.semValue1)
+                                                             : acquired.semValue0;
                 const std::uint64_t signalVal = task.assignedTimeline;
-                const std::uint64_t newSemVal0 = acquired.semValue0 + 1U;
-                const std::uint64_t newSemVal1 = acquired.semValue1 + 1U;
-                std::vector<VkSemaphoreSubmitInfo> sigSems;
-                {
-                    VkSemaphoreSubmitInfo ss{};
-                    ss.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                    ss.semaphore = impl_->timelineSemaphore;
-                    ss.value = signalVal;
-                    ss.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                    sigSems.push_back(ss);
-                }
-                if (sem0 != VK_NULL_HANDLE) {
-                    VkSemaphoreSubmitInfo ss{};
-                    ss.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                    ss.semaphore = sem0;
-                    ss.value = newSemVal0;
-                    ss.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                    sigSems.push_back(ss);
-                }
-                if (!acquired.multiplaneSingleImage && sem1 != VK_NULL_HANDLE && sem1 != sem0) {
-                    VkSemaphoreSubmitInfo ss{};
-                    ss.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                    ss.semaphore = sem1;
-                    ss.value = newSemVal1;
-                    ss.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                    sigSems.push_back(ss);
+                const std::uint64_t newSemVal0 = waitValue0 + 1U;
+                const std::uint64_t newSemVal1 = sharedPlaneSemaphore ? newSemVal0 : acquired.semValue1 + 1U;
+                addSemaphore(waitSems, timelineSemaphore, srcSlot.lastSignalVal);
+                addSemaphore(waitSems, sem0, waitValue0);
+                addSemaphore(sigSems, timelineSemaphore, signalVal);
+                addSemaphore(sigSems, sem0, newSemVal0);
+                if (!acquired.multiplaneSingleImage && !sharedPlaneSemaphore) {
+                    addSemaphore(waitSems, sem1, acquired.semValue1);
+                    addSemaphore(sigSems, sem1, newSemVal1);
                 }
 
                 VkCommandBufferSubmitInfo cmdSub{};
@@ -6650,56 +7417,54 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 submit2.signalSemaphoreInfoCount = static_cast<std::uint32_t>(sigSems.size());
                 submit2.pSignalSemaphoreInfos = sigSems.data();
 
-                if (vkQueueSubmit2(impl_->graphicsQueue, 1, &submit2, VK_NULL_HANDLE) != VK_SUCCESS) {
-                    vkFreeCommandBuffers(impl_->device, impl_->commandPool, 1, &cmd);
-                    vkFreeDescriptorSets(impl_->device, impl_->nv12DescPool, 1, &descSet);
-                    for (auto v : allViews) vkDestroyImageView(impl_->device, v, nullptr);
-                    impl_->ffmpegCtx->releaseUnusedFrame(acquired);
+                if (vkQueueSubmit2(graphicsQueue, 1, &submit2, VK_NULL_HANDLE) != VK_SUCCESS) {
+                    discardFrame();
                     throw std::runtime_error("GraphicsHub::submit(EncodeVideoFrame): vkQueueSubmit2 failed");
                 }
 
-                impl_->ffmpegCtx->commitNv12Frame(
-                    task.videoEncoder.sessionId,
-                    acquired,
-                    VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
-                    VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
-                    newSemVal0,
-                    newSemVal1);
-
-                impl_->lastSubmittedSignal = std::max(impl_->lastSubmittedSignal, signalVal);
-
-                Impl::RetiredGpuResources ret{};
+                // Retire the submitted work even if publishing the frame to FFmpeg fails.
+                srcSlot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                srcSlot.lastSignalVal = signalVal;
+                lastSubmittedSignal = std::max(lastSubmittedSignal, signalVal);
                 ret.signalValue = signalVal;
                 ret.cmd = cmd;
-                ret.descPool = impl_->nv12DescPool;
+                ret.descPool = nv12DescPool;
                 ret.descSet = descSet;
-                ret.views = std::move(allViews);
-                impl_->retireQueue.push_back(std::move(ret));
+                retireQueue.push_back(std::move(ret));
+                task.target = {};
+
+                ffmpegCtx->commitNv12Frame(
+                    task.videoEncoder.sessionId,
+                    acquired,
+                    VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_GENERAL,
+                    newSemVal0,
+                    newSemVal1);
                 break;
             }
             case Impl::PendingTask::Kind::PresentWindow: {
-                while (impl_->retireQueue.size() >= 8U) {
-                    const std::uint64_t oldestSig = impl_->retireQueue.front().signalValue;
+                while (retireQueue.size() >= 8U) {
+                    const std::uint64_t oldestSig = retireQueue.front().signalValue;
                     if (oldestSig > 0) {
-                        waitTimeline(oldestSig);
+                        waitTimelineCounter(oldestSig);
                     }
-                    impl_->reclaimCompleted(false);
+                    reclaimCompleted(false);
                     if (oldestSig == 0) {
                         break;
                     }
                 }
-                auto& ws = impl_->getPresentWindowSlot(task.presentWindow);
+                auto& ws = getPresentWindowSlot(task.presentWindow);
                 if (ws.closedByUser) {
                     break;
                 }
-                auto& srcSlot = impl_->getImageSlot(task.target);
-                if (impl_->grContext) {
-                    impl_->grContext->flushAndSubmit(GrSyncCpu::kNo);
+                auto& srcSlot = getImageSlot(task.target);
+                if (grContext) {
+                    grContext->flushAndSubmit(GrSyncCpu::kNo);
                 }
 
                 if (ws.needsRecreate || ws.swapchain == VK_NULL_HANDLE) {
-                    vkDeviceWaitIdle(impl_->device);
-                    impl_->createSwapchainResources(ws);
+                    vkDeviceWaitIdle(device);
+                    createSwapchainResources(ws);
                     ws.needsRecreate = false;
                 }
                 if (ws.swapchain == VK_NULL_HANDLE || ws.swapchainImages.empty() ||
@@ -6709,15 +7474,15 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
 
                 const std::size_t syncIdx = ws.frameSyncIndex % ws.imageAvailableSems.size();
                 if (syncIdx < ws.syncSlotTimelines.size() && ws.syncSlotTimelines[syncIdx] > 0) {
-                    waitTimeline(ws.syncSlotTimelines[syncIdx]);
+                    waitTimelineCounter(ws.syncSlotTimelines[syncIdx]);
                 }
                 VkSemaphore imgAvailSem = ws.imageAvailableSems[syncIdx];
                 std::uint32_t imgIdx = 0;
                 VkResult acqRes = vkAcquireNextImageKHR(
-                    impl_->device, ws.swapchain, UINT64_MAX, imgAvailSem, VK_NULL_HANDLE, &imgIdx);
+                    device, ws.swapchain, UINT64_MAX, imgAvailSem, VK_NULL_HANDLE, &imgIdx);
                 if (acqRes == VK_ERROR_OUT_OF_DATE_KHR) {
-                    vkDeviceWaitIdle(impl_->device);
-                    impl_->createSwapchainResources(ws);
+                    vkDeviceWaitIdle(device);
+                    createSwapchainResources(ws);
                     ws.needsRecreate = false;
                     if (ws.swapchain == VK_NULL_HANDLE || ws.swapchainImages.empty()) {
                         break;
@@ -6725,7 +7490,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     const std::size_t retryIdx = ws.frameSyncIndex % ws.imageAvailableSems.size();
                     imgAvailSem = ws.imageAvailableSems[retryIdx];
                     acqRes = vkAcquireNextImageKHR(
-                        impl_->device, ws.swapchain, UINT64_MAX, imgAvailSem, VK_NULL_HANDLE, &imgIdx);
+                        device, ws.swapchain, UINT64_MAX, imgAvailSem, VK_NULL_HANDLE, &imgIdx);
                 }
                 if (acqRes == VK_SUBOPTIMAL_KHR) {
                     ws.needsRecreate = true;
@@ -6736,11 +7501,11 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
 
                 VkCommandBufferAllocateInfo cmdAlloc{};
                 cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-                cmdAlloc.commandPool = impl_->commandPool;
+                cmdAlloc.commandPool = commandPool;
                 cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
                 cmdAlloc.commandBufferCount = 1;
                 VkCommandBuffer cmd = VK_NULL_HANDLE;
-                vkAllocateCommandBuffers(impl_->device, &cmdAlloc, &cmd);
+                vkAllocateCommandBuffers(device, &cmdAlloc, &cmd);
 
                 VkCommandBufferBeginInfo beginInfo{};
                 beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -6858,7 +7623,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 if (srcSlot.lastSignalVal > 0) {
                     VkSemaphoreSubmitInfo wsTimeline{};
                     wsTimeline.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                    wsTimeline.semaphore = impl_->timelineSemaphore;
+                    wsTimeline.semaphore = timelineSemaphore;
                     wsTimeline.value = srcSlot.lastSignalVal;
                     wsTimeline.stageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
                     waitSems.push_back(wsTimeline);
@@ -6875,7 +7640,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 VkSemaphore renderFinishedSem = ws.renderFinishedSems[imgIdx];
                 std::array<VkSemaphoreSubmitInfo, 2> sigSems{};
                 sigSems[0].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                sigSems[0].semaphore = impl_->timelineSemaphore;
+                sigSems[0].semaphore = timelineSemaphore;
                 sigSems[0].value = signalVal;
                 sigSems[0].stageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
 
@@ -6896,12 +7661,12 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 submit2.signalSemaphoreInfoCount = static_cast<std::uint32_t>(sigSems.size());
                 submit2.pSignalSemaphoreInfos = sigSems.data();
 
-                if (vkQueueSubmit2(impl_->graphicsQueue, 1, &submit2, VK_NULL_HANDLE) != VK_SUCCESS) {
-                    vkFreeCommandBuffers(impl_->device, impl_->commandPool, 1, &cmd);
+                if (vkQueueSubmit2(graphicsQueue, 1, &submit2, VK_NULL_HANDLE) != VK_SUCCESS) {
+                    vkFreeCommandBuffers(device, commandPool, 1, &cmd);
                     throw std::runtime_error("GraphicsHub::submit(PresentWindow): vkQueueSubmit2 failed");
                 }
 
-                impl_->lastSubmittedSignal = std::max(impl_->lastSubmittedSignal, signalVal);
+                lastSubmittedSignal = std::max(lastSubmittedSignal, signalVal);
                 const std::size_t usedSyncIdx = ws.frameSyncIndex % ws.imageAvailableSems.size();
                 if (usedSyncIdx < ws.syncSlotTimelines.size()) {
                     ws.syncSlotTimelines[usedSyncIdx] = signalVal;
@@ -6916,7 +7681,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 presInfo.pSwapchains = &ws.swapchain;
                 presInfo.pImageIndices = &imgIdx;
 
-                const VkResult presRes = vkQueuePresentKHR(impl_->graphicsQueue, &presInfo);
+                const VkResult presRes = vkQueuePresentKHR(graphicsQueue, &presInfo);
                 if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR) {
                     ws.needsRecreate = true;
                 }
@@ -6924,14 +7689,14 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 Impl::RetiredGpuResources ret{};
                 ret.signalValue = signalVal;
                 ret.cmd = cmd;
-                impl_->retireQueue.push_back(std::move(ret));
+                retireQueue.push_back(std::move(ret));
                 break;
             }
             case Impl::PendingTask::Kind::DrawImGui: {
-                auto& ws = impl_->getPresentWindowSlot(task.presentWindow);
-                auto& dstSlot = impl_->getImageSlot(task.target);
+                auto& ws = getPresentWindowSlot(task.presentWindow);
+                auto& dstSlot = getImageSlot(task.target);
 
-                if (impl_->imguiRenderPass == VK_NULL_HANDLE) {
+                if (imguiRenderPass == VK_NULL_HANDLE) {
                     VkAttachmentDescription att{};
                     att.format = VK_FORMAT_R8G8B8A8_UNORM;
                     att.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -6954,35 +7719,35 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     rpInfo.pAttachments = &att;
                     rpInfo.subpassCount = 1;
                     rpInfo.pSubpasses = &subpass;
-                    if (vkCreateRenderPass(impl_->device, &rpInfo, nullptr, &impl_->imguiRenderPass) != VK_SUCCESS) {
+                    if (vkCreateRenderPass(device, &rpInfo, nullptr, &imguiRenderPass) != VK_SUCCESS) {
                         throw std::runtime_error("GraphicsHub::submit(DrawImGui): vkCreateRenderPass failed");
                     }
                 }
 
-                if (!impl_->imguiInitialized) {
+                if (!imguiInitialized) {
                     IMGUI_CHECKVERSION();
                     ImGui::CreateContext();
                     ImGui::StyleColorsDark();
                     ImGui_ImplSDL3_InitForVulkan(ws.sdlWindow);
 
                     ImGui_ImplVulkan_InitInfo initInfo{};
-                    initInfo.ApiVersion = impl_->vulkanApiVersion;
-                    initInfo.Instance = impl_->instance;
-                    initInfo.PhysicalDevice = impl_->physicalDevice;
-                    initInfo.Device = impl_->device;
-                    initInfo.QueueFamily = impl_->graphicsQueueFamily;
-                    initInfo.Queue = impl_->graphicsQueue;
+                    initInfo.ApiVersion = vulkanApiVersion;
+                    initInfo.Instance = instance;
+                    initInfo.PhysicalDevice = physicalDevice;
+                    initInfo.Device = device;
+                    initInfo.QueueFamily = graphicsQueueFamily;
+                    initInfo.Queue = graphicsQueue;
                     initInfo.DescriptorPoolSize = 64;
                     initInfo.MinImageCount = 2;
                     initInfo.ImageCount = 2;
-                    initInfo.PipelineInfoMain.RenderPass = impl_->imguiRenderPass;
+                    initInfo.PipelineInfoMain.RenderPass = imguiRenderPass;
                     initInfo.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
                     if (!ImGui_ImplVulkan_Init(&initInfo)) {
                         throw std::runtime_error("GraphicsHub::submit(DrawImGui): ImGui_ImplVulkan_Init failed");
                     }
-                    impl_->imguiInitialized = true;
-                    impl_->imguiWindow = ws.sdlWindow;
-                } else if (impl_->imguiWindow != ws.sdlWindow) {
+                    imguiInitialized = true;
+                    imguiWindow = ws.sdlWindow;
+                } else if (imguiWindow != ws.sdlWindow) {
                     throw std::runtime_error("GraphicsHub::submit(DrawImGui): ImGui context is bound to a different PresentWindow");
                 }
 
@@ -7003,31 +7768,31 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 ivInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
                 ivInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 VkImageView dstView = VK_NULL_HANDLE;
-                if (vkCreateImageView(impl_->device, &ivInfo, nullptr, &dstView) != VK_SUCCESS) {
+                if (vkCreateImageView(device, &ivInfo, nullptr, &dstView) != VK_SUCCESS) {
                     throw std::runtime_error("GraphicsHub::submit(DrawImGui): vkCreateImageView failed");
                 }
 
                 VkFramebufferCreateInfo fbInfo{};
                 fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-                fbInfo.renderPass = impl_->imguiRenderPass;
+                fbInfo.renderPass = imguiRenderPass;
                 fbInfo.attachmentCount = 1;
                 fbInfo.pAttachments = &dstView;
                 fbInfo.width = dstSlot.width;
                 fbInfo.height = dstSlot.height;
                 fbInfo.layers = 1;
                 VkFramebuffer fb = VK_NULL_HANDLE;
-                if (vkCreateFramebuffer(impl_->device, &fbInfo, nullptr, &fb) != VK_SUCCESS) {
-                    vkDestroyImageView(impl_->device, dstView, nullptr);
+                if (vkCreateFramebuffer(device, &fbInfo, nullptr, &fb) != VK_SUCCESS) {
+                    vkDestroyImageView(device, dstView, nullptr);
                     throw std::runtime_error("GraphicsHub::submit(DrawImGui): vkCreateFramebuffer failed");
                 }
 
                 VkCommandBufferAllocateInfo cmdAlloc{};
                 cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-                cmdAlloc.commandPool = impl_->commandPool;
+                cmdAlloc.commandPool = commandPool;
                 cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
                 cmdAlloc.commandBufferCount = 1;
                 VkCommandBuffer cmd = VK_NULL_HANDLE;
-                vkAllocateCommandBuffers(impl_->device, &cmdAlloc, &cmd);
+                vkAllocateCommandBuffers(device, &cmdAlloc, &cmd);
 
                 VkCommandBufferBeginInfo beginInfo{};
                 beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -7058,7 +7823,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 clearVal.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
                 VkRenderPassBeginInfo rpBegin{};
                 rpBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-                rpBegin.renderPass = impl_->imguiRenderPass;
+                rpBegin.renderPass = imguiRenderPass;
                 rpBegin.framebuffer = fb;
                 rpBegin.renderArea = {{0, 0}, {dstSlot.width, dstSlot.height}};
                 rpBegin.clearValueCount = 1;
@@ -7088,35 +7853,49 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
 
                 const std::uint64_t signalVal = task.assignedTimeline;
                 VkCommandBufferSubmitInfo cmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0};
-                VkSemaphoreSubmitInfo sigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, impl_->timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+                VkSemaphoreSubmitInfo sigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
                 VkSubmitInfo2 submitInfo{};
                 submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
                 submitInfo.commandBufferInfoCount = 1;
                 submitInfo.pCommandBufferInfos = &cmdInfo;
                 submitInfo.signalSemaphoreInfoCount = 1;
                 submitInfo.pSignalSemaphoreInfos = &sigInfo;
-                if (vkQueueSubmit2(impl_->graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
-                    vkFreeCommandBuffers(impl_->device, impl_->commandPool, 1, &cmd);
-                    vkDestroyFramebuffer(impl_->device, fb, nullptr);
-                    vkDestroyImageView(impl_->device, dstView, nullptr);
+                if (vkQueueSubmit2(graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+                    vkFreeCommandBuffers(device, commandPool, 1, &cmd);
+                    vkDestroyFramebuffer(device, fb, nullptr);
+                    vkDestroyImageView(device, dstView, nullptr);
                     throw std::runtime_error("GraphicsHub::submit(DrawImGui): vkQueueSubmit2 failed");
                 }
 
                 dstSlot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 dstSlot.lastSignalVal = signalVal;
-                impl_->lastSubmittedSignal = signalVal;
+                lastSubmittedSignal = signalVal;
 
                 Impl::RetiredGpuResources ret{};
                 ret.signalValue = signalVal;
                 ret.cmd = cmd;
                 ret.views.push_back(dstView);
                 ret.fb = fb;
-                impl_->retireQueue.push_back(std::move(ret));
+                retireQueue.push_back(std::move(ret));
                 break;
             }
             case Impl::PendingTask::Kind::RenderVector3D: {
-                auto& dstSlot = impl_->getImageSlot(task.target);
+                auto& dstSlot = getImageSlot(task.target);
                 const auto& vpPayload = task.vectorPayload;
+                Impl::RetiredGpuResources ret{};
+                ret.views.reserve(2U);
+                ret.pinnedHandles.push_back(task.target);
+                retireQueue.reserve(retireQueue.size() + 1U);
+                const auto discard = [this](Impl::RetiredGpuResources* resources) noexcept {
+                    if (resources->cmd != VK_NULL_HANDLE) {
+                        vkFreeCommandBuffers(device, commandPool, 1, &resources->cmd);
+                    }
+                    for (VkImageView view : resources->views) vkDestroyImageView(device, view, nullptr);
+                    for (const auto& [buffer, allocation] : resources->extraBuffers) {
+                        if (buffer != VK_NULL_HANDLE) vma_bridge::destroyBuffer(allocator, buffer, allocation);
+                    }
+                };
+                std::unique_ptr<Impl::RetiredGpuResources, decltype(discard)> unsubmitted(&ret, discard);
 
                 if (dstSlot.depthImage == VK_NULL_HANDLE) {
                     VkImageCreateInfo depthInfo{};
@@ -7131,7 +7910,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
                     depthInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
                     depthInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                    if (vma_bridge::createImage(impl_->allocator, &depthInfo, &dstSlot.depthImage, &dstSlot.depthAllocation) != VK_SUCCESS) {
+                    if (vma_bridge::createImage(allocator, &depthInfo, &dstSlot.depthImage, &dstSlot.depthAllocation) != VK_SUCCESS) {
                         throw std::runtime_error("GraphicsHub::submit(RenderVector3D): failed to create depth image");
                     }
                 }
@@ -7143,10 +7922,11 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 colorViewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
                 colorViewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 VkImageView colorView = VK_NULL_HANDLE;
-                if (vkCreateImageView(impl_->device, &colorViewInfo, nullptr, &colorView) != VK_SUCCESS) {
+                if (vkCreateImageView(device, &colorViewInfo, nullptr, &colorView) != VK_SUCCESS) {
                     throw std::runtime_error("GraphicsHub::submit(RenderVector3D): vkCreateImageView(color) failed");
                 }
 
+                ret.views.push_back(colorView);
                 VkImageViewCreateInfo depthViewInfo{};
                 depthViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
                 depthViewInfo.image = dstSlot.depthImage;
@@ -7154,16 +7934,13 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 depthViewInfo.format = VK_FORMAT_D32_SFLOAT;
                 depthViewInfo.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
                 VkImageView depthView = VK_NULL_HANDLE;
-                if (vkCreateImageView(impl_->device, &depthViewInfo, nullptr, &depthView) != VK_SUCCESS) {
-                    vkDestroyImageView(impl_->device, colorView, nullptr);
+                if (vkCreateImageView(device, &depthViewInfo, nullptr, &depthView) != VK_SUCCESS) {
                     throw std::runtime_error("GraphicsHub::submit(RenderVector3D): vkCreateImageView(depth) failed");
                 }
+                ret.views.push_back(depthView);
 
                 const std::uint64_t signalVal = task.assignedTimeline;
-                Impl::RetiredGpuResources ret{};
                 ret.signalValue = signalVal;
-                ret.views.push_back(colorView);
-                ret.views.push_back(depthView);
 
                 auto uploadBdaBuffer = [&](const void* src, std::size_t bytes) -> VkDeviceAddress {
                     VkBufferCreateInfo bInfo{};
@@ -7171,23 +7948,21 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                     bInfo.size = std::max<std::size_t>(16U, bytes);
                     bInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
                     bInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-                    VkBuffer buf = VK_NULL_HANDLE;
-                    void* alloc = nullptr;
-                    if (vma_bridge::createBuffer(impl_->allocator, &bInfo, true, &buf, &alloc) != VK_SUCCESS) {
+                    auto& [buf, alloc] = ret.extraBuffers.emplace_back(VK_NULL_HANDLE, nullptr);
+                    if (vma_bridge::createBuffer(allocator, &bInfo, true, &buf, &alloc) != VK_SUCCESS) {
                         throw std::runtime_error("GraphicsHub::submit(RenderVector3D): createBuffer(BDA) failed");
                     }
-                    ret.extraBuffers.emplace_back(buf, alloc);
                     void* mapped = nullptr;
-                    if (vma_bridge::mapMemory(impl_->allocator, alloc, &mapped) != VK_SUCCESS) {
+                    if (vma_bridge::mapMemory(allocator, alloc, &mapped) != VK_SUCCESS) {
                         throw std::runtime_error("GraphicsHub::submit(RenderVector3D): mapMemory failed");
                     }
                     if (bytes > 0 && src != nullptr) {
                         std::memcpy(mapped, src, bytes);
                     }
-                    vma_bridge::flushAllocation(impl_->allocator, alloc, 0, bytes);
-                    vma_bridge::unmapMemory(impl_->allocator, alloc);
+                    vma_bridge::flushAllocation(allocator, alloc, 0, bytes);
+                    vma_bridge::unmapMemory(allocator, alloc);
                     VkBufferDeviceAddressInfo addrInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
-                    return vkGetBufferDeviceAddress(impl_->device, &addrInfo);
+                    return vkGetBufferDeviceAddress(device, &addrInfo);
                 };
 
                 const VkDeviceAddress lightsAddr = vpPayload.lights.empty()
@@ -7245,17 +8020,21 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
 
                 VkCommandBufferAllocateInfo cmdAlloc{};
                 cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-                cmdAlloc.commandPool = impl_->commandPool;
+                cmdAlloc.commandPool = commandPool;
                 cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
                 cmdAlloc.commandBufferCount = 1;
                 VkCommandBuffer cmd = VK_NULL_HANDLE;
-                vkAllocateCommandBuffers(impl_->device, &cmdAlloc, &cmd);
+                if (vkAllocateCommandBuffers(device, &cmdAlloc, &cmd) != VK_SUCCESS) {
+                    throw std::runtime_error("GraphicsHub::submit(RenderVector3D): vkAllocateCommandBuffers failed");
+                }
                 ret.cmd = cmd;
 
                 VkCommandBufferBeginInfo beginInfo{};
                 beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
                 beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                vkBeginCommandBuffer(cmd, &beginInfo);
+                if (vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
+                    throw std::runtime_error("GraphicsHub::submit(RenderVector3D): vkBeginCommandBuffer failed");
+                }
 
                 VkImageMemoryBarrier2 preBarriers[2]{};
                 preBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -7327,15 +8106,15 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
                 vkCmdSetDepthBiasEnable(cmd, VK_FALSE);
                 vkCmdSetStencilTestEnable(cmd, VK_FALSE);
-                if (impl_->pfnCmdSetPolygonModeEXT) impl_->pfnCmdSetPolygonModeEXT(cmd, VK_POLYGON_MODE_FILL);
-                if (impl_->pfnCmdSetRasterizationSamplesEXT) impl_->pfnCmdSetRasterizationSamplesEXT(cmd, VK_SAMPLE_COUNT_1_BIT);
+                if (pfnCmdSetPolygonModeEXT) pfnCmdSetPolygonModeEXT(cmd, VK_POLYGON_MODE_FILL);
+                if (pfnCmdSetRasterizationSamplesEXT) pfnCmdSetRasterizationSamplesEXT(cmd, VK_SAMPLE_COUNT_1_BIT);
                 const VkSampleMask sampleMask = 0x1U;
-                if (impl_->pfnCmdSetSampleMaskEXT) impl_->pfnCmdSetSampleMaskEXT(cmd, VK_SAMPLE_COUNT_1_BIT, &sampleMask);
-                if (impl_->pfnCmdSetAlphaToCoverageEnableEXT) impl_->pfnCmdSetAlphaToCoverageEnableEXT(cmd, VK_FALSE);
-                if (impl_->pfnCmdSetVertexInputEXT) impl_->pfnCmdSetVertexInputEXT(cmd, 0, nullptr, 0, nullptr);
+                if (pfnCmdSetSampleMaskEXT) pfnCmdSetSampleMaskEXT(cmd, VK_SAMPLE_COUNT_1_BIT, &sampleMask);
+                if (pfnCmdSetAlphaToCoverageEnableEXT) pfnCmdSetAlphaToCoverageEnableEXT(cmd, VK_FALSE);
+                if (pfnCmdSetVertexInputEXT) pfnCmdSetVertexInputEXT(cmd, 0, nullptr, 0, nullptr);
 
                 const VkBool32 blendOn = VK_TRUE;
-                if (impl_->pfnCmdSetColorBlendEnableEXT) impl_->pfnCmdSetColorBlendEnableEXT(cmd, 0, 1, &blendOn);
+                if (pfnCmdSetColorBlendEnableEXT) pfnCmdSetColorBlendEnableEXT(cmd, 0, 1, &blendOn);
                 VkColorBlendEquationEXT blendEq{};
                 blendEq.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
                 blendEq.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -7343,10 +8122,10 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 blendEq.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
                 blendEq.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
                 blendEq.alphaBlendOp = VK_BLEND_OP_ADD;
-                if (impl_->pfnCmdSetColorBlendEquationEXT) impl_->pfnCmdSetColorBlendEquationEXT(cmd, 0, 1, &blendEq);
+                if (pfnCmdSetColorBlendEquationEXT) pfnCmdSetColorBlendEquationEXT(cmd, 0, 1, &blendEq);
                 const VkColorComponentFlags rgbaMask =
                     VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-                if (impl_->pfnCmdSetColorWriteMaskEXT) impl_->pfnCmdSetColorWriteMaskEXT(cmd, 0, 1, &rgbaMask);
+                if (pfnCmdSetColorWriteMaskEXT) pfnCmdSetColorWriteMaskEXT(cmd, 0, 1, &rgbaMask);
 
                 const VkShaderStageFlagBits allStages[5]{
                     VK_SHADER_STAGE_VERTEX_BIT,
@@ -7370,11 +8149,11 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                         d.kind == Impl::PendingTask::VectorBatch::Kind::Lines) {
                         const bool isPts = (d.kind == Impl::PendingTask::VectorBatch::Kind::Points);
                         const VkShaderEXT shaders[5]{
-                            isPts ? impl_->scanvasPointVert : impl_->scanvasLineVert,
+                            isPts ? scanvasPointVert : scanvasLineVert,
                             VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                            isPts ? impl_->scanvasPointFrag : impl_->scanvasLineFrag,
+                            isPts ? scanvasPointFrag : scanvasLineFrag,
                         };
-                        impl_->pfnCmdBindShaders(cmd, 5, allStages, shaders);
+                        pfnCmdBindShaders(cmd, 5, allStages, shaders);
 
                         struct alignas(16) SdfPc {
                             std::array<float, 16> vp;
@@ -7436,17 +8215,17 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                         pc.emissiveIntensity = d.art.emissiveIntensity;
                         pc.ambientStrength = d.art.ambientStrength;
                         pc.diffuseStrength = d.art.diffuseStrength;
-                        vkCmdPushConstants(cmd, impl_->scanvasPipeLayout,
+                        vkCmdPushConstants(cmd, scanvasPipeLayout,
                                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                            0, sizeof(pc), &pc);
                         vkCmdDraw(cmd, isPts ? 3U : 6U, d.count, 0, 0);
                     } else if (d.kind == Impl::PendingTask::VectorBatch::Kind::Mesh) {
                         const VkShaderEXT shaders[5]{
-                            impl_->scanvasMeshVert,
+                            scanvasMeshVert,
                             VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                            impl_->scanvasMeshFrag,
+                            scanvasMeshFrag,
                         };
-                        impl_->pfnCmdBindShaders(cmd, 5, allStages, shaders);
+                        pfnCmdBindShaders(cmd, 5, allStages, shaders);
 
                         struct alignas(16) MeshPc {
                             std::array<float, 16> vp;
@@ -7496,18 +8275,18 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                         pc.vertices = d.dataAddr;
                         pc.indices = d.idxAddr;
                         pc.lights = lightsAddr;
-                        vkCmdPushConstants(cmd, impl_->scanvasPipeLayout,
+                        vkCmdPushConstants(cmd, scanvasPipeLayout,
                                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                            0, sizeof(pc), &pc);
                         vkCmdDraw(cmd, d.count, 1, 0, 0);
                     } else {
-                        const auto pair = impl_->getOrCompileCustomSlangShader(d.customArt);
+                        const auto pair = getOrCompileCustomSlangShader(d.customArt);
                         const VkShaderEXT shaders[5]{
                             pair.vert,
                             VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
                             pair.frag,
                         };
-                        impl_->pfnCmdBindShaders(cmd, 5, allStages, shaders);
+                        pfnCmdBindShaders(cmd, 5, allStages, shaders);
 
                         struct alignas(16) CustomMeshPc {
                             std::array<float, 16> vp;
@@ -7538,7 +8317,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                         pc.vertices = d.dataAddr;
                         pc.indices = d.idxAddr;
                         pc.lights = lightsAddr;
-                        vkCmdPushConstants(cmd, impl_->scanvasPipeLayout,
+                        vkCmdPushConstants(cmd, scanvasPipeLayout,
                                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                            0, sizeof(pc), &pc);
                         vkCmdDraw(cmd, d.count, 1, 0, 0);
@@ -7564,26 +8343,30 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 postDep.imageMemoryBarrierCount = 1;
                 postDep.pImageMemoryBarriers = &post;
                 vkCmdPipelineBarrier2(cmd, &postDep);
-                vkEndCommandBuffer(cmd);
+                if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+                    throw std::runtime_error("GraphicsHub::submit(RenderVector3D): vkEndCommandBuffer failed");
+                }
 
                 VkCommandBufferSubmitInfo cmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0};
                 VkSemaphoreSubmitInfo sigInfo{
                     VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                    impl_->timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+                    timelineSemaphore, signalVal, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
                 VkSubmitInfo2 submitInfo{};
                 submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
                 submitInfo.commandBufferInfoCount = 1;
                 submitInfo.pCommandBufferInfos = &cmdInfo;
                 submitInfo.signalSemaphoreInfoCount = 1;
                 submitInfo.pSignalSemaphoreInfos = &sigInfo;
-                if (vkQueueSubmit2(impl_->graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+                if (vkQueueSubmit2(graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
                     throw std::runtime_error("GraphicsHub::submit(RenderVector3D): vkQueueSubmit2 failed");
                 }
 
                 dstSlot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 dstSlot.lastSignalVal = signalVal;
-                impl_->lastSubmittedSignal = std::max(impl_->lastSubmittedSignal, signalVal);
-                impl_->retireQueue.push_back(std::move(ret));
+                lastSubmittedSignal = std::max(lastSubmittedSignal, signalVal);
+                static_cast<void>(unsubmitted.release());
+                retireQueue.push_back(std::move(ret));
+                task.target = {};
                 break;
             }
             case Impl::PendingTask::Kind::RetireImage: {
@@ -7592,7 +8375,7 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
         }
         if (task.target || task.background || !task.blendLayers.empty()) {
             Impl::RetiredGpuResources pin{};
-            pin.signalValue = impl_->lastSubmittedSignal;
+            pin.signalValue = lastSubmittedSignal;
             if (task.target) {
                 pin.pinnedHandles.push_back(std::move(task.target));
             }
@@ -7605,22 +8388,53 @@ GpuTimelineSync GraphicsHub::submitAndReclaim() {
                 }
             }
             if (!pin.pinnedHandles.empty()) {
-                impl_->retireQueue.push_back(std::move(pin));
+                retireQueue.push_back(std::move(pin));
             }
         }
     }
 
-    impl_->reclaimCompleted(false);
-    return GpuTimelineSync{impl_->lastSubmittedSignal};
+    reclaimCompleted(false);
+}
+
+void GraphicsHub::submitAndReclaim() {
+    if (impl_ == nullptr) {
+        throw std::runtime_error("GraphicsHub::submitAndReclaim: null hub");
+    }
+    if (std::this_thread::get_id() == impl_->gpuWorkerThread.get_id()) {
+        throw std::logic_error("GraphicsHub::submitAndReclaim: cannot be called from inside gpuWorkerThread callback");
+    }
+    std::unique_lock lock(impl_->batchSyncMutex);
+    impl_->batchSyncCv.wait(lock, [&] {
+        return impl_->workerStopRequested.load(std::memory_order_acquire) || impl_->workerException ||
+            impl_->batchQueue.size() < impl_->batchQueueCapacity;
+    });
+    if (impl_->workerException) {
+        auto err = std::exchange(impl_->workerException, nullptr);
+        std::rethrow_exception(err);
+    }
+    if (impl_->workerStopRequested.load(std::memory_order_acquire)) {
+        throw std::runtime_error("GraphicsHub::submitAndReclaim: worker stopped");
+    }
+    auto& batch = impl_->batchQueue.emplace_back();
+    batch.batchId = ++impl_->nextBatchId;
+    batch.epoch = ++impl_->currentEpoch;
+    batch.tasks = std::move(impl_->pendingTasks);
+    impl_->pendingTasks.clear();
+    lock.unlock();
+    impl_->batchSyncCv.notify_all();
 }
 
 void GraphicsHub::waitIdle() {
     if (impl_ == nullptr) {
         return;
     }
-    if (!impl_->pendingTasks.empty()) {
-        static_cast<void>(submitAndReclaim());
+    if (std::this_thread::get_id() == impl_->gpuWorkerThread.get_id()) {
+        throw std::logic_error("GraphicsHub::waitIdle: cannot be called from inside gpuWorkerThread callback");
     }
+    if (!impl_->pendingTasks.empty()) {
+        submitAndReclaim();
+    }
+    impl_->drainGpuWorker();
     if (impl_->device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(impl_->device);
     }
@@ -7632,11 +8446,13 @@ std::vector<std::uint8_t> GraphicsHub::readbackRgba(GpuImageHandle target) {
         throw std::runtime_error("GraphicsHub::readbackRgba: null hub");
     }
     if (!impl_->pendingTasks.empty()) {
-        static_cast<void>(submitAndReclaim());
+        submitAndReclaim();
     }
+    impl_->drainGpuWorker();
     auto& slot = impl_->getImageSlot(target);
     if (slot.lastSignalVal > 0) {
         waitTimeline(slot.lastSignalVal);
+        impl_->reclaimCompleted(false);
     }
     auto surface = impl_->wrapImageSurface(slot);
     if (!surface) {
@@ -7655,16 +8471,51 @@ std::vector<std::uint8_t> GraphicsHub::readbackRgba(GpuImageHandle target) {
     return pixels;
 }
 
+std::vector<float> GraphicsHub::readbackRgba32f(GpuImageHandle target) {
+    if (impl_ == nullptr) {
+        throw std::runtime_error("GraphicsHub::readbackRgba32f: null hub");
+    }
+    if (!impl_->pendingTasks.empty()) {
+        submitAndReclaim();
+    }
+    impl_->drainGpuWorker();
+    auto& slot = impl_->getImageSlot(target);
+    if (slot.lastSignalVal > 0) {
+        waitTimeline(slot.lastSignalVal);
+        impl_->reclaimCompleted(false);
+    }
+    if (!slot.rawLinearRgba32f.empty()) {
+        return slot.rawLinearRgba32f;
+    }
+    auto surface = impl_->wrapImageSurface(slot);
+    if (!surface) {
+        throw std::runtime_error("GraphicsHub::readbackRgba32f: failed to wrap VkImage in SkSurface");
+    }
+
+    std::vector<float> pixels(static_cast<std::size_t>(slot.width) * slot.height * 4U, 0.0f);
+    const SkImageInfo info = SkImageInfo::Make(static_cast<int>(slot.width),
+                                               static_cast<int>(slot.height),
+                                               kRGBA_F32_SkColorType,
+                                               kUnpremul_SkAlphaType);
+    if (!surface->readPixels(info, pixels.data(), static_cast<std::size_t>(slot.width) * 4U * sizeof(float), 0, 0)) {
+        throw std::runtime_error("GraphicsHub::readbackRgba32f: SkSurface::readPixels failed");
+    }
+    impl_->syncImageLayoutFromSurface(slot, surface.get());
+    return pixels;
+}
+
 void GraphicsHub::exportPng(GpuImageHandle target, std::string_view filePath) {
     if (impl_ == nullptr) {
         throw std::runtime_error("GraphicsHub::exportPng: null hub");
     }
     if (!impl_->pendingTasks.empty()) {
-        static_cast<void>(submitAndReclaim());
+        submitAndReclaim();
     }
+    impl_->drainGpuWorker();
     auto& slot = impl_->getImageSlot(target);
     if (slot.lastSignalVal > 0) {
         waitTimeline(slot.lastSignalVal);
+        impl_->reclaimCompleted(false);
     }
     auto surface = impl_->wrapImageSurface(slot);
     if (!surface) {

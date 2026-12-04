@@ -1,0 +1,252 @@
+diff --git a/src/integrator/path_trace.cpp b/src/integrator/path_trace.cpp
+index 26fbf50..8166ea4 100644
+--- a/src/integrator/path_trace.cpp
++++ b/src/integrator/path_trace.cpp
+@@ -10,6 +10,7 @@
+ #include "integrator/pass_accessor.h"
+ #include "integrator/path_trace_display.h"
+ #include "integrator/path_trace_tile.h"
++#include "integrator/path_trace_work_gpu.h"
+ #include "integrator/render_scheduler.h"
+ 
+ #include "scene/pass.h"
+@@ -1242,6 +1243,22 @@ bool PathTrace::get_render_tile_pixels(const PassAccessor &pass_accessor,
+   return success;
+ }
+ 
++bool PathTrace::get_render_tile_pixels_gpu(const PassAccessor::PassAccessInfo &info,
++                                           const float exposure,
++                                           const int2 size,
++                                           const int num_channels,
++                                           float *pixels)
++{
++  /* The disk-assembled full frame is held in a separate CPU buffer. Multi-GPU work requires
++   * gathering from several device buffers; neither is the single-GPU tile contract. */
++  if (full_frame_state_.render_buffers || path_trace_works_.size() != 1) {
++    return false;
++  }
++  auto *work = dynamic_cast<PathTraceWorkGPU *>(path_trace_works_.front().get());
++  return work && work->get_render_tile_pixels_gpu(
++                     info, exposure, get_num_render_tile_samples(), size, num_channels, pixels);
++}
++
+ bool PathTrace::set_render_tile_pixels(PassAccessor &pass_accessor,
+                                        const PassAccessor::Source &source)
+ {
+diff --git a/src/integrator/path_trace.h b/src/integrator/path_trace.h
+index 0a47de4..82bd0d7 100644
+--- a/src/integrator/path_trace.h
++++ b/src/integrator/path_trace.h
+@@ -154,6 +154,13 @@ class PathTrace {
+   bool get_render_tile_pixels(const PassAccessor &pass_accessor,
+                               const PassAccessor::Destination &destination);
+ 
++  /* Fails when the requested tile is not resident on a single render GPU. */
++  bool get_render_tile_pixels_gpu(const PassAccessor::PassAccessInfo &info,
++                                  float exposure,
++                                  int2 size,
++                                  int num_channels,
++                                  float *pixels);
++
+   /* Set pass data for baking. */
+   bool set_render_tile_pixels(PassAccessor &pass_accessor, const PassAccessor::Source &source);
+ 
+diff --git a/src/integrator/path_trace_tile.cpp b/src/integrator/path_trace_tile.cpp
+index 31b7c48..ae000ac 100644
+--- a/src/integrator/path_trace_tile.cpp
++++ b/src/integrator/path_trace_tile.cpp
+@@ -22,55 +22,64 @@ PathTraceTile::PathTraceTile(PathTrace &path_trace)
+ {
+ }
+ 
+-bool PathTraceTile::get_pass_pixels(const string_view pass_name,
+-                                    const int num_channels,
+-                                    float *pixels) const
++static bool get_output_pass(const PathTrace &path_trace,
++                            const BufferParams &buffer_params,
++                            const string_view pass_name,
++                            PassAccessor::PassAccessInfo &info)
+ {
+-  /* NOTE: The code relies on a fact that session is fully update and no scene/buffer modification
+-   * is happening while this function runs. */
+-
+-  if (!copied_from_device_) {
+-    /* Copy from device on demand. */
+-    path_trace_.copy_render_tile_from_device();
+-    copied_from_device_ = true;
+-  }
+-
+-  const BufferParams &buffer_params = path_trace_.get_render_tile_params();
+-
+   const BufferPass *pass = buffer_params.find_pass(pass_name);
+   if (pass == nullptr) {
+     return false;
+   }
+ 
+-  const bool has_denoised_result = path_trace_.has_denoised_result() ||
++  const bool has_denoised_result = path_trace.has_denoised_result() ||
+                                    is_volume_guiding_pass(pass->type);
+   if (pass->mode == PassMode::DENOISED && !has_denoised_result) {
+     pass = buffer_params.find_pass(pass->type);
+-    if (pass == nullptr) {
+-      /* Happens when denoised result pass is requested but is never written by the kernel. */
+-      return false;
+-    }
+   }
+ 
+   pass = buffer_params.get_actual_display_pass(pass);
+   if (pass == nullptr) {
+-    /* Happens when interactive session changes display pass but render
+-     * buffer does not contain it yet. */
+     return false;
+   }
+ 
+-  const float exposure = buffer_params.exposure;
+-  const int num_samples = path_trace_.get_num_render_tile_samples();
++  info = PassAccessor::PassAccessInfo(*pass);
++  info.use_approximate_shadow_catcher = buffer_params.use_approximate_shadow_catcher;
++  info.use_approximate_shadow_catcher_background = info.use_approximate_shadow_catcher &&
++                                                  !buffer_params.use_transparent_background;
++  return true;
++}
+ 
+-  PassAccessor::PassAccessInfo pass_access_info(*pass);
+-  pass_access_info.use_approximate_shadow_catcher = buffer_params.use_approximate_shadow_catcher;
+-  pass_access_info.use_approximate_shadow_catcher_background =
+-      pass_access_info.use_approximate_shadow_catcher && !buffer_params.use_transparent_background;
++bool PathTraceTile::get_pass_pixels(const string_view pass_name,
++                                    const int num_channels,
++                                    float *pixels) const
++{
++  /* The session is fully updated and its scene and buffers are stable during output. */
++  if (!copied_from_device_) {
++    path_trace_.copy_render_tile_from_device();
++    copied_from_device_ = true;
++  }
+ 
+-  const PassAccessorCPU pass_accessor(pass_access_info, exposure, num_samples);
++  const BufferParams &buffer_params = path_trace_.get_render_tile_params();
++  PassAccessor::PassAccessInfo info;
++  if (!get_output_pass(path_trace_, buffer_params, pass_name, info)) {
++    return false;
++  }
++  const PassAccessorCPU accessor(info, buffer_params.exposure, path_trace_.get_num_render_tile_samples());
+   const PassAccessor::Destination destination(pixels, num_channels);
++  return path_trace_.get_render_tile_pixels(accessor, destination);
++}
+ 
+-  return path_trace_.get_render_tile_pixels(pass_accessor, destination);
++bool PathTraceTile::get_pass_pixels_gpu(const string_view pass_name,
++                                        const int num_channels,
++                                        float *pixels) const
++{
++  const BufferParams &buffer_params = path_trace_.get_render_tile_params();
++  PassAccessor::PassAccessInfo info;
++  if (!get_output_pass(path_trace_, buffer_params, pass_name, info)) {
++    return false;
++  }
++  return path_trace_.get_render_tile_pixels_gpu(info, buffer_params.exposure, size, num_channels, pixels);
+ }
+ 
+ bool PathTraceTile::set_pass_pixels(const string_view pass_name,
+diff --git a/src/integrator/path_trace_tile.h b/src/integrator/path_trace_tile.h
+index 5247e89..64ee9e7 100644
+--- a/src/integrator/path_trace_tile.h
++++ b/src/integrator/path_trace_tile.h
+@@ -25,6 +25,9 @@ class PathTraceTile : public OutputDriver::Tile {
+                        const int num_channels,
+                        const float *pixels) const override;
+ 
++  /* Convert on the active render GPU, then copy the result to host memory. */
++  bool get_pass_pixels_gpu(string_view pass_name, int num_channels, float *pixels) const;
++
+  private:
+   PathTrace &path_trace_;
+   mutable bool copied_from_device_;
+diff --git a/src/integrator/path_trace_work_gpu.cpp b/src/integrator/path_trace_work_gpu.cpp
+index 5aaad3e..67b1174 100644
+--- a/src/integrator/path_trace_work_gpu.cpp
++++ b/src/integrator/path_trace_work_gpu.cpp
+@@ -9,6 +9,7 @@
+ #include "integrator/pass_accessor_gpu.h"
+ #include "integrator/path_trace_display.h"
+ 
++#include "scene/pass.h"
+ #include "scene/scene.h"
+ #include "session/buffers.h"
+ 
+@@ -1164,6 +1165,56 @@ void PathTraceWorkGPU::get_render_tile_film_pixels(const PassAccessor::Destinati
+   pass_accessor.get_render_tile_pixels(buffers_.get(), effective_buffer_params, destination);
+ }
+ 
++bool PathTraceWorkGPU::get_render_tile_pixels_gpu(const PassAccessor::PassAccessInfo &info,
++                                                 const float exposure,
++                                                 const int num_samples,
++                                                 const int2 size,
++                                                 const int num_channels,
++                                                 float *pixels)
++{
++  if (!pixels || !queue_ || info.type == PASS_NONE || info.offset == PASS_UNUSED ||
++      is_volume_guiding_pass(info.type) || size.x <= 0 || size.y <= 0 || size.x > INT_MAX / size.y ||
++      !buffers_->buffer.device_pointer || device_->have_error())
++  {
++    return false;
++  }
++  const BufferParams &params = (info.mode == PassMode::DENOISED) ?
++                                   effective_denoised_buffer_params_ :
++                                   effective_buffer_params_;
++  const PassInfo pass_info = Pass::get_info(
++      info.type, info.mode, info.include_albedo, info.is_lightgroup);
++  /* Return native channels; do not use CPU padding to expand scalar or RGB passes. */
++  if (params.window_width != size.x || params.window_height != size.y ||
++      num_channels != pass_info.num_components ||
++      (num_channels != 1 && num_channels != 3 && num_channels != 4))
++  {
++    return false;
++  }
++
++  const size_t count = size_t(size.x) * size.y * num_channels;
++  device_vector<float> result(device_, "film pass output", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK);
++  if (!result.alloc(size_t(size.x) * num_channels, size.y)) {
++    return false;
++  }
++  queue_->zero_to_device(result);
++  if (!queue_->synchronize() || !result.device_pointer) {
++    return false;
++  }
++  PassAccessor::Destination destination;
++  destination.num_components = num_channels;
++  destination.d_pixels = result.device_pointer;
++  const PassAccessorGPU accessor(queue_.get(), info, exposure, num_samples);
++  if (!accessor.get_render_tile_pixels(buffers_.get(), params, destination) || device_->have_error()) {
++    return false;
++  }
++  queue_->copy_from_device(result);
++  if (!queue_->synchronize() || device_->have_error()) {
++    return false;
++  }
++  memcpy(pixels, result.data(), count * sizeof(float));
++  return true;
++}
++
+ int PathTraceWorkGPU::adaptive_sampling_converge_filter_count_active(const float threshold,
+                                                                      bool reset)
+ {
+diff --git a/src/integrator/path_trace_work_gpu.h b/src/integrator/path_trace_work_gpu.h
+index 58dd82a..7cda63d 100644
+--- a/src/integrator/path_trace_work_gpu.h
++++ b/src/integrator/path_trace_work_gpu.h
+@@ -42,6 +42,13 @@ class PathTraceWorkGPU : public PathTraceWork {
+                        const int num_samples) override;
+   void destroy_gpu_resources(PathTraceDisplay *display) override;
+ 
++  bool get_render_tile_pixels_gpu(const PassAccessor::PassAccessInfo &info,
++                                  float exposure,
++                                  int num_samples,
++                                  int2 size,
++                                  int num_channels,
++                                  float *pixels);
++
+   bool copy_render_buffers_from_device() override;
+   bool copy_render_buffers_to_device() override;
+   bool zero_render_buffers() override;

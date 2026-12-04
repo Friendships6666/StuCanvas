@@ -1743,19 +1743,23 @@ pub unsafe extern "C" fn sc_usvg_parse_str(
     let mut opt = usvg::Options::default();
     static EMPTY_FONT_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     static FONT_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    let db = if svg_str.contains("<text") || svg_str.contains("<tspan") {
-        FONT_DB.get_or_init(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            db.set_sans_serif_family("DejaVu Sans");
-            db.set_serif_family("DejaVu Serif");
-            db.set_monospace_family("DejaVu Sans Mono");
-            Arc::new(db)
-        })
-    } else {
-        EMPTY_FONT_DB.get_or_init(|| Arc::new(usvg::fontdb::Database::new()))
-    };
-    opt.fontdb = Arc::clone(db);
+    let empty_db = EMPTY_FONT_DB.get_or_init(|| Arc::new(usvg::fontdb::Database::new()));
+    opt.fontdb = Arc::clone(empty_db);
+    let select_font = usvg::FontResolver::default_font_selector();
+    opt.font_resolver.select_font = Box::new(move |font, db| {
+        // Let parsed text trigger font loading, including text with an XML namespace prefix.
+        if Arc::ptr_eq(db, empty_db) {
+            *db = Arc::clone(FONT_DB.get_or_init(|| {
+                let mut db = usvg::fontdb::Database::new();
+                db.load_system_fonts();
+                db.set_sans_serif_family("DejaVu Sans");
+                db.set_serif_family("DejaVu Serif");
+                db.set_monospace_family("DejaVu Sans Mono");
+                Arc::new(db)
+            }));
+        }
+        select_font(font, db)
+    });
     let Ok(tree) = usvg::Tree::from_str(svg_str, &opt) else {
         return 3;
     };

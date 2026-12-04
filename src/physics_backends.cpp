@@ -149,6 +149,12 @@ struct JoltWorldBackend::Impl {
     std::vector<ScSoftBodyState3D> cachedSoftBodyStates{};
     std::uint64_t stepCount{0};
     bool dirtyOptimize{true};
+    struct PendingKinematicTarget {
+        std::uint32_t bodyId{0};
+        JPH::RVec3 pos{0.0, 0.0, 0.0};
+        JPH::Quat quat{JPH::Quat::sIdentity()};
+    };
+    std::vector<PendingKinematicTarget> pendingKinematicTargets{};
 
     void syncStates() {
         const auto& bi = physicsSystem.GetBodyInterfaceNoLock();
@@ -171,7 +177,7 @@ struct JoltWorldBackend::Impl {
             st.rotationQuat[1] = rot.GetY();
             st.rotationQuat[2] = rot.GetZ();
             st.rotationQuat[3] = rot.GetW();
-            for (int col = 0; col < 4; ++col) {
+            for (JPH::uint col = 0; col < 4U; ++col) {
                 const JPH::Vec4 c = mat.GetColumn4(col);
                 st.matrixCols[static_cast<std::size_t>(col) * 4U + 0U] = c.GetX();
                 st.matrixCols[static_cast<std::size_t>(col) * 4U + 1U] = c.GetY();
@@ -222,28 +228,29 @@ struct JoltWorldBackend::Impl {
     }
 };
 
-JoltWorldBackend::JoltWorldBackend(const ScWorld3DConfig& cfg)
-    : impl_(new Impl()) {
+JoltWorldBackend::JoltWorldBackend(const ScWorld3DConfig& cfg) {
+    auto ownedImpl = std::make_unique<Impl>();
     ensureJoltInitialized();
-    impl_->config = cfg;
-    impl_->tempAllocator = std::make_unique<JPH::TempAllocatorImpl>(10U * 1024U * 1024U);
+    ownedImpl->config = cfg;
+    ownedImpl->tempAllocator = std::make_unique<JPH::TempAllocatorImpl>(10U * 1024U * 1024U);
     const unsigned int hwThreads = std::max(1u, std::thread::hardware_concurrency());
     const unsigned int workers = (cfg.workerThreads == 0)
         ? std::max(1u, hwThreads - 1u)
         : cfg.workerThreads;
-    impl_->jobSystem = std::make_unique<JPH::JobSystemThreadPool>(
+    ownedImpl->jobSystem = std::make_unique<JPH::JobSystemThreadPool>(
         JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, static_cast<int>(workers));
 
     const JPH::uint maxBodies = std::max<JPH::uint>(64u, cfg.maxBodies);
-    impl_->physicsSystem.Init(
+    ownedImpl->physicsSystem.Init(
         maxBodies, 0, maxBodies * 2u, maxBodies,
-        impl_->broadPhaseLayerInterface,
-        impl_->objectVsBroadPhaseFilter,
-        impl_->objectLayerPairFilter);
-    impl_->physicsSystem.SetGravity(JPH::Vec3(
-        static_cast<float>(cfg.gravity[0]),
-        static_cast<float>(cfg.gravity[1]),
-        static_cast<float>(cfg.gravity[2])));
+        ownedImpl->broadPhaseLayerInterface,
+        ownedImpl->objectVsBroadPhaseFilter,
+        ownedImpl->objectLayerPairFilter);
+    ownedImpl->physicsSystem.SetGravity(JPH::Vec3(
+        static_cast<float>(cfg.gravityMps2[0]),
+        static_cast<float>(cfg.gravityMps2[1]),
+        static_cast<float>(cfg.gravityMps2[2])));
+    impl_ = ownedImpl.release();
 }
 
 JoltWorldBackend::~JoltWorldBackend() {
@@ -365,7 +372,9 @@ std::uint32_t JoltWorldBackend::addBody(const ScBody3DDesc& desc) {
 
     JPH::BodyCreationSettings bcs(
         shape,
-        JPH::RVec3(desc.position[0], desc.position[1], desc.position[2]),
+        JPH::RVec3(static_cast<JPH::Real>(desc.position[0]),
+                   static_cast<JPH::Real>(desc.position[1]),
+                   static_cast<JPH::Real>(desc.position[2])),
         q, motion, layer);
     bcs.mFriction = static_cast<float>(std::clamp(desc.friction, 0.0, 2.0));
     bcs.mRestitution = static_cast<float>(std::clamp(desc.restitution, 0.0, 1.0));
@@ -380,9 +389,9 @@ std::uint32_t JoltWorldBackend::addBody(const ScBody3DDesc& desc) {
         static_cast<float>(desc.angularVelocity[0]),
         static_cast<float>(desc.angularVelocity[1]),
         static_cast<float>(desc.angularVelocity[2]));
-    if (desc.motionType == 1 && desc.mass > 0.0) {
+    if (desc.motionType == 1 && desc.massKg > 0.0) {
         bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
-        bcs.mMassPropertiesOverride.mMass = static_cast<float>(desc.mass);
+        bcs.mMassPropertiesOverride.mMass = static_cast<float>(desc.massKg);
     }
 
     auto& bi = impl_->physicsSystem.GetBodyInterface();
@@ -454,7 +463,9 @@ std::uint32_t JoltWorldBackend::addSoftBody(const ScSoftBody3DDesc& desc) {
 
     JPH::SoftBodyCreationSettings sbcs(
         shared,
-        JPH::RVec3(desc.position[0], desc.position[1], desc.position[2]),
+        JPH::RVec3(static_cast<JPH::Real>(desc.position[0]),
+                   static_cast<JPH::Real>(desc.position[1]),
+                   static_cast<JPH::Real>(desc.position[2])),
         q,
         Layers::MOVING);
     sbcs.mNumIterations = std::max<std::uint32_t>(1U, desc.numIterations);
@@ -507,9 +518,18 @@ void JoltWorldBackend::setKinematicTarget(std::uint32_t bodyId, const double* po
         static_cast<float>(quat[0]), static_cast<float>(quat[1]),
         static_cast<float>(quat[2]), static_cast<float>(quat[3]));
     q = (q.LengthSq() < 1e-8f) ? JPH::Quat::sIdentity() : q.Normalized();
-    const float dt = static_cast<float>(std::max(1e-5, impl_->config.fixedTimeStep));
-    impl_->physicsSystem.GetBodyInterface().MoveKinematic(
-        impl_->bodyIds[bodyId - 1U], JPH::RVec3(pos[0], pos[1], pos[2]), q, dt);
+    const JPH::RVec3 targetPos(
+        static_cast<JPH::Real>(pos[0]),
+        static_cast<JPH::Real>(pos[1]),
+        static_cast<JPH::Real>(pos[2]));
+    for (auto& kt : impl_->pendingKinematicTargets) {
+        if (kt.bodyId == bodyId) {
+            kt.pos = targetPos;
+            kt.quat = q;
+            return;
+        }
+    }
+    impl_->pendingKinematicTargets.push_back(Impl::PendingKinematicTarget{bodyId, targetPos, q});
 }
 
 void JoltWorldBackend::step(std::uint32_t iterations, double dt) {
@@ -517,8 +537,16 @@ void JoltWorldBackend::step(std::uint32_t iterations, double dt) {
         impl_->physicsSystem.OptimizeBroadPhase();
         impl_->dirtyOptimize = false;
     }
-    const float stepDt = static_cast<float>(dt > 0.0 ? dt : impl_->config.fixedTimeStep);
+    const float stepDt = static_cast<float>(dt > 0.0 ? dt : impl_->config.fixedTimeStepSeconds);
     const int subSteps = static_cast<int>(std::max<std::uint32_t>(1U, impl_->config.collisionSteps));
+    if (iterations != 0U && !impl_->pendingKinematicTargets.empty()) {
+        const float totalKinDt = std::max(1e-5f, stepDt * static_cast<float>(iterations));
+        auto& bi = impl_->physicsSystem.GetBodyInterface();
+        for (const auto& kt : impl_->pendingKinematicTargets) {
+            bi.MoveKinematic(impl_->bodyIds[kt.bodyId - 1U], kt.pos, kt.quat, totalKinDt);
+        }
+        impl_->pendingKinematicTargets.clear();
+    }
     for (std::uint32_t i = 0; i < iterations; ++i) {
         impl_->physicsSystem.Update(stepDt, subSteps, impl_->tempAllocator.get(), impl_->jobSystem.get());
         ++impl_->stepCount;
@@ -585,7 +613,7 @@ Box2dWorldBackend::Box2dWorldBackend(const ScWorld2DConfig& cfg)
     : impl_(new Impl()) {
     impl_->config = cfg;
     b2WorldDef wd = b2DefaultWorldDef();
-    wd.gravity = b2Vec2{static_cast<float>(cfg.gravity[0]), static_cast<float>(cfg.gravity[1])};
+    wd.gravity = b2Vec2{static_cast<float>(cfg.gravityMps2[0]), static_cast<float>(cfg.gravityMps2[1])};
     impl_->worldId = b2CreateWorld(&wd);
 }
 
@@ -683,7 +711,7 @@ void Box2dWorldBackend::setTransform(std::uint32_t bodyId, const double* pos, do
 }
 
 void Box2dWorldBackend::step(std::uint32_t iterations, double dt) {
-    const float stepDt = static_cast<float>(dt > 0.0 ? dt : impl_->config.fixedTimeStep);
+    const float stepDt = static_cast<float>(dt > 0.0 ? dt : impl_->config.fixedTimeStepSeconds);
     const int subSteps = static_cast<int>(std::max<std::uint32_t>(1U, impl_->config.subStepCount));
     for (std::uint32_t i = 0; i < iterations; ++i) {
         b2World_Step(impl_->worldId, stepDt, subSteps);
@@ -774,10 +802,28 @@ struct NvFlowWorldBackend::Impl {
     std::vector<NvFlowGridEmitterBoxParams> boxEmitters;
 
     // Latest NanoVDB readback snapshots (raw NanoVDB bytes)
-    std::vector<std::uint8_t> smokeNanoVdb;
-    std::vector<std::uint8_t> temperatureNanoVdb;
-    std::vector<std::uint8_t> burnNanoVdb;
-    std::vector<std::uint8_t> fuelNanoVdb;
+    struct alignas(32) AlignedChunk32 {
+        std::array<std::uint8_t, 32> bytes{};
+    };
+    struct AlignedBuffer32 {
+        std::vector<AlignedChunk32> chunks{};
+        std::size_t byteSize{0};
+        void assign(const std::uint8_t* src, std::size_t n) {
+            byteSize = n;
+            chunks.resize((n + 31U) / 32U);
+            if (n > 0U && src != nullptr) {
+                std::memcpy(chunks.data(), src, n);
+            }
+        }
+        [[nodiscard]] const std::uint8_t* data() const noexcept {
+            return chunks.empty() ? nullptr : reinterpret_cast<const std::uint8_t*>(chunks.data());
+        }
+        [[nodiscard]] std::size_t size() const noexcept { return byteSize; }
+    };
+    AlignedBuffer32 smokeNanoVdb;
+    AlignedBuffer32 temperatureNanoVdb;
+    AlignedBuffer32 burnNanoVdb;
+    AlignedBuffer32 fuelNanoVdb;
 
     // Scratch buffers returned by readbackVoxelGrid()
     mutable std::vector<float> denseSmoke;
@@ -862,6 +908,17 @@ NvFlowWorldBackend::NvFlowWorldBackend(const ScFluidWorld3DConfig& cfg)
             impl_->loader.extOpList_orig,
             &gridDesc);
         if (!impl_->grid) {
+            if (impl_->device && impl_->loader.deviceInterface.destroyDevice) {
+                impl_->loader.deviceInterface.destroyDevice(impl_->deviceManager, impl_->device);
+                impl_->device = nullptr;
+            }
+            impl_->deviceQueue = nullptr;
+            if (impl_->deviceManager && impl_->loader.deviceInterface.destroyDeviceManager) {
+                impl_->loader.deviceInterface.destroyDeviceManager(impl_->deviceManager);
+                impl_->deviceManager = nullptr;
+            }
+            NvFlowLoaderDestroy(&impl_->loader);
+            std::memset(&impl_->loader, 0, sizeof(impl_->loader));
             return false;
         }
         impl_->gridParamsNamed = impl_->loader.gridParamsInterface.createGridParamsNamed("stucanvasFlow");
@@ -954,9 +1011,10 @@ void NvFlowWorldBackend::updateBoxEmitter(std::uint32_t emitterId, const ScFluid
 }
 
 void NvFlowWorldBackend::step(double dt) {
-    const float clampedDt = static_cast<float>(std::clamp(dt, 1e-4, 0.1));
+    const double safeDt = (std::isfinite(dt) && dt > 0.0) ? dt : (1.0 / 60.0);
+    const float clampedDt = static_cast<float>(std::clamp(safeDt, 1e-4, 0.1));
     NvFlowGridSimulateLayerParams simParams = NvFlowGridSimulateLayerParams_default;
-    simParams.densityCellSize = static_cast<float>(std::max(1e-3, impl_->cfg.cellSize));
+    simParams.densityCellSize = static_cast<float>(std::max(1e-3, impl_->cfg.cellSizeMeters));
     simParams.advection.combustionEnabled = impl_->cfg.combustionEnabled ? NV_FLOW_TRUE : NV_FLOW_FALSE;
     simParams.advection.buoyancyPerTemp = static_cast<float>(impl_->cfg.buoyancyPerTemp);
     simParams.advection.buoyancyPerSmoke = static_cast<float>(impl_->cfg.buoyancyPerSmoke);
@@ -968,13 +1026,17 @@ void NvFlowWorldBackend::step(double dt) {
     simParams.advection.smokePerBurn = static_cast<float>(impl_->cfg.smokePerBurn);
     simParams.advection.divergencePerBurn = static_cast<float>(impl_->cfg.divergencePerBurn);
     simParams.advection.gravity = {
-        static_cast<float>(impl_->cfg.gravity[0]),
-        static_cast<float>(impl_->cfg.gravity[1]),
-        static_cast<float>(impl_->cfg.gravity[2])};
+        static_cast<float>(impl_->cfg.gravityMps2[0]),
+        static_cast<float>(impl_->cfg.gravityMps2[1]),
+        static_cast<float>(impl_->cfg.gravityMps2[2])};
     simParams.vorticity.enabled = (impl_->cfg.vorticityStrength > 0.0) ? NV_FLOW_TRUE : NV_FLOW_FALSE;
     simParams.vorticity.forceScale = static_cast<float>(impl_->cfg.vorticityStrength);
     simParams.nanoVdbExport.enabled = NV_FLOW_TRUE;
     simParams.nanoVdbExport.readbackEnabled = NV_FLOW_TRUE;
+    simParams.nanoVdbExport.temperatureEnabled = NV_FLOW_TRUE;
+    simParams.nanoVdbExport.fuelEnabled = NV_FLOW_TRUE;
+    simParams.nanoVdbExport.burnEnabled = NV_FLOW_TRUE;
+    simParams.nanoVdbExport.smokeEnabled = NV_FLOW_TRUE;
 
     NvFlowGridSimulateLayerParams* pSim = &simParams;
     std::vector<NvFlowGridEmitterSphereParams*> spherePtrs;
@@ -1009,12 +1071,15 @@ void NvFlowWorldBackend::step(double dt) {
         impl_->loader.gridInterface.getRenderData(ctx, impl_->grid, &renderData);
 
         NvFlowUint64 flushedFrameId = 0ULL;
-        impl_->loader.deviceInterface.flush(impl_->deviceQueue, &flushedFrameId, nullptr, nullptr);
+        if (impl_->loader.deviceInterface.flush(impl_->deviceQueue, &flushedFrameId, nullptr, nullptr) != 0) {
+            impl_->loader.gridParamsInterface.unmapParamsDesc(gridParams, paramsSnapshot);
+            throw std::runtime_error("NvFlowWorldBackend::step: device flush failed");
+        }
         impl_->loader.deviceInterface.waitForFrame(impl_->deviceQueue, flushedFrameId);
 
-        auto copyReadback = [](const NvFlowUint8* src, NvFlowUint64 sz, std::vector<std::uint8_t>& dst) {
+        auto copyReadback = [](const NvFlowUint8* src, NvFlowUint64 sz, Impl::AlignedBuffer32& dst) {
             if (src != nullptr && sz > 0ULL) {
-                dst.assign(src, src + sz);
+                dst.assign(src, static_cast<std::size_t>(sz));
             }
         };
         if (renderData.nanoVdb.readbacks != nullptr && renderData.nanoVdb.readbackCount > 0ULL) {
@@ -1034,10 +1099,10 @@ void NvFlowWorldBackend::step(double dt) {
 
 ScFluidVoxelGrid NvFlowWorldBackend::readbackVoxelGrid(std::uint32_t maxDim) const {
     ScFluidVoxelGrid out{};
-    out.cellSize = impl_->cfg.cellSize;
+    out.cellSizeMeters = impl_->cfg.cellSizeMeters;
     out.activeBlockCount = activeBlockCount();
 
-    auto asGrid = [](const std::vector<std::uint8_t>& bytes) -> const nanovdb::FloatGrid* {
+    auto asGrid = [](const Impl::AlignedBuffer32& bytes) -> const nanovdb::FloatGrid* {
         if (bytes.size() < sizeof(nanovdb::GridData)) return nullptr;
         const auto* g = reinterpret_cast<const nanovdb::FloatGrid*>(bytes.data());
         if (!g->isValid()) return nullptr;
@@ -1074,7 +1139,7 @@ ScFluidVoxelGrid NvFlowWorldBackend::readbackVoxelGrid(std::uint32_t maxDim) con
         return out;
     }
 
-    const double cs = std::max(1e-4, impl_->cfg.cellSize);
+    const double cs = std::max(1e-4, impl_->cfg.cellSizeMeters);
     const double spanX = std::max(cs, bMax[0] - bMin[0]);
     const double spanY = std::max(cs, bMax[1] - bMin[1]);
     const double spanZ = std::max(cs, bMax[2] - bMin[2]);
@@ -1082,7 +1147,7 @@ ScFluidVoxelGrid NvFlowWorldBackend::readbackVoxelGrid(std::uint32_t maxDim) con
     std::uint32_t ny = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(std::ceil(spanY / cs)));
     std::uint32_t nz = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(std::ceil(spanZ / cs)));
 
-    const std::uint32_t clampedMax = std::max<std::uint32_t>(8U, maxDim);
+    const std::uint32_t clampedMax = std::clamp<std::uint32_t>(maxDim, 8U, 512U);
     const std::uint32_t peak = std::max({nx, ny, nz});
     if (peak > clampedMax) {
         const double s = static_cast<double>(clampedMax) / static_cast<double>(peak);
@@ -1107,12 +1172,23 @@ ScFluidVoxelGrid NvFlowWorldBackend::readbackVoxelGrid(std::uint32_t maxDim) con
                 for (std::uint32_t x = 0; x < nx; ++x) {
                     const double wx = bMin[0] + (static_cast<double>(x) + 0.5) * spanX / nx;
                     const nanovdb::Vec3d idxPos = g->worldToIndex(nanovdb::Vec3d(wx, wy, wz));
-                    const nanovdb::Coord c(
-                        static_cast<int>(std::llround(idxPos[0])),
-                        static_cast<int>(std::llround(idxPos[1])),
-                        static_cast<int>(std::llround(idxPos[2])));
+                    const int ix = static_cast<int>(std::floor(idxPos[0]));
+                    const int iy = static_cast<int>(std::floor(idxPos[1]));
+                    const int iz = static_cast<int>(std::floor(idxPos[2]));
+                    const float fx = static_cast<float>(idxPos[0] - ix);
+                    const float fy = static_cast<float>(idxPos[1] - iy);
+                    const float fz = static_cast<float>(idxPos[2] - iz);
+                    auto gv = [&](int dx, int dy, int dz) noexcept {
+                        return std::max(0.0f, acc.getValue(nanovdb::Coord(ix + dx, iy + dy, iz + dz)));
+                    };
+                    const float c00 = gv(0, 0, 0) * (1.0f - fx) + gv(1, 0, 0) * fx;
+                    const float c10 = gv(0, 1, 0) * (1.0f - fx) + gv(1, 1, 0) * fx;
+                    const float c01 = gv(0, 0, 1) * (1.0f - fx) + gv(1, 0, 1) * fx;
+                    const float c11 = gv(0, 1, 1) * (1.0f - fx) + gv(1, 1, 1) * fx;
+                    const float c0 = c00 * (1.0f - fy) + c10 * fy;
+                    const float c1 = c01 * (1.0f - fy) + c11 * fy;
                     const std::size_t flat = (static_cast<std::size_t>(z) * ny + y) * nx + x;
-                    dst[flat] = std::max(0.0f, acc.getValue(c));
+                    dst[flat] = c0 * (1.0f - fz) + c1 * fz;
                 }
             }
         }

@@ -3,6 +3,7 @@ module;
 #include "physics_backends.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +26,7 @@ namespace stucanvas::physics {
 namespace {
 
 constexpr std::uint32_t kPhysicsCacheMagic = 0x53435048U; // "SCPH"
-constexpr std::uint32_t kPhysicsCacheVersion = 1U;
+constexpr std::uint32_t kPhysicsCacheVersion = 3U;
 constexpr std::uint32_t kPhysicsBackendJolt3D = 1U;
 constexpr std::uint32_t kPhysicsBackendBox2D = 2U;
 
@@ -103,9 +104,12 @@ bool isValidHeader(const PhysicsCacheHeader& hdr,
 void writeCacheFile(const std::filesystem::path& path,
                     const PhysicsCacheHeader& hdr,
                     const std::vector<std::uint8_t>& payload) {
+    static std::atomic<std::uint64_t> tmpSeq{0};
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
-    const std::filesystem::path tmpPath = path.string() + ".tmp";
+    const std::filesystem::path tmpPath =
+        path.string() + ".tmp." + std::to_string(static_cast<unsigned long long>(::getpid())) +
+        "." + std::to_string(tmpSeq.fetch_add(1, std::memory_order_relaxed));
     {
         std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
         if (!out) return;
@@ -140,9 +144,10 @@ struct PhysicsWorld3D::Impl {
     };
 
     std::unique_ptr<detail::JoltWorldBackend> backend{};
+    std::vector<BodyMotionType> bodyMotionTypes{};
     std::vector<BodyState3D> outStates{};
     std::vector<SoftBodyState3D> outSoftStates{};
-    double fixedTimeStep{1.0 / 60.0};
+    double fixedTimeStepSeconds{1.0 / 60.0};
     bool enableCache{true};
     std::string cacheDirStr{};
     std::uint64_t simHash{14695981039346656037ULL};
@@ -186,24 +191,34 @@ struct PhysicsWorld3D::Impl {
 
     void replayPending() {
         if (backendSynced) return;
-        for (const auto& cmd : pendingCmds) {
-            switch (cmd.kind) {
-            case DeferredCmd::Kind::SetVel:
-                backend->setVelocity(cmd.bodyId, cmd.a, cmd.b);
-                break;
-            case DeferredCmd::Kind::ApplyImp:
-                backend->applyImpulse(cmd.bodyId, cmd.a);
-                break;
-            case DeferredCmd::Kind::SetKin:
-                backend->setKinematicTarget(cmd.bodyId, cmd.a, cmd.b);
-                break;
-            case DeferredCmd::Kind::Step:
-                backend->step(cmd.iters, cmd.dt);
-                break;
+        std::size_t executed = 0U;
+        try {
+            for (; executed < pendingCmds.size(); ++executed) {
+                const auto& cmd = pendingCmds[executed];
+                switch (cmd.kind) {
+                case DeferredCmd::Kind::SetVel:
+                    backend->setVelocity(cmd.bodyId, cmd.a, cmd.b);
+                    break;
+                case DeferredCmd::Kind::ApplyImp:
+                    backend->applyImpulse(cmd.bodyId, cmd.a);
+                    break;
+                case DeferredCmd::Kind::SetKin:
+                    backend->setKinematicTarget(cmd.bodyId, cmd.a, cmd.b);
+                    break;
+                case DeferredCmd::Kind::Step:
+                    backend->step(cmd.iters, cmd.dt);
+                    break;
+                }
             }
+            pendingCmds.clear();
+            backendSynced = true;
+        } catch (...) {
+            if (executed > 0U) {
+                pendingCmds.erase(pendingCmds.begin(),
+                                  pendingCmds.begin() + static_cast<std::ptrdiff_t>(executed));
+            }
+            throw;
         }
-        pendingCmds.clear();
-        backendSynced = true;
     }
 
     bool tryLoadStepCache(std::uint64_t nextHash, std::uint64_t nextStepCount) {
@@ -296,24 +311,25 @@ struct PhysicsWorld3D::Impl {
     }
 };
 
-PhysicsWorld3D::PhysicsWorld3D(const PhysicsWorld3DConfig& config)
-    : impl_(new Impl()) {
+PhysicsWorld3D::PhysicsWorld3D(const PhysicsWorld3DConfig& config) {
+    auto ownedImpl = std::make_unique<Impl>();
     detail::ScWorld3DConfig cfg{};
-    std::memcpy(cfg.gravity, config.gravity.data(), sizeof(cfg.gravity));
-    cfg.fixedTimeStep = config.fixedTimeStep;
+    std::memcpy(cfg.gravityMps2, config.gravityMps2.data(), sizeof(cfg.gravityMps2));
+    cfg.fixedTimeStepSeconds = config.fixedTimeStepSeconds;
     cfg.collisionSteps = config.collisionSteps;
     cfg.maxBodies = config.maxBodies;
     cfg.workerThreads = config.workerThreads;
-    impl_->backend = std::make_unique<detail::JoltWorldBackend>(cfg);
-    impl_->fixedTimeStep = config.fixedTimeStep;
-    impl_->enableCache = config.enableCache;
-    impl_->cacheDirStr = resolvePhysicsCacheDir();
+    ownedImpl->backend = std::make_unique<detail::JoltWorldBackend>(cfg);
+    ownedImpl->fixedTimeStepSeconds = config.fixedTimeStepSeconds;
+    ownedImpl->enableCache = config.enableCache;
+    ownedImpl->cacheDirStr = !config.cacheDirectory.empty() ? config.cacheDirectory : resolvePhysicsCacheDir();
 
-    fnv1a64Pod(impl_->simHash, kPhysicsBackendJolt3D);
-    fnv1a64Pod(impl_->simHash, config.gravity);
-    fnv1a64Pod(impl_->simHash, config.fixedTimeStep);
-    fnv1a64Pod(impl_->simHash, config.collisionSteps);
-    fnv1a64Pod(impl_->simHash, config.maxBodies);
+    fnv1a64Pod(ownedImpl->simHash, kPhysicsBackendJolt3D);
+    fnv1a64Pod(ownedImpl->simHash, config.gravityMps2);
+    fnv1a64Pod(ownedImpl->simHash, config.fixedTimeStepSeconds);
+    fnv1a64Pod(ownedImpl->simHash, config.collisionSteps);
+    fnv1a64Pod(ownedImpl->simHash, config.maxBodies);
+    impl_ = ownedImpl.release();
 }
 
 PhysicsWorld3D::~PhysicsWorld3D() {
@@ -357,7 +373,7 @@ std::uint32_t PhysicsWorld3D::addBody(const RigidBody3DDesc& desc) {
     std::memcpy(d.rotationQuat, desc.rotationQuat.data(), sizeof(d.rotationQuat));
     std::memcpy(d.linearVelocity, desc.linearVelocity.data(), sizeof(d.linearVelocity));
     std::memcpy(d.angularVelocity, desc.angularVelocity.data(), sizeof(d.angularVelocity));
-    d.mass = desc.mass;
+    d.massKg = desc.massKg;
     d.friction = desc.friction;
     d.restitution = desc.restitution;
     d.linearDamping = desc.linearDamping;
@@ -379,7 +395,7 @@ std::uint32_t PhysicsWorld3D::addBody(const RigidBody3DDesc& desc) {
     fnv1a64Pod(impl_->simHash, desc.rotationQuat);
     fnv1a64Pod(impl_->simHash, desc.linearVelocity);
     fnv1a64Pod(impl_->simHash, desc.angularVelocity);
-    fnv1a64Pod(impl_->simHash, desc.mass);
+    fnv1a64Pod(impl_->simHash, desc.massKg);
     fnv1a64Pod(impl_->simHash, desc.friction);
     fnv1a64Pod(impl_->simHash, desc.restitution);
     fnv1a64Pod(impl_->simHash, desc.linearDamping);
@@ -387,6 +403,10 @@ std::uint32_t PhysicsWorld3D::addBody(const RigidBody3DDesc& desc) {
     fnv1a64Pod(impl_->simHash, desc.gravityFactor);
 
     const std::uint32_t id = impl_->backend->addBody(d);
+    if (id > impl_->bodyMotionTypes.size()) {
+        impl_->bodyMotionTypes.resize(id, BodyMotionType::Static);
+    }
+    impl_->bodyMotionTypes[id - 1U] = desc.motionType;
     impl_->syncOut();
     return id;
 }
@@ -443,6 +463,9 @@ std::uint32_t PhysicsWorld3D::addSoftBody(const SoftBody3DDesc& desc) {
 void PhysicsWorld3D::setVelocity(std::uint32_t bodyId,
                                  std::array<double, 3> linear,
                                  std::array<double, 3> angular) {
+    if (bodyId == 0U || bodyId > impl_->backend->bodyCount()) {
+        throw std::out_of_range("PhysicsWorld3D::setVelocity: invalid body id");
+    }
     const std::uint8_t tag = 0xC1U;
     fnv1a64Pod(impl_->simHash, tag);
     fnv1a64Pod(impl_->simHash, bodyId);
@@ -461,6 +484,9 @@ void PhysicsWorld3D::setVelocity(std::uint32_t bodyId,
 }
 
 void PhysicsWorld3D::applyImpulse(std::uint32_t bodyId, std::array<double, 3> impulse) {
+    if (bodyId == 0U || bodyId > impl_->backend->bodyCount()) {
+        throw std::out_of_range("PhysicsWorld3D::applyImpulse: invalid body id");
+    }
     const std::uint8_t tag = 0xC2U;
     fnv1a64Pod(impl_->simHash, tag);
     fnv1a64Pod(impl_->simHash, bodyId);
@@ -479,6 +505,13 @@ void PhysicsWorld3D::applyImpulse(std::uint32_t bodyId, std::array<double, 3> im
 void PhysicsWorld3D::setKinematicTarget(std::uint32_t bodyId,
                                         std::array<double, 3> position,
                                         std::array<double, 4> rotationQuat) {
+    if (bodyId == 0U || bodyId > impl_->backend->bodyCount()) {
+        throw std::out_of_range("PhysicsWorld3D::setKinematicTarget: invalid body id");
+    }
+    if (bodyId > impl_->bodyMotionTypes.size() ||
+        impl_->bodyMotionTypes[bodyId - 1U] != BodyMotionType::Kinematic) {
+        throw std::invalid_argument("PhysicsWorld3D::setKinematicTarget: body is not Kinematic");
+    }
     const std::uint8_t tag = 0xC3U;
     fnv1a64Pod(impl_->simHash, tag);
     fnv1a64Pod(impl_->simHash, bodyId);
@@ -500,7 +533,7 @@ std::span<const BodyState3D> PhysicsWorld3D::step(std::uint32_t iterations, doub
     if (impl_ == nullptr) {
         return {};
     }
-    const double effDt = (dt > 0.0) ? dt : impl_->fixedTimeStep;
+    const double effDt = (dt > 0.0) ? dt : impl_->fixedTimeStepSeconds;
     std::uint64_t nextHash = impl_->simHash;
     const std::uint8_t tag = 0xD0U;
     fnv1a64Pod(nextHash, tag);
@@ -591,7 +624,7 @@ struct PhysicsWorld2D::Impl {
 
     std::unique_ptr<detail::Box2dWorldBackend> backend{};
     std::vector<BodyState2D> outStates{};
-    double fixedTimeStep{1.0 / 60.0};
+    double fixedTimeStepSeconds{1.0 / 60.0};
     bool enableCache{true};
     std::string cacheDirStr{};
     std::uint64_t simHash{14695981039346656037ULL};
@@ -621,24 +654,35 @@ struct PhysicsWorld2D::Impl {
 
     void replayPending() {
         if (backendSynced) return;
-        for (const auto& cmd : pendingCmds) {
-            switch (cmd.kind) {
-            case DeferredCmd::Kind::SetVel:
-                backend->setVelocity(cmd.bodyId, cmd.a, cmd.b);
-                break;
-            case DeferredCmd::Kind::ApplyImp:
-                backend->applyImpulse(cmd.bodyId, cmd.a);
-                break;
-            case DeferredCmd::Kind::SetXform:
-                backend->setTransform(cmd.bodyId, cmd.a, cmd.b);
-                break;
-            case DeferredCmd::Kind::Step:
-                backend->step(cmd.iters, cmd.dt);
-                break;
+        std::size_t idx = 0;
+        try {
+            for (; idx < pendingCmds.size(); ++idx) {
+                const auto& cmd = pendingCmds[idx];
+                switch (cmd.kind) {
+                case DeferredCmd::Kind::SetVel:
+                    backend->setVelocity(cmd.bodyId, cmd.a, cmd.b);
+                    break;
+                case DeferredCmd::Kind::ApplyImp:
+                    backend->applyImpulse(cmd.bodyId, cmd.a);
+                    break;
+                case DeferredCmd::Kind::SetXform:
+                    backend->setTransform(cmd.bodyId, cmd.a, cmd.b);
+                    break;
+                case DeferredCmd::Kind::Step:
+                    backend->step(cmd.iters, cmd.dt);
+                    break;
+                }
             }
+            pendingCmds.clear();
+            backendSynced = true;
+        } catch (...) {
+            if (idx > 0) {
+                pendingCmds.erase(
+                    pendingCmds.begin(),
+                    pendingCmds.begin() + static_cast<std::ptrdiff_t>(idx));
+            }
+            throw;
         }
-        pendingCmds.clear();
-        backendSynced = true;
     }
 
     bool tryLoadStepCache(std::uint64_t nextHash, std::uint64_t nextStepCount) {
@@ -683,21 +727,22 @@ struct PhysicsWorld2D::Impl {
     }
 };
 
-PhysicsWorld2D::PhysicsWorld2D(const PhysicsWorld2DConfig& config)
-    : impl_(new Impl()) {
+PhysicsWorld2D::PhysicsWorld2D(const PhysicsWorld2DConfig& config) {
+    auto ownedImpl = std::make_unique<Impl>();
     detail::ScWorld2DConfig cfg{};
-    std::memcpy(cfg.gravity, config.gravity.data(), sizeof(cfg.gravity));
-    cfg.fixedTimeStep = config.fixedTimeStep;
+    std::memcpy(cfg.gravityMps2, config.gravityMps2.data(), sizeof(cfg.gravityMps2));
+    cfg.fixedTimeStepSeconds = config.fixedTimeStepSeconds;
     cfg.subStepCount = config.subStepCount;
-    impl_->backend = std::make_unique<detail::Box2dWorldBackend>(cfg);
-    impl_->fixedTimeStep = config.fixedTimeStep;
-    impl_->enableCache = config.enableCache;
-    impl_->cacheDirStr = resolvePhysicsCacheDir();
+    ownedImpl->backend = std::make_unique<detail::Box2dWorldBackend>(cfg);
+    ownedImpl->fixedTimeStepSeconds = config.fixedTimeStepSeconds;
+    ownedImpl->enableCache = config.enableCache;
+    ownedImpl->cacheDirStr = !config.cacheDirectory.empty() ? config.cacheDirectory : resolvePhysicsCacheDir();
 
-    fnv1a64Pod(impl_->simHash, kPhysicsBackendBox2D);
-    fnv1a64Pod(impl_->simHash, config.gravity);
-    fnv1a64Pod(impl_->simHash, config.fixedTimeStep);
-    fnv1a64Pod(impl_->simHash, config.subStepCount);
+    fnv1a64Pod(ownedImpl->simHash, kPhysicsBackendBox2D);
+    fnv1a64Pod(ownedImpl->simHash, config.gravityMps2);
+    fnv1a64Pod(ownedImpl->simHash, config.fixedTimeStepSeconds);
+    fnv1a64Pod(ownedImpl->simHash, config.subStepCount);
+    impl_ = ownedImpl.release();
 }
 
 PhysicsWorld2D::~PhysicsWorld2D() {
@@ -772,6 +817,9 @@ std::uint32_t PhysicsWorld2D::addBody(const RigidBody2DDesc& desc) {
 void PhysicsWorld2D::setVelocity(std::uint32_t bodyId,
                                  std::array<double, 2> linear,
                                  double angular) {
+    if (impl_ == nullptr || bodyId == 0 || bodyId > impl_->backend->bodyCount()) {
+        throw std::out_of_range("PhysicsWorld2D::setVelocity: invalid bodyId");
+    }
     const std::uint8_t tag = 0xE1U;
     fnv1a64Pod(impl_->simHash, tag);
     fnv1a64Pod(impl_->simHash, bodyId);
@@ -790,6 +838,9 @@ void PhysicsWorld2D::setVelocity(std::uint32_t bodyId,
 }
 
 void PhysicsWorld2D::applyImpulse(std::uint32_t bodyId, std::array<double, 2> impulse) {
+    if (impl_ == nullptr || bodyId == 0 || bodyId > impl_->backend->bodyCount()) {
+        throw std::out_of_range("PhysicsWorld2D::applyImpulse: invalid bodyId");
+    }
     const std::uint8_t tag = 0xE2U;
     fnv1a64Pod(impl_->simHash, tag);
     fnv1a64Pod(impl_->simHash, bodyId);
@@ -808,6 +859,9 @@ void PhysicsWorld2D::applyImpulse(std::uint32_t bodyId, std::array<double, 2> im
 void PhysicsWorld2D::setTransform(std::uint32_t bodyId,
                                   std::array<double, 2> position,
                                   double angleRad) {
+    if (impl_ == nullptr || bodyId == 0 || bodyId > impl_->backend->bodyCount()) {
+        throw std::out_of_range("PhysicsWorld2D::setTransform: invalid bodyId");
+    }
     const std::uint8_t tag = 0xE3U;
     fnv1a64Pod(impl_->simHash, tag);
     fnv1a64Pod(impl_->simHash, bodyId);
@@ -829,7 +883,7 @@ std::span<const BodyState2D> PhysicsWorld2D::step(std::uint32_t iterations, doub
     if (impl_ == nullptr) {
         return {};
     }
-    const double effDt = (dt > 0.0) ? dt : impl_->fixedTimeStep;
+    const double effDt = (dt > 0.0) ? dt : impl_->fixedTimeStepSeconds;
     std::uint64_t nextHash = impl_->simHash;
     const std::uint8_t tag = 0xF0U;
     fnv1a64Pod(nextHash, tag);
@@ -915,10 +969,10 @@ struct FluidWorld3D::Impl {
 
 FluidWorld3D::FluidWorld3D(const FluidWorld3DConfig& config) {
     detail::ScFluidWorld3DConfig cfg{};
-    cfg.cellSize = config.cellSize;
+    cfg.cellSizeMeters = config.cellSizeMeters;
     cfg.maxBlocks = config.maxBlocks;
     cfg.preferGpu = config.preferGpu;
-    for (std::size_t i = 0; i < 3; ++i) cfg.gravity[i] = config.gravity[i];
+    for (std::size_t i = 0; i < 3; ++i) cfg.gravityMps2[i] = config.gravityMps2[i];
     cfg.buoyancyPerTemp = config.buoyancyPerTemp;
     cfg.buoyancyPerSmoke = config.buoyancyPerSmoke;
     cfg.coolingRate = config.coolingRate;
@@ -1017,7 +1071,7 @@ FluidVoxelGrid FluidWorld3D::readbackVoxelGrid(std::uint32_t maxDim) const {
         out.boundsMin[i] = raw.boundsMin[i];
         out.boundsMax[i] = raw.boundsMax[i];
     }
-    out.cellSize = raw.cellSize;
+    out.cellSizeMeters = raw.cellSizeMeters;
     out.activeBlockCount = raw.activeBlockCount;
     if (raw.voxelCount > 0) {
         if (raw.smoke) out.smoke.assign(raw.smoke, raw.smoke + raw.voxelCount);

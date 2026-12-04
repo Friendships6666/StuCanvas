@@ -243,7 +243,7 @@ public:
 
     [[nodiscard]] double fps() const noexcept { return fps_; }
     [[nodiscard]] double bpm() const noexcept { return bpm_; }
-    void setBpm(double bpm) noexcept { bpm_ = bpm; }
+    void setBpm(double bpm) noexcept { bpm_ = (bpm > 0.0) ? bpm : 120.0; }
     [[nodiscard]] TimeSpan beats(double count) const noexcept { return Bpm(bpm_, count); }
 
     ClipHandle addClip(std::uint64_t durationFrames);
@@ -255,6 +255,15 @@ public:
     void appendTrack(const Track& subTrack, std::int64_t offsetFrames = 0);
     void appendTrack(const Track& subTrack, TimeSpan offset);
 
+    void resolve();
+    void evaluate(std::uint64_t frameIdx) const;
+    [[nodiscard]] std::span<const std::uint32_t> activeClips(std::uint64_t frameIdx) const noexcept;
+    [[nodiscard]] std::uint64_t maxFrames() const noexcept { return maxFrames_; }
+    [[nodiscard]] std::size_t clipCount() const noexcept { return clips_.size(); }
+    [[nodiscard]] const TrackClip& clip(std::uint32_t id) const;
+
+private:
+    friend class ClipHandle;
     void setActionCallback(std::uint32_t id, std::function<void(double)> func);
     void setActivityCallback(std::uint32_t id, std::function<void(bool)> func);
     void setEvaluator(std::uint32_t id, RatingEvaluator eval);
@@ -264,14 +273,6 @@ public:
     void link(std::uint32_t linkerId, std::uint32_t targetId, AlignMode mode,
               double targetRatio, std::int64_t offsetFrames = 0);
 
-    void resolve();
-    void evaluate(std::uint64_t frameIdx) const;
-    [[nodiscard]] std::span<const std::uint32_t> activeClips(std::uint64_t frameIdx) const noexcept;
-    [[nodiscard]] std::uint64_t maxFrames() const noexcept { return maxFrames_; }
-    [[nodiscard]] std::size_t clipCount() const noexcept { return clips_.size(); }
-    [[nodiscard]] const TrackClip& clip(std::uint32_t id) const;
-
-private:
     std::vector<TrackClip> clips_;
     std::uint64_t maxFrames_{0};
     double fps_{60.0};

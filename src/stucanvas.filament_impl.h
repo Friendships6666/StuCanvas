@@ -107,7 +107,7 @@ struct FilamentCameraInput {
     double orthoBottom{-1.0};
     double orthoTop{1.0};
     double exposureAperture{16.0};
-    double exposureShutterSpeed{1.0 / 125.0};
+    double exposureShutterSpeedSeconds{1.0 / 125.0};
     double exposureIso{100.0};
 };
 

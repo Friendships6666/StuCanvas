@@ -35,7 +35,8 @@ exports/
 *.webm
 *.log
 
-# Internal development notes/records (keep only top-level README/BUILDING)
+# Internal development notes/records (keep explicitly maintained docs)
 *.md
 !README.md
 !BUILDING.md
+!/CYCLES_NODE_AUDIT.md

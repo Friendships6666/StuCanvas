@@ -7,7 +7,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
 RUN pacman -Syu --noconfirm && \
     pacman -S --noconfirm --needed \
         clang lld mold cmake ninja \
-        tbb opencascade cgal manifold sdl3 ffmpeg cpptrace \
+        tbb opencascade cgal manifold openvdb boost xxhash sdl3 ffmpeg cpptrace \
         vulkan-icd-loader openimagedenoise fontconfig freetype2 expat zlib libpng \
         icu harfbuzz libjpeg-turbo libwebp openssl libsm libice \
         noto-fonts noto-fonts-cjk && \
@@ -18,7 +18,6 @@ COPY opt_stucanvas /opt/stucanvas
 COPY cycles_demo /opt/stucanvas/bin/stucanvas_cycles_zerocopy_demo
 
 RUN echo "/opt/stucanvas/libexec/stucanvas/cycles/extlib" > /etc/ld.so.conf.d/stucanvas-cycles.conf && \
-    echo "/opt/stucanvas/libexec/stucanvas/luisa" > /etc/ld.so.conf.d/stucanvas-luisa.conf && \
     ldconfig
 
 WORKDIR /workspace

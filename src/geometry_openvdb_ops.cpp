@@ -139,13 +139,17 @@ VdbDenseVolume floatGridToDense(const openvdb::FloatGrid::ConstPtr& grid,
         out.boundsMax[1] = std::max(wMin.y(), wMax.y());
         out.boundsMax[2] = std::max(wMin.z(), wMax.z());
 
-        out.density.resize(static_cast<std::size_t>(nx) * ny * nz);
+        const auto unx = static_cast<std::size_t>(nx);
+        const auto uny = static_cast<std::size_t>(ny);
+        const auto unz = static_cast<std::size_t>(nz);
+        out.density.resize(unx * uny * unz);
         auto acc = grid->getConstAccessor();
         for (int z = 0; z < nz; ++z) {
             for (int y = 0; y < ny; ++y) {
                 for (int x = 0; x < nx; ++x) {
                     const std::size_t idx =
-                        (static_cast<std::size_t>(z) * ny + y) * nx + x;
+                        (static_cast<std::size_t>(z) * uny + static_cast<std::size_t>(y)) * unx +
+                        static_cast<std::size_t>(x);
                     out.density[idx] = acc.getValue(openvdb::Coord(
                         minC.x() + x, minC.y() + y, minC.z() + z));
                 }
@@ -169,7 +173,10 @@ VdbDenseVolume floatGridToDense(const openvdb::FloatGrid::ConstPtr& grid,
         out.boundsMax[1] = std::max(wMin.y(), wMax.y());
         out.boundsMax[2] = std::max(wMin.z(), wMax.z());
 
-        out.density.resize(static_cast<std::size_t>(rx) * ry * rz);
+        const auto urx = static_cast<std::size_t>(rx);
+        const auto ury = static_cast<std::size_t>(ry);
+        const auto urz = static_cast<std::size_t>(rz);
+        out.density.resize(urx * ury * urz);
         auto acc = grid->getConstAccessor();
         for (int z = 0; z < rz; ++z) {
             const int sz = minC.z() + std::min(nz - 1, static_cast<int>(std::floor((z + 0.5) * nz / rz)));
@@ -178,7 +185,8 @@ VdbDenseVolume floatGridToDense(const openvdb::FloatGrid::ConstPtr& grid,
                 for (int x = 0; x < rx; ++x) {
                     const int sx = minC.x() + std::min(nx - 1, static_cast<int>(std::floor((x + 0.5) * nx / rx)));
                     const std::size_t idx =
-                        (static_cast<std::size_t>(z) * ry + y) * rx + x;
+                        (static_cast<std::size_t>(z) * ury + static_cast<std::size_t>(y)) * urx +
+                        static_cast<std::size_t>(x);
                     out.density[idx] = acc.getValue(openvdb::Coord(sx, sy, sz));
                 }
             }
@@ -292,18 +300,19 @@ void volumeToMeshVdb(const VdbDenseVolume& vol,
 
     outIndices.clear();
     outIndices.reserve((triangles.size() + quads.size() * 2) * 3);
+    // OpenVDB volumeToMesh emits clockwise (inward) winding; flip to CCW outward normals.
     for (const auto& tri : triangles) {
         outIndices.push_back(tri[0]);
-        outIndices.push_back(tri[1]);
         outIndices.push_back(tri[2]);
+        outIndices.push_back(tri[1]);
     }
     for (const auto& q : quads) {
         outIndices.push_back(q[0]);
-        outIndices.push_back(q[1]);
+        outIndices.push_back(q[3]);
         outIndices.push_back(q[2]);
         outIndices.push_back(q[0]);
         outIndices.push_back(q[2]);
-        outIndices.push_back(q[3]);
+        outIndices.push_back(q[1]);
     }
 }
 

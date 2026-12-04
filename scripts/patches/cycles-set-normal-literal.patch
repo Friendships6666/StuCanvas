@@ -1,0 +1,13 @@
+diff --git a/src/scene/shader_nodes.cpp b/src/scene/shader_nodes.cpp
+index 5a73284..bfa7aff 100644
+--- a/src/scene/shader_nodes.cpp
++++ b/src/scene/shader_nodes.cpp
+@@ -7772,7 +7772,7 @@ void SetNormalNode::compile(SVMCompiler &compiler)
+   compiler.add_node(this,
+                     NODE_CLOSURE_SET_NORMAL,
+                     SVMNodeClosureSetNormal{
+-                        .direction_offset = compiler.input_link("Direction"),
++                        .direction_offset = compiler.stack_assign(input("Direction")),
+                         .normal_offset = compiler.output("Normal"),
+                     });
+ }

@@ -3,6 +3,7 @@ module;
 #include <array>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -47,7 +48,7 @@ struct RigidBody3DDesc {
     std::array<double, 4> rotationQuat{0.0, 0.0, 0.0, 1.0}; // x, y, z, w
     std::array<double, 3> linearVelocity{0.0, 0.0, 0.0};
     std::array<double, 3> angularVelocity{0.0, 0.0, 0.0};
-    double mass{1.0};
+    double massKg{1.0};
     double friction{0.5};
     double restitution{0.2};
     double linearDamping{0.05};
@@ -96,12 +97,13 @@ struct SoftBodyState3D {
 };
 
 struct PhysicsWorld3DConfig {
-    std::array<double, 3> gravity{0.0, -9.81, 0.0};
-    double fixedTimeStep{1.0 / 60.0};
+    std::array<double, 3> gravityMps2{0.0, -9.81, 0.0};
+    double fixedTimeStepSeconds{1.0 / 60.0};
     std::uint32_t collisionSteps{1};
     std::uint32_t maxBodies{16384};
     std::uint32_t workerThreads{0}; // 0 = auto
     bool enableCache{true};
+    std::string cacheDirectory{};
 };
 
 class PhysicsWorld3D {
@@ -114,8 +116,8 @@ public:
     PhysicsWorld3D(PhysicsWorld3D&&) noexcept;
     PhysicsWorld3D& operator=(PhysicsWorld3D&&) noexcept;
 
-    [[nodiscard]] std::uint32_t addBody(const RigidBody3DDesc& desc);
-    [[nodiscard]] std::uint32_t addSoftBody(const SoftBody3DDesc& desc);
+    std::uint32_t addBody(const RigidBody3DDesc& desc);
+    std::uint32_t addSoftBody(const SoftBody3DDesc& desc);
     void setVelocity(std::uint32_t bodyId,
                      std::array<double, 3> linear,
                      std::array<double, 3> angular = {0.0, 0.0, 0.0});
@@ -124,9 +126,9 @@ public:
                             std::array<double, 3> position,
                             std::array<double, 4> rotationQuat = {0.0, 0.0, 0.0, 1.0});
 
-    // Advance physics by `iterations` steps (dt <= 0 uses config.fixedTimeStep)
+    // Advance physics by `iterations` steps (dt <= 0 uses config.fixedTimeStepSeconds)
     // and return the contiguous array of all body states.
-    [[nodiscard]] std::span<const BodyState3D> step(std::uint32_t iterations = 1, double dt = -1.0);
+    std::span<const BodyState3D> step(std::uint32_t iterations = 1, double dt = -1.0);
 
     // Run `iterations` steps and return per-iteration state arrays [iteration][bodyIdx].
     [[nodiscard]] std::vector<std::vector<BodyState3D>> simulateTrajectory(std::uint32_t iterations,
@@ -193,10 +195,11 @@ struct BodyState2D {
 };
 
 struct PhysicsWorld2DConfig {
-    std::array<double, 2> gravity{0.0, -9.81};
-    double fixedTimeStep{1.0 / 60.0};
+    std::array<double, 2> gravityMps2{0.0, -9.81};
+    double fixedTimeStepSeconds{1.0 / 60.0};
     std::uint32_t subStepCount{4};
     bool enableCache{true};
+    std::string cacheDirectory{};
 };
 
 class PhysicsWorld2D {
@@ -209,7 +212,7 @@ public:
     PhysicsWorld2D(PhysicsWorld2D&&) noexcept;
     PhysicsWorld2D& operator=(PhysicsWorld2D&&) noexcept;
 
-    [[nodiscard]] std::uint32_t addBody(const RigidBody2DDesc& desc);
+    std::uint32_t addBody(const RigidBody2DDesc& desc);
     void setVelocity(std::uint32_t bodyId,
                      std::array<double, 2> linear,
                      double angular = 0.0);
@@ -218,9 +221,9 @@ public:
                       std::array<double, 2> position,
                       double angleRad = 0.0);
 
-    // Advance physics by `iterations` steps (dt <= 0 uses config.fixedTimeStep)
+    // Advance physics by `iterations` steps (dt <= 0 uses config.fixedTimeStepSeconds)
     // and return the contiguous array of all body states.
-    [[nodiscard]] std::span<const BodyState2D> step(std::uint32_t iterations = 1, double dt = -1.0);
+    std::span<const BodyState2D> step(std::uint32_t iterations = 1, double dt = -1.0);
 
     // Run `iterations` steps and return per-iteration state arrays [iteration][bodyIdx].
     [[nodiscard]] std::vector<std::vector<BodyState2D>> simulateTrajectory(std::uint32_t iterations,
@@ -249,10 +252,10 @@ private:
 // ============================================================================
 
 struct FluidWorld3DConfig {
-    double cellSize{0.05};
+    double cellSizeMeters{0.05};
     std::uint32_t maxBlocks{1024};
     bool preferGpu{true};
-    std::array<double, 3> gravity{0.0, -9.81, 0.0};
+    std::array<double, 3> gravityMps2{0.0, -9.81, 0.0};
     double buoyancyPerTemp{1.5};
     double buoyancyPerSmoke{-0.1};
     double coolingRate{1.5};
@@ -300,7 +303,7 @@ struct FluidVoxelGrid {
     std::uint32_t depth{0};
     std::array<double, 3> boundsMin{0.0, 0.0, 0.0};
     std::array<double, 3> boundsMax{0.0, 0.0, 0.0};
-    double cellSize{0.05};
+    double cellSizeMeters{0.05};
     std::vector<float> smoke{};
     std::vector<float> temperature{};
     std::vector<float> burn{};
@@ -318,8 +321,8 @@ public:
     FluidWorld3D(FluidWorld3D&&) noexcept;
     FluidWorld3D& operator=(FluidWorld3D&&) noexcept;
 
-    [[nodiscard]] std::uint32_t addSphereEmitter(const FluidSphereEmitterDesc& desc);
-    [[nodiscard]] std::uint32_t addBoxEmitter(const FluidBoxEmitterDesc& desc);
+    std::uint32_t addSphereEmitter(const FluidSphereEmitterDesc& desc);
+    std::uint32_t addBoxEmitter(const FluidBoxEmitterDesc& desc);
     void updateSphereEmitter(std::uint32_t emitterId, const FluidSphereEmitterDesc& desc);
     void updateBoxEmitter(std::uint32_t emitterId, const FluidBoxEmitterDesc& desc);
 

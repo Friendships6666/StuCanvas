@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <string_view>
 #include <vector>
 
 import stucanvas;
@@ -26,9 +27,11 @@ int main(int argc, char** argv) {
     using namespace stucanvas::graphics;
 
     bool smokePreview = false;
+    int initialFrame = 0;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--smoke") {
             smokePreview = true;
+            initialFrame = 18; // Mid-morph sphere -> cube (~t=0.5) for smoke preview
         }
     }
 
@@ -39,56 +42,57 @@ int main(int argc, char** argv) {
     GraphicsHub hub(cfg);
 
     PresentWindowConfig winCfg{};
-    winCfg.title = "StuCanvas LuisaRender (Vulkan) - Glass Sphere -> Cube Morph";
+    winCfg.title = "StuCanvas Cycles - Glass Sphere -> Cube Morph";
     winCfg.width = 1280;
     winCfg.height = 720;
     winCfg.resizable = true;
     winCfg.presentMode = WindowPresentMode::VSync;
     const PresentWindowHandle win = hub.createPresentWindow(winCfg);
 
-    // 1. GeometryGraph: Glass Sphere -> Glass Cube via MorphMesh3 node
-    GeometryGraph geom;
+    // 1. GeoArtDag: Glass Sphere -> Glass Cube via MorphMesh3 node
+    GeoArtDag geom;
     const std::uint32_t sphereId = geom.createSphereMesh3({.radius = 0.78, .circularSegments = 48});
     const std::uint32_t cubeId = geom.createBoxMesh3({.size = Point3d{1.22, 1.22, 1.22}, .centered = true});
     const std::uint32_t morphId = geom.createMorphMesh3({.meshA = sphereId, .meshB = cubeId, .t = 0.0, .voxelEdgeLength = 0.055});
     const std::uint32_t floorId = geom.createBoxMesh3({.size = Point3d{12.0, 0.2, 12.0}, .centered = true});
     const std::uint32_t lightPanelId = geom.createBoxMesh3({.size = Point3d{4.5, 0.12, 4.5}, .centered = true});
     const std::uint32_t rimPanelId = geom.createBoxMesh3({.size = Point3d{0.12, 3.0, 3.5}, .centered = true});
-    geom.evaluate({morphId, floorId, lightPanelId, rimPanelId});
+    geom.evaluate();
 
-    // 2. ArtStore: LuisaMaterialNode (Glass, Matte floor, Emissive studio panels)
-    ArtStore art;
-    LuisaMaterialNode glassMat{
+    // 2. Refractive glass, matte floor, emissive studio panels, and key light.
+    CyclesPrincipledDesc glass{
         .baseColor = {0.86f, 0.96f, 1.0f, 1.0f},
         .roughness = 0.025f,
         .ior = 1.52f,
-        .surfaceModel = LuisaSurfaceModel::Glass,
-        .specularTransmission = 1.0f,
+        .transmissionWeight = 1.0f,
     };
-    const std::uint32_t floorMatId = art.addArt(ArtPayload{LuisaMaterialNode{
+    const std::uint32_t floorMatId = geom.createArt(ArtPayload{makeCyclesPrincipled({
         .baseColor = {0.24f, 0.27f, 0.34f, 1.0f},
         .roughness = 0.78f,
-        .surfaceModel = LuisaSurfaceModel::Matte,
-    }});
-    const std::uint32_t topLightMatId = art.addArt(ArtPayload{LuisaMaterialNode{
+    })});
+    const std::uint32_t topLightMatId = geom.createArt(ArtPayload{makeCyclesPrincipled({
         .baseColor = {1.0f, 0.98f, 0.94f, 1.0f},
         .emissive = {1.0f, 0.96f, 0.90f},
         .emissiveIntensity = 18.0f,
-        .surfaceModel = LuisaSurfaceModel::Matte,
-    }});
-    const std::uint32_t rimLightMatId = art.addArt(ArtPayload{LuisaMaterialNode{
+    })});
+    const std::uint32_t rimLightMatId = geom.createArt(ArtPayload{makeCyclesPrincipled({
         .baseColor = {0.55f, 0.80f, 1.0f, 1.0f},
         .emissive = {0.55f, 0.80f, 1.0f},
         .emissiveIntensity = 10.0f,
-        .surfaceModel = LuisaSurfaceModel::Matte,
-    }});
+    })});
+    static_cast<void>(geom.createLight(LightNode{
+        .kind = LightKind::Point,
+        .position = {2.5, 3.2, 2.2},
+        .color = {1.0f, 0.97f, 0.92f},
+        .intensity = 500000.0f,
+    }));
 
     geom.modifyArt(floorId, floorMatId);
     geom.modifyArt(lightPanelId, topLightMatId);
     geom.modifyArt(rimPanelId, rimLightMatId);
 
     bool playing = true;
-    int curFrame = 0;
+    int curFrame = initialFrame;
     int rtSamples = 16;
     float glassIor = 1.52f;
     float glassRoughness = 0.025f;
@@ -117,7 +121,6 @@ int main(int argc, char** argv) {
                     winH = ev.height;
                 }
                 if (ev.closed) {
-                    hub.destroyPresentWindow(win);
                     break;
                 }
             }
@@ -148,31 +151,33 @@ int main(int argc, char** argv) {
         if (dirty) {
             if (curFrame != cachedFrame) {
                 geom.modifyMorphProgress({.morphNodeId = morphId, .t = morphT});
-                geom.evaluate(morphId);
+                geom.evaluate();
             }
 
-            glassMat.ior = glassIor;
-            glassMat.roughness = glassRoughness;
-            const std::uint32_t frameGlassId = art.addArt(ArtPayload{glassMat});
+            glass.ior = glassIor;
+            glass.roughness = glassRoughness;
+            geom.modifyArt(morphId, ArtPayload{makeCyclesPrincipled(glass)});
 
-            DrawGeometryDesc desc{};
-            desc.geometry = &geom;
-            desc.art = &art;
-            desc.rayTraceSamples = static_cast<std::uint32_t>(rtSamples);
-            desc.rayTraceMaxBounces = 8;
-            desc.clearColor = {0.10f, 0.14f, 0.22f, 1.0f};
-            desc.camera.eye = {
+            DrawRequest req{};
+            req.width = winW;
+            req.height = winH;
+            req.dag = &geom;
+            req.rayTraceSamples = static_cast<std::uint32_t>(rtSamples);
+            req.rayTraceMaxBounces = 8;
+            req.rayTraceDenoise = true;
+            req.clearColor = {0.10f, 0.14f, 0.22f, 1.0f};
+            req.camera.eye = {
                 camDist * std::cos(camOrbit),
                 camHeight,
                 camDist * std::sin(camOrbit),
             };
-            desc.camera.target = {0.0, 0.05, 0.0};
-            desc.camera.fovDegrees = 42.0;
-            desc.items = {
-                {.geometryNodeId = morphId, .overrideArtId = frameGlassId},
+            req.camera.target = {0.0, 0.05, 0.0};
+            req.camera.fovDegrees = 42.0;
+            req.items = {
+                {.nodeId = morphId},
                 {
-                    .geometryNodeId = floorId,
-                    .modelMatrix = {
+                    .nodeId = floorId,
+                    .modelMatrixColMajor = {
                         1.0, 0.0, 0.0, 0.0,
                         0.0, 1.0, 0.0, 0.0,
                         0.0, 0.0, 1.0, 0.0,
@@ -180,8 +185,8 @@ int main(int argc, char** argv) {
                     },
                 },
                 {
-                    .geometryNodeId = lightPanelId,
-                    .modelMatrix = {
+                    .nodeId = lightPanelId,
+                    .modelMatrixColMajor = {
                         1.0, 0.0, 0.0, 0.0,
                         0.0, 1.0, 0.0, 0.0,
                         0.0, 0.0, 1.0, 0.0,
@@ -189,8 +194,8 @@ int main(int argc, char** argv) {
                     },
                 },
                 {
-                    .geometryNodeId = rimPanelId,
-                    .modelMatrix = {
+                    .nodeId = rimPanelId,
+                    .modelMatrixColMajor = {
                         1.0, 0.0, 0.0, 0.0,
                         0.0, 1.0, 0.0, 0.0,
                         0.0, 0.0, 1.0, 0.0,
@@ -199,11 +204,7 @@ int main(int argc, char** argv) {
                 },
             };
 
-            cachedScene = hub.draw(DrawRequest{
-                .width = winW,
-                .height = winH,
-                .desc = std::move(desc),
-            });
+            cachedScene = hub.cmdDraw(req);
             cachedFrame = curFrame;
             cachedSamples = rtSamples;
             cachedIor = glassIor;
@@ -213,16 +214,16 @@ int main(int argc, char** argv) {
             cachedDist = camDist;
         }
 
-        const GpuImageHandle uiOverlay = hub.drawImGui(win, winW, winH, [&]() {
+        const GpuImageHandle uiOverlay = hub.cmdDraw(DrawRequest{.width = winW, .height = winH, .imguiWindow = win, .imguiCallback = [&]() {
             ImGui::SetNextWindowPos(ImVec2(20.0f, 20.0f), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize(ImVec2(370.0f, 240.0f), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowBgAlpha(0.84f);
-            if (ImGui::Begin("LuisaRender (Vulkan) Glass Morph")) {
-                ImGui::Text("Backend: LuisaRender (Vulkan Path Tracing)");
+            if (ImGui::Begin("Cycles Glass Morph")) {
+                ImGui::Text("Backend: Cycles (GPU Path Tracing)");
                 ImGui::Text("Geometry: MorphMesh3 (Sphere -> Cube t=%.2f)", morphT);
                 if (ImGui::Button(playing ? "Pause" : "Play")) playing = !playing;
                 ImGui::SliderInt("Frame", &curFrame, 0, kTotalFrames - 1);
-                ImGui::SliderInt("Luisa Samples", &rtSamples, 4, 64);
+                ImGui::SliderInt("Cycles Samples", &rtSamples, 4, 64);
                 ImGui::SliderFloat("Glass IOR", &glassIor, 1.10f, 2.20f);
                 ImGui::SliderFloat("Glass Roughness", &glassRoughness, 0.005f, 0.35f);
                 ImGui::SliderFloat("Orbit", &camOrbit, -3.14f, 3.14f);
@@ -230,20 +231,20 @@ int main(int argc, char** argv) {
                 ImGui::SliderFloat("Distance", &camDist, 2.0f, 6.5f);
             }
             ImGui::End();
-        });
+        }});
 
-        const GpuImageHandle presented = hub.blendImages(cachedScene, {{.image = uiOverlay}});
+        const GpuImageHandle presented = hub.cmdBlendImages(cachedScene, {{.image = uiOverlay}});
         if (smokePreview && smokeTicks == 1) {
             std::filesystem::create_directories("export");
-            hub.exportPng(presented, "export/luisa_glass_morph_smoke.png");
+            hub.exportPng(presented, "export/cycles_glass_morph_smoke.png");
         }
-        hub.presentImage(win, presented);
-        static_cast<void>(hub.submitAndReclaim());
+        hub.cmdPresentImage(win, presented);
+        hub.submitAndReclaim();
         if (smokePreview && ++smokeTicks >= 2) {
             break;
         }
     }
 
-    static_cast<void>(hub.submitAndReclaim());
+    hub.submitAndReclaim();
     return 0;
 }

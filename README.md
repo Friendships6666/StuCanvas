@@ -51,6 +51,33 @@ ctest --preset clang-release --output-on-failure
 
 ---
 
+## Cycles 原生材质图
+
+`CyclesMaterialNode::graph` 是 Cycles 表面材质的唯一定义。常见 PBR 材质可通过 `makeCyclesPrincipled()` 创建：它把参数转换成节点图，不在材质中另外保留一份参数。自定义材质可以直接创建原生节点，端口使用 Cycles 注册名或无歧义的显示名。节点 ID 从 `1` 开始，`0` 代表隐式输出节点。
+
+```cpp
+using namespace stucanvas::art;
+
+// For a plain PBR material: makeCyclesPrincipled({.roughness = 0.25f}).
+CyclesMaterialNode material;
+const auto noise = material.graph.addNode({
+    .type = "noise_texture",
+    .inputs = {{.socket = "scale", .value = 8.0f}},
+});
+const auto surface = material.graph.addNode({.type = "principled_bsdf"});
+material.graph.connect({.fromNode = noise, .output = "Fac", .toNode = surface, .input = "Roughness"});
+material.graph.connect({.fromNode = surface, .output = "BSDF", .toNode = 0, .input = "Surface"});
+dag.modifyArt(meshId, ArtPayload{material});
+```
+
+端口值有明确类型，例如 `8.0f` 是浮点数，`std::array<float, 3>` 可表示 RGB 或三维向量。`graph.setInput()` 可修改现有端口值；`ArtNodeGraph::compileToCyclesMaterial()` 也会生成同一种节点图。`image_texture` 和 `environment_texture` 节点的 `textureId` 直接引用 `ArtStore` 纹理，不读取纹理文件，也不载入 Blender 节点组。旧 XML 字段和平铺材质字段已移除。
+
+Cycles 仅使用 GPU SVM 着色、路径追踪、通道提取和 Vulkan 输出转换。没有可用的 GPU 或输出转换失败时，提交或读回会抛出带诊断的异常，不回退到 CPU。没有可用的 OptiX GPU 降噪时跳过降噪；旧版依赖 CPU 烘焙的 OSL 节点已移除。主库与 worker 必须使用同一 IPC 版本，更新后请同步重编。
+
+`VolumeMaterialNode::mode` 可选 `CyclesVolumeMode::NativePrincipled`，独立控制密度、Kelvin 温度、自发光来源、采样、插值和步长。默认 `ArtisticPreset` 保留现有体积效果。可通过 `CyclesPassKind::AovColor` 或 `AovValue` 请求指定名称的 AOV，名称最多 63 字节。自定义网格属性、真实位移和自由体积几何绑定仍需独立的场景数据桥接。
+
+---
+
 ## 使用 Podman / Buildah 构建可分发 SDK 镜像
 
 在完成上述编译后，可通过仓库自带脚本打包自包含的 OCI SDK 镜像（包含 `.cppm` 模块接口、`stucanvasConfig.cmake`、预编译静态库、`stucanvas_cycles_worker` 以及 `sm_75`/`sm_86`/`sm_89`/`sm_120`/`compute_75`/`OptiX` 预编译 GPU 内核；镜像内不含 NVIDIA 专有 SDK 头文件）：

@@ -2,6 +2,7 @@
 
 #include <manifold/cross_section.h>
 #include <manifold/manifold.h>
+#include <manifold/polygon.h>
 
 #include <algorithm>
 #include <cmath>
@@ -267,18 +268,57 @@ extern "C" int sc_manifold_transform_mesh3(
     if (!out || !std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) ||
         !std::isfinite(rxDeg) || !std::isfinite(ryDeg) || !std::isfinite(rzDeg) ||
         !std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) ||
-        sx <= 0.0 || sy <= 0.0 || sz <= 0.0) {
+        sx <= 0.0 || sy <= 0.0 || sz <= 0.0 ||
+        (vertexCount > 0 && !positions) || (triangleCount > 0 && !indices)) {
         return 1;
     }
     *out = ScMeshBuffer{};
     try {
-        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
-        if (m.Status() != Manifold::Error::NoError) return 2;
-        return exportManifold(
-            m.Scale(manifold::vec3(sx, sy, sz))
-             .Rotate(rxDeg, ryDeg, rzDeg)
-             .Translate(manifold::vec3(tx, ty, tz)),
-            out);
+        constexpr double kPi = 3.14159265358979323846;
+        const double rx = rxDeg * (kPi / 180.0);
+        const double ry = ryDeg * (kPi / 180.0);
+        const double rz = rzDeg * (kPi / 180.0);
+        const double cx = std::cos(rx), sxr = std::sin(rx);
+        const double cy = std::cos(ry), syr = std::sin(ry);
+        const double cz = std::cos(rz), szr = std::sin(rz);
+
+        auto posBuf = vertexCount ? std::make_unique<double[]>(static_cast<std::size_t>(vertexCount) * 3) : nullptr;
+        auto idxBuf = triangleCount ? std::make_unique<std::uint32_t[]>(static_cast<std::size_t>(triangleCount) * 3) : nullptr;
+
+        for (std::uint64_t i = 0; i < vertexCount; ++i) {
+            const double px = positions[i * 3 + 0];
+            const double py = positions[i * 3 + 1];
+            const double pz = positions[i * 3 + 2];
+            if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
+                return 2;
+            }
+            const double x0 = px * sx;
+            const double y0 = py * sy;
+            const double z0 = pz * sz;
+            // Rx
+            const double x1 = x0;
+            const double y1 = y0 * cx - z0 * sxr;
+            const double z1 = y0 * sxr + z0 * cx;
+            // Ry
+            const double x2 = x1 * cy + z1 * syr;
+            const double y2 = y1;
+            const double z2 = -x1 * syr + z1 * cy;
+            // Rz + Translate
+            posBuf[i * 3 + 0] = x2 * cz - y2 * szr + tx;
+            posBuf[i * 3 + 1] = x2 * szr + y2 * cz + ty;
+            posBuf[i * 3 + 2] = z2 + tz;
+        }
+        for (std::uint64_t i = 0; i < triangleCount * 3; ++i) {
+            if (indices[i] >= vertexCount) {
+                return 2;
+            }
+            idxBuf[i] = indices[i];
+        }
+        out->vertex_count = vertexCount;
+        out->triangle_count = triangleCount;
+        out->positions_xyz = posBuf.release();
+        out->triangle_indices = idxBuf.release();
+        return 0;
     } catch (...) { clear(out); return 3; }
 }
 
@@ -287,14 +327,49 @@ extern "C" int sc_manifold_mirror_mesh3(
     const std::uint32_t* indices, std::uint64_t triangleCount,
     double nx, double ny, double nz, ScMeshBuffer* out) {
     if (!out || !std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) ||
-        (nx == 0.0 && ny == 0.0 && nz == 0.0)) {
+        (nx == 0.0 && ny == 0.0 && nz == 0.0) ||
+        (vertexCount > 0 && !positions) || (triangleCount > 0 && !indices)) {
         return 1;
     }
     *out = ScMeshBuffer{};
     try {
-        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
-        if (m.Status() != Manifold::Error::NoError) return 2;
-        return exportManifold(m.Mirror(manifold::vec3(nx, ny, nz)), out);
+        const double len = std::hypot(nx, ny, nz);
+        if (!(len > 0.0) || !std::isfinite(len)) return 1;
+        const double ux = nx / len;
+        const double uy = ny / len;
+        const double uz = nz / len;
+
+        auto posBuf = vertexCount ? std::make_unique<double[]>(static_cast<std::size_t>(vertexCount) * 3) : nullptr;
+        auto idxBuf = triangleCount ? std::make_unique<std::uint32_t[]>(static_cast<std::size_t>(triangleCount) * 3) : nullptr;
+
+        for (std::uint64_t i = 0; i < vertexCount; ++i) {
+            const double px = positions[i * 3 + 0];
+            const double py = positions[i * 3 + 1];
+            const double pz = positions[i * 3 + 2];
+            if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
+                return 2;
+            }
+            const double dot = px * ux + py * uy + pz * uz;
+            posBuf[i * 3 + 0] = px - 2.0 * dot * ux;
+            posBuf[i * 3 + 1] = py - 2.0 * dot * uy;
+            posBuf[i * 3 + 2] = pz - 2.0 * dot * uz;
+        }
+        for (std::uint64_t t = 0; t < triangleCount; ++t) {
+            const std::uint32_t i0 = indices[t * 3 + 0];
+            const std::uint32_t i1 = indices[t * 3 + 1];
+            const std::uint32_t i2 = indices[t * 3 + 2];
+            if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) {
+                return 2;
+            }
+            idxBuf[t * 3 + 0] = i0;
+            idxBuf[t * 3 + 1] = i2;
+            idxBuf[t * 3 + 2] = i1;
+        }
+        out->vertex_count = vertexCount;
+        out->triangle_count = triangleCount;
+        out->positions_xyz = posBuf.release();
+        out->triangle_indices = idxBuf.release();
+        return 0;
     } catch (...) { clear(out); return 3; }
 }
 
@@ -537,6 +612,190 @@ extern "C" int sc_manifold_implicit_surface_mesh3(
                 return std::isfinite(v) ? -v : -1.0;
             },
             bounds, edge_length, 0.0, tolerance, true);
+        return exportManifold(m, out_mesh);
+    } catch (...) {
+        clear(out_mesh);
+        return 2;
+    }
+}
+
+extern "C" int sc_manifold_triangulate_polygons2(
+    const double* xy_points, const std::uint32_t* ring_counts, std::uint32_t ring_count,
+    ScMeshBuffer* out_mesh) {
+    if (!xy_points || !ring_counts || ring_count == 0 || !out_mesh) return 1;
+    clear(out_mesh);
+    try {
+        Polygons polys;
+        polys.reserve(ring_count);
+        std::size_t cursor = 0;
+        for (std::uint32_t r = 0; r < ring_count; ++r) {
+            const std::uint32_t count = ring_counts[r];
+            SimplePolygon ring;
+            ring.reserve(count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                ring.emplace_back(xy_points[(cursor + i) * 2U + 0U],
+                                  xy_points[(cursor + i) * 2U + 1U]);
+            }
+            cursor += count;
+            if (ring.size() >= 3) polys.push_back(std::move(ring));
+        }
+        if (polys.empty()) return 0;
+        const CrossSection cs(polys, CrossSection::FillRule::EvenOdd);
+        const Polygons normalized = cs.ToPolygons();
+        if (normalized.empty()) return 0;
+        std::vector<vec2> flatPts;
+        for (const auto& ring : normalized) {
+            for (const auto& p : ring) flatPts.push_back(p);
+        }
+        const auto tris = manifold::Triangulate(normalized);
+        if (flatPts.empty() || tris.empty()) return 0;
+
+        out_mesh->vertex_count = flatPts.size();
+        out_mesh->triangle_count = tris.size();
+        out_mesh->positions_xyz = new double[flatPts.size() * 3U];
+        out_mesh->triangle_indices = new std::uint32_t[tris.size() * 3U];
+        for (std::size_t i = 0; i < flatPts.size(); ++i) {
+            out_mesh->positions_xyz[i * 3U + 0U] = flatPts[i].x;
+            out_mesh->positions_xyz[i * 3U + 1U] = flatPts[i].y;
+            out_mesh->positions_xyz[i * 3U + 2U] = 0.0;
+        }
+        for (std::size_t i = 0; i < tris.size(); ++i) {
+            out_mesh->triangle_indices[i * 3U + 0U] = static_cast<std::uint32_t>(tris[i].x);
+            out_mesh->triangle_indices[i * 3U + 1U] = static_cast<std::uint32_t>(tris[i].y);
+            out_mesh->triangle_indices[i * 3U + 2U] = static_cast<std::uint32_t>(tris[i].z);
+        }
+        return 0;
+    } catch (...) {
+        clear(out_mesh);
+        return 2;
+    }
+}
+
+extern "C" int sc_manifold_extrude_polygons2(
+    const double* xy_points, const std::uint32_t* ring_counts, std::uint32_t ring_count,
+    double height, std::uint32_t divisions, std::uint8_t centered, ScMeshBuffer* out_mesh) {
+    if (!xy_points || !ring_counts || ring_count == 0 || !out_mesh || !(height > 0.0)) return 1;
+    clear(out_mesh);
+    try {
+        Polygons polys;
+        polys.reserve(ring_count);
+        std::size_t cursor = 0;
+        for (std::uint32_t r = 0; r < ring_count; ++r) {
+            const std::uint32_t count = ring_counts[r];
+            SimplePolygon ring;
+            ring.reserve(count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                ring.emplace_back(xy_points[(cursor + i) * 2U + 0U],
+                                  xy_points[(cursor + i) * 2U + 1U]);
+            }
+            cursor += count;
+            if (ring.size() >= 3) polys.push_back(std::move(ring));
+        }
+        if (polys.empty()) return 1;
+        const CrossSection cs(polys, CrossSection::FillRule::EvenOdd);
+        const Polygons normalized = cs.ToPolygons();
+        if (normalized.empty()) return 1;
+        Manifold m = Manifold::Extrude(normalized, height, static_cast<int>(std::max<std::uint32_t>(1U, divisions)));
+        if (centered != 0) m = m.Translate(manifold::vec3(0.0, 0.0, -0.5 * height));
+        return exportManifold(m, out_mesh);
+    } catch (...) {
+        clear(out_mesh);
+        return 2;
+    }
+}
+
+namespace {
+CrossSection buildUnionCrossSectionFromSvgXPaths(
+    const double* xy_points,
+    const std::uint32_t* ring_counts,
+    const std::uint32_t* path_ring_counts,
+    const std::uint8_t* path_fill_rules,
+    std::uint32_t path_count) {
+    CrossSection accum;
+    std::size_t ptCursor = 0;
+    std::size_t ringCursor = 0;
+    for (std::uint32_t p = 0; p < path_count; ++p) {
+        const std::uint32_t rCount = path_ring_counts[p];
+        Polygons elemPolys;
+        elemPolys.reserve(rCount);
+        for (std::uint32_t r = 0; r < rCount; ++r) {
+            const std::uint32_t count = ring_counts[ringCursor++];
+            SimplePolygon ring;
+            ring.reserve(count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                ring.emplace_back(xy_points[(ptCursor + i) * 2U + 0U],
+                                  xy_points[(ptCursor + i) * 2U + 1U]);
+            }
+            ptCursor += count;
+            if (ring.size() >= 3U) elemPolys.push_back(std::move(ring));
+        }
+        if (elemPolys.empty()) continue;
+        const auto rule = (path_fill_rules != nullptr && path_fill_rules[p] != 0U)
+                              ? CrossSection::FillRule::EvenOdd
+                              : CrossSection::FillRule::NonZero;
+        accum += CrossSection(elemPolys, rule);
+    }
+    return accum;
+}
+} // namespace
+
+extern "C" int sc_manifold_triangulate_svgx_paths2(
+    const double* xy_points,
+    const std::uint32_t* ring_counts,
+    const std::uint32_t* path_ring_counts,
+    const std::uint8_t* path_fill_rules,
+    std::uint32_t path_count,
+    ScMeshBuffer* out_mesh) {
+    if (!xy_points || !ring_counts || !path_ring_counts || path_count == 0 || !out_mesh) return 1;
+    clear(out_mesh);
+    try {
+        const CrossSection cs = buildUnionCrossSectionFromSvgXPaths(
+            xy_points, ring_counts, path_ring_counts, path_fill_rules, path_count);
+        const Polygons normalized = cs.ToPolygons();
+        if (normalized.empty()) return 0;
+        std::vector<vec2> flatPts;
+        for (const auto& ring : normalized) {
+            for (const auto& p : ring) flatPts.push_back(p);
+        }
+        const auto tris = manifold::Triangulate(normalized);
+        if (flatPts.empty() || tris.empty()) return 0;
+        out_mesh->vertex_count = flatPts.size();
+        out_mesh->triangle_count = tris.size();
+        out_mesh->positions_xyz = new double[flatPts.size() * 3U];
+        out_mesh->triangle_indices = new std::uint32_t[tris.size() * 3U];
+        for (std::size_t i = 0; i < flatPts.size(); ++i) {
+            out_mesh->positions_xyz[i * 3U + 0U] = flatPts[i].x;
+            out_mesh->positions_xyz[i * 3U + 1U] = flatPts[i].y;
+            out_mesh->positions_xyz[i * 3U + 2U] = 0.0;
+        }
+        for (std::size_t i = 0; i < tris.size(); ++i) {
+            out_mesh->triangle_indices[i * 3U + 0U] = static_cast<std::uint32_t>(tris[i].x);
+            out_mesh->triangle_indices[i * 3U + 1U] = static_cast<std::uint32_t>(tris[i].y);
+            out_mesh->triangle_indices[i * 3U + 2U] = static_cast<std::uint32_t>(tris[i].z);
+        }
+        return 0;
+    } catch (...) {
+        clear(out_mesh);
+        return 2;
+    }
+}
+
+extern "C" int sc_manifold_extrude_svgx_paths2(
+    const double* xy_points,
+    const std::uint32_t* ring_counts,
+    const std::uint32_t* path_ring_counts,
+    const std::uint8_t* path_fill_rules,
+    std::uint32_t path_count,
+    double height, std::uint32_t divisions, std::uint8_t centered, ScMeshBuffer* out_mesh) {
+    if (!xy_points || !ring_counts || !path_ring_counts || path_count == 0 || !out_mesh || !(height > 0.0)) return 1;
+    clear(out_mesh);
+    try {
+        const CrossSection cs = buildUnionCrossSectionFromSvgXPaths(
+            xy_points, ring_counts, path_ring_counts, path_fill_rules, path_count);
+        const Polygons normalized = cs.ToPolygons();
+        if (normalized.empty()) return 1;
+        Manifold m = Manifold::Extrude(normalized, height, static_cast<int>(std::max<std::uint32_t>(1U, divisions)));
+        if (centered != 0) m = m.Translate(manifold::vec3(0.0, 0.0, -0.5 * height));
         return exportManifold(m, out_mesh);
     } catch (...) {
         clear(out_mesh);

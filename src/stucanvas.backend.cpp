@@ -62,13 +62,18 @@ void Clip::validate() const {
 }
 
 bool Clip::activeAt(FrameTime time) const noexcept {
-    return time.frame >= start.frame && time.frame - start.frame < duration;
+    return duration > 0 && time.frame >= start.frame &&
+           static_cast<std::uint64_t>(time.frame) - static_cast<std::uint64_t>(start.frame) <
+               static_cast<std::uint64_t>(duration);
 }
 
 double Clip::progressAt(FrameTime time) const noexcept {
-    const auto local = std::clamp(time.frame - start.frame, std::int64_t{0}, duration - 1);
-    double progress = duration == 1 ? 0.0 : static_cast<double>(local) / static_cast<double>(duration - 1);
-    if (loopCount > 1 && local < duration - 1) {
+    if (duration <= 1) return applyEasing(reversed ? 1.0 : 0.0, easing);
+    const auto last = static_cast<std::uint64_t>(duration - 1);
+    const auto local = time.frame <= start.frame ? std::uint64_t{0} :
+        std::min(last, static_cast<std::uint64_t>(time.frame) - static_cast<std::uint64_t>(start.frame));
+    double progress = static_cast<double>(local) / static_cast<double>(last);
+    if (loopCount > 1 && local < last) {
         const double repeated = progress * static_cast<double>(loopCount);
         progress = repeated - std::floor(repeated);
     }
@@ -179,7 +184,6 @@ void RatingTrack::sortAndValidate() {
     if (keyframes_.empty()) return;
     std::sort(keyframes_.begin(), keyframes_.end(),
               [](const Keyframe& a, const Keyframe& b) { return a.time < b.time; });
-    keyframes_.back().evaluator = nullptr;
     buildGridCache();
 }
 
@@ -512,7 +516,9 @@ ClipHandle ClipHandle::offset(TimeSpan offsetVal) const {
     return *this;
 }
 
-Track::Track(double fps, double bpm) : fps_(fps), bpm_(bpm) {}
+Track::Track(double fps, double bpm)
+    : fps_((std::isfinite(fps) && fps > 0.0) ? fps : 60.0),
+      bpm_((std::isfinite(bpm) && bpm > 0.0) ? bpm : 120.0) {}
 
 ClipHandle Track::addClip(std::uint64_t durationFrames) {
     const auto newId = static_cast<std::uint32_t>(clips_.size());
@@ -551,10 +557,15 @@ ClipHandle Track::append(TimeSpan duration, RatingEvaluator eval, std::function<
 
 void Track::appendTrack(const Track& subTrack, std::int64_t offsetFrames) {
     if (subTrack.clips_.empty()) return;
+    if (subTrack.clips_.size() > UINT32_MAX - clips_.size()) {
+        throw std::length_error("Track::appendTrack: too many clips");
+    }
     const auto baseIdOffset = static_cast<std::uint32_t>(clips_.size());
     const std::uint32_t previousTail = tailClipId_;
-    for (const auto& subClip : subTrack.clips_) {
-        TrackClip newClip = subClip;
+    const auto clipCount = subTrack.clips_.size();
+    clips_.reserve(clips_.size() + clipCount);
+    for (std::size_t i = 0; i < clipCount; ++i) {
+        TrackClip newClip = subTrack.clips_[i];
         newClip.id += baseIdOffset;
         if (newClip.hasAnchor) {
             newClip.targetClipId += baseIdOffset;
@@ -640,57 +651,72 @@ void Track::resolve() {
     if (topoOrder.size() != n)
         throw std::runtime_error("Track::resolve detected cycle between clips");
 
-    maxFrames_ = 0;
+    std::vector<std::uint64_t> newStarts(n, 0);
+    std::vector<std::uint64_t> newEnds(n, 0);
+    std::uint64_t newMaxFrames = 0;
     for (const std::uint32_t idx : topoOrder) {
-        auto& clip = clips_[idx];
+        const auto& clip = clips_[idx];
+        std::uint64_t startF = 0;
         if (!clip.hasAnchor) {
-            clip.startFrame = (clip.offsetFrames > 0) ? static_cast<std::uint64_t>(clip.offsetFrames) : 0;
+            startF = (clip.offsetFrames > 0) ? static_cast<std::uint64_t>(clip.offsetFrames) : 0;
         } else {
             const auto& parent = clips_[clip.targetClipId];
+            const std::uint64_t pStart = newStarts[clip.targetClipId];
             std::uint64_t anchorFrame = 0;
             if (clip.targetRatio >= 1.0) {
-                anchorFrame = parent.startFrame + parent.durationFrames;
+                anchorFrame = pStart + parent.durationFrames;
             } else if (clip.targetRatio <= 0.0) {
-                anchorFrame = parent.startFrame;
+                anchorFrame = pStart;
             } else {
                 const std::uint64_t span = (parent.durationFrames > 1) ? (parent.durationFrames - 1) : 0;
-                anchorFrame = parent.startFrame + static_cast<std::uint64_t>(std::round(static_cast<double>(span) * clip.targetRatio));
+                anchorFrame = pStart + static_cast<std::uint64_t>(std::round(static_cast<double>(span) * clip.targetRatio));
             }
             if (clip.alignMode == AlignMode::StartToTarget) {
                 const std::int64_t st = static_cast<std::int64_t>(anchorFrame) + clip.offsetFrames;
-                clip.startFrame = (st > 0) ? static_cast<std::uint64_t>(st) : 0;
+                startF = (st > 0) ? static_cast<std::uint64_t>(st) : 0;
             } else {
                 const std::int64_t targetEnd = static_cast<std::int64_t>(anchorFrame) + clip.offsetFrames;
-                clip.startFrame = (targetEnd >= static_cast<std::int64_t>(clip.durationFrames))
+                startF = (targetEnd >= static_cast<std::int64_t>(clip.durationFrames))
                     ? static_cast<std::uint64_t>(targetEnd) - clip.durationFrames
                     : 0;
             }
         }
-        clip.endFrame = clip.startFrame + clip.durationFrames - 1;
-        maxFrames_ = std::max(maxFrames_, clip.endFrame + 1);
+        const std::uint64_t endF = startF + clip.durationFrames - 1;
+        newStarts[idx] = startF;
+        newEnds[idx] = endF;
+        newMaxFrames = std::max(newMaxFrames, endF + 1);
     }
 
-    std::vector<std::vector<std::uint32_t>> tempBuckets(maxFrames_);
+    std::vector<std::vector<std::uint32_t>> tempBuckets(newMaxFrames);
     std::size_t totalEntries = 0;
     for (const std::uint32_t idx : topoOrder) {
-        const auto& clip = clips_[idx];
-        for (std::uint64_t f = clip.startFrame; f <= clip.endFrame; ++f) {
+        for (std::uint64_t f = newStarts[idx]; f <= newEnds[idx]; ++f) {
             tempBuckets[f].push_back(idx);
             ++totalEntries;
         }
     }
-    lutOffsets_.assign(maxFrames_ + 1, 0);
-    lutEntries_.assign(totalEntries, 0);
+    std::vector<std::uint32_t> newLutOffsets(newMaxFrames + 1, 0);
+    std::vector<std::uint32_t> newLutEntries(totalEntries, 0);
     std::uint32_t curOffset = 0;
-    for (std::uint64_t f = 0; f < maxFrames_; ++f) {
-        lutOffsets_[f] = curOffset;
-        for (const std::uint32_t clipId : tempBuckets[f]) lutEntries_[curOffset++] = clipId;
+    for (std::uint64_t f = 0; f < newMaxFrames; ++f) {
+        newLutOffsets[f] = curOffset;
+        for (const std::uint32_t clipId : tempBuckets[f]) newLutEntries[curOffset++] = clipId;
     }
-    lutOffsets_[maxFrames_] = curOffset;
+    newLutOffsets[newMaxFrames] = curOffset;
 
-    activityClipIds_.clear();
+    std::vector<std::uint32_t> newActivityClipIds;
     for (std::size_t i = 0; i < n; ++i)
-        if (clips_[i].activityHook) activityClipIds_.push_back(static_cast<std::uint32_t>(i));
+        if (clips_[i].activityHook) newActivityClipIds.push_back(static_cast<std::uint32_t>(i));
+
+    // Commit atomically (all allocations already succeeded).
+    for (std::size_t i = 0; i < n; ++i) {
+        clips_[i].startFrame = newStarts[i];
+        clips_[i].endFrame = newEnds[i];
+    }
+    maxFrames_ = newMaxFrames;
+    lutOffsets_ = std::move(newLutOffsets);
+    lutEntries_ = std::move(newLutEntries);
+    activityClipIds_ = std::move(newActivityClipIds);
 }
 
 void Track::evaluate(std::uint64_t frameIdx) const {
@@ -845,19 +871,19 @@ std::size_t utf8DisplayWidth(std::string_view s) noexcept {
         if (c < 0x80) {
             cp = c;
             bytes = 1;
-        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
-            cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+        } else if ((c & 0xE0U) == 0xC0U && i + 1 < s.size()) {
+            cp = static_cast<std::uint32_t>(((c & 0x1FU) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3FU));
             bytes = 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
-            cp = ((c & 0x0F) << 12) |
-                 ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
-                 (static_cast<unsigned char>(s[i + 2]) & 0x3F);
+        } else if ((c & 0xF0U) == 0xE0U && i + 2 < s.size()) {
+            cp = static_cast<std::uint32_t>(((c & 0x0FU) << 12) |
+                 ((static_cast<unsigned char>(s[i + 1]) & 0x3FU) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3FU));
             bytes = 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
-            cp = ((c & 0x07) << 18) |
-                 ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
-                 ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
-                 (static_cast<unsigned char>(s[i + 3]) & 0x3F);
+        } else if ((c & 0xF8U) == 0xF0U && i + 3 < s.size()) {
+            cp = static_cast<std::uint32_t>(((c & 0x07U) << 18) |
+                 ((static_cast<unsigned char>(s[i + 1]) & 0x3FU) << 12) |
+                 ((static_cast<unsigned char>(s[i + 2]) & 0x3FU) << 6) |
+                 (static_cast<unsigned char>(s[i + 3]) & 0x3FU));
             bytes = 4;
         }
         i += bytes;

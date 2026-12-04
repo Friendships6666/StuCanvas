@@ -1,5 +1,6 @@
 export module stucanvas;
 
+export import stucanvas.algebra;
 export import stucanvas.backend;
 export import stucanvas.geometry;
 export import stucanvas.art;

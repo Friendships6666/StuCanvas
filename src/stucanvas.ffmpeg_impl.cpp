@@ -56,14 +56,17 @@ struct EncodeSession {
     std::uint64_t packetCount{0};
     std::thread worker;
 
-    ~EncodeSession() {
+    void releaseResources() noexcept {
         stopWorker();
         if (fmtCtx != nullptr) {
-            if ((fmtCtx->oformat->flags & AVFMT_NOFILE) == 0 && fmtCtx->pb != nullptr) {
+            if (fmtCtx->oformat != nullptr &&
+                (fmtCtx->oformat->flags & AVFMT_NOFILE) == 0 &&
+                fmtCtx->pb != nullptr) {
                 avio_closep(&fmtCtx->pb);
             }
             avformat_free_context(fmtCtx);
             fmtCtx = nullptr;
+            stream = nullptr;
         }
         if (codecCtx != nullptr) {
             avcodec_free_context(&codecCtx);
@@ -71,6 +74,10 @@ struct EncodeSession {
         if (hwFramesCtx != nullptr) {
             av_buffer_unref(&hwFramesCtx);
         }
+    }
+
+    ~EncodeSession() {
+        releaseResources();
     }
 
     void drainPackets(bool flush) {
@@ -93,6 +100,8 @@ struct EncodeSession {
                 av_packet_free(&pkt);
                 throw std::runtime_error("avcodec_receive_packet failed: " + avErrStr(rc));
             }
+            // A missing duration on the final packet can exclude it from the MP4 track.
+            if (pkt->duration <= 0) pkt->duration = 1;
             av_packet_rescale_ts(pkt, codecCtx->time_base, stream->time_base);
             pkt->stream_index = stream->index;
             const int wrc = av_interleaved_write_frame(fmtCtx, pkt);
@@ -114,17 +123,15 @@ struct EncodeSession {
                     {
                         std::unique_lock<std::mutex> lock(mtx);
                         cv.wait(lock, [this]() { return !queue.empty() || stopRequested; });
-                        if (queue.empty() && stopRequested) {
+                        if (queue.empty()) {
+                            lock.unlock();
+                            drainPackets(true);
                             break;
                         }
                         frame = queue.front();
                         queue.pop_front();
                     }
                     spaceCv.notify_one();
-                    if (frame == nullptr) {
-                        drainPackets(true);
-                        break;
-                    }
                     const int rc = avcodec_send_frame(codecCtx, frame);
                     av_frame_free(&frame);
                     if (rc < 0) {
@@ -151,10 +158,7 @@ struct EncodeSession {
         if (worker.joinable()) {
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                if (!stopRequested) {
-                    stopRequested = true;
-                    queue.push_back(nullptr);
-                }
+                stopRequested = true;
             }
             cv.notify_one();
             spaceCv.notify_all();
@@ -363,6 +367,24 @@ std::uint32_t FfmpegVulkanEncoderContext::createSession(const VideoSessionConfig
     return id;
 }
 
+void FfmpegVulkanEncoderContext::validateFrameSize(std::uint32_t sessionId,
+                                                  std::uint32_t width,
+                                                  std::uint32_t height) const {
+    const auto& config = impl_->getSession(sessionId).config;
+    if (width != config.width || height != config.height) {
+        throw std::invalid_argument("Video encoder input dimensions must match the encoder dimensions");
+    }
+}
+
+std::shared_ptr<void> FfmpegVulkanEncoderContext::retainNv12Frame(const AcquiredNv12Frame& frame) const {
+    auto* ref = av_frame_clone(static_cast<const AVFrame*>(frame.avFramePtr));
+    if (ref == nullptr) throw std::bad_alloc();
+    return std::shared_ptr<void>(ref, [](void* ptr) {
+        auto* avFrame = static_cast<AVFrame*>(ptr);
+        av_frame_free(&avFrame);
+    });
+}
+
 AcquiredNv12Frame FfmpegVulkanEncoderContext::acquireNv12Frame(std::uint32_t sessionId, std::int64_t pts) {
     auto& sess = impl_->getSession(sessionId);
     {
@@ -388,6 +410,7 @@ AcquiredNv12Frame FfmpegVulkanEncoderContext::acquireNv12Frame(std::uint32_t ses
         throw std::runtime_error("av_hwframe_get_buffer failed: " + avErrStr(rc));
     }
     frame->pts = pts;
+    frame->duration = 1; // One frame in the codec time base (1/fps).
 
     auto* framesCtx = reinterpret_cast<AVHWFramesContext*>(sess.hwFramesCtx->data);
     auto* vkFrames = static_cast<AVVulkanFramesContext*>(framesCtx->hwctx);
@@ -420,27 +443,40 @@ void FfmpegVulkanEncoderContext::commitNv12Frame(std::uint32_t sessionId,
                                                  std::uint64_t newSemValue0,
                                                  std::uint64_t newSemValue1) {
     auto& sess = impl_->getSession(sessionId);
-    auto* framesCtx = reinterpret_cast<AVHWFramesContext*>(sess.hwFramesCtx->data);
-    auto* vkFrames = static_cast<AVVulkanFramesContext*>(framesCtx->hwctx);
+    auto* avf = static_cast<AVFrame*>(frame.avFramePtr);
     auto* vkf = static_cast<AVVkFrame*>(frame.vkFramePtr);
+    if (avf == nullptr || vkf == nullptr || avf->hw_frames_ctx == nullptr) {
+        throw std::invalid_argument("Video encoder frame was not acquired or was already committed");
+    }
+    auto* framesCtx = reinterpret_cast<AVHWFramesContext*>(avf->hw_frames_ctx->data);
+    auto* vkFrames = static_cast<AVVulkanFramesContext*>(framesCtx->hwctx);
     vkf->layout[0] = static_cast<VkImageLayout>(newLayout0);
+    vkf->access[0] = static_cast<VkAccessFlagBits2>(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     vkf->sem_value[0] = newSemValue0;
     if (!frame.multiplaneSingleImage) {
         vkf->layout[1] = static_cast<VkImageLayout>(newLayout1);
+        vkf->access[1] = static_cast<VkAccessFlagBits2>(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         vkf->sem_value[1] = newSemValue1;
     }
     if (vkFrames->unlock_frame != nullptr) {
         vkFrames->unlock_frame(framesCtx, vkf);
     }
-
-    auto* avf = static_cast<AVFrame*>(frame.avFramePtr);
     frame.avFramePtr = nullptr;
     frame.vkFramePtr = nullptr;
+    const auto freeFrame = [](AVFrame* ownedFrame) { av_frame_free(&ownedFrame); };
+    std::unique_ptr<AVFrame, decltype(freeFrame)> owned(avf, freeFrame);
 
     {
         std::lock_guard<std::mutex> lock(sess.mtx);
+        if (!sess.workerError.empty()) {
+            throw std::runtime_error("Video encoder worker error: " + sess.workerError);
+        }
+        if (sess.finished || sess.stopRequested) {
+            throw std::runtime_error("Video encoder session already finished");
+        }
+        sess.queue.push_back(owned.get());
+        static_cast<void>(owned.release());
         ++sess.submittedCount;
-        sess.queue.push_back(avf);
     }
     sess.cv.notify_one();
 }
@@ -471,6 +507,10 @@ void FfmpegVulkanEncoderContext::finishSession(std::uint32_t sessionId) {
         }
         sess.finished = true;
     }
+    struct ResourceCleanupGuard {
+        EncodeSession& s;
+        ~ResourceCleanupGuard() { s.releaseResources(); }
+    } cleanupGuard{sess};
     sess.stopWorker();
     if (!sess.workerError.empty()) {
         throw std::runtime_error("Video encoder worker error: " + sess.workerError);
@@ -479,8 +519,12 @@ void FfmpegVulkanEncoderContext::finishSession(std::uint32_t sessionId) {
     if (rc < 0) {
         throw std::runtime_error("av_write_trailer failed: " + avErrStr(rc));
     }
-    if ((sess.fmtCtx->oformat->flags & AVFMT_NOFILE) == 0 && sess.fmtCtx->pb != nullptr) {
-        avio_closep(&sess.fmtCtx->pb);
+}
+
+void FfmpegVulkanEncoderContext::drainAndStopWorkers() {
+    for (auto& [id, session] : impl_->sessions) {
+        static_cast<void>(id);
+        session->stopWorker();
     }
 }
 

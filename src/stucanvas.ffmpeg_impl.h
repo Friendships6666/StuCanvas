@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -61,6 +62,8 @@ public:
     [[nodiscard]] bool isHardwareEncodeSupported() const noexcept;
 
     [[nodiscard]] std::uint32_t createSession(const VideoSessionConfig& config);
+    void validateFrameSize(std::uint32_t sessionId, std::uint32_t width, std::uint32_t height) const;
+    [[nodiscard]] std::shared_ptr<void> retainNv12Frame(const AcquiredNv12Frame& frame) const;
     [[nodiscard]] AcquiredNv12Frame acquireNv12Frame(std::uint32_t sessionId, std::int64_t pts);
     void commitNv12Frame(std::uint32_t sessionId,
                          AcquiredNv12Frame& frame,
@@ -70,6 +73,7 @@ public:
                          std::uint64_t newSemValue1);
     void releaseUnusedFrame(AcquiredNv12Frame& frame);
     void finishSession(std::uint32_t sessionId);
+    void drainAndStopWorkers();
     [[nodiscard]] std::uint64_t encodedFrameCount(std::uint32_t sessionId) const noexcept;
 
 private:

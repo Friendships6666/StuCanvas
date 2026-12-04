@@ -1,7 +1,16 @@
 module;
 
 #include "svg_usvg_ffi.h"
+#include "include/core/SkMatrix.h"
+#include "include/core/SkPaint.h"
+#include "include/core/SkPath.h"
+#include "include/core/SkPathBuilder.h"
+#include "include/core/SkPathMeasure.h"
+#include "include/core/SkPathUtils.h"
+#include "include/effects/SkDashPathEffect.h"
+#include "include/pathops/SkPathOps.h"
 
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -25,6 +34,7 @@ SvgXPaint::SvgXPaint(const SvgXPaint&) = default;
 SvgXPaint& SvgXPaint::operator=(const SvgXPaint&) = default;
 SvgXPaint::SvgXPaint(SvgXPaint&&) noexcept = default;
 SvgXPaint& SvgXPaint::operator=(SvgXPaint&&) noexcept = default;
+bool SvgXPaint::operator==(const SvgXPaint&) const = default;
 
 SvgXImage::SvgXImage() = default;
 SvgXImage::~SvgXImage() = default;
@@ -32,6 +42,7 @@ SvgXImage::SvgXImage(const SvgXImage&) = default;
 SvgXImage& SvgXImage::operator=(const SvgXImage&) = default;
 SvgXImage::SvgXImage(SvgXImage&&) noexcept = default;
 SvgXImage& SvgXImage::operator=(SvgXImage&&) noexcept = default;
+bool SvgXImage::operator==(const SvgXImage&) const = default;
 
 SvgXFilterPrimitive::SvgXFilterPrimitive() = default;
 SvgXFilterPrimitive::~SvgXFilterPrimitive() = default;
@@ -39,6 +50,7 @@ SvgXFilterPrimitive::SvgXFilterPrimitive(const SvgXFilterPrimitive&) = default;
 SvgXFilterPrimitive& SvgXFilterPrimitive::operator=(const SvgXFilterPrimitive&) = default;
 SvgXFilterPrimitive::SvgXFilterPrimitive(SvgXFilterPrimitive&&) noexcept = default;
 SvgXFilterPrimitive& SvgXFilterPrimitive::operator=(SvgXFilterPrimitive&&) noexcept = default;
+bool SvgXFilterPrimitive::operator==(const SvgXFilterPrimitive&) const = default;
 
 SvgXClipPath::SvgXClipPath() = default;
 SvgXClipPath::~SvgXClipPath() = default;
@@ -46,6 +58,7 @@ SvgXClipPath::SvgXClipPath(const SvgXClipPath&) = default;
 SvgXClipPath& SvgXClipPath::operator=(const SvgXClipPath&) = default;
 SvgXClipPath::SvgXClipPath(SvgXClipPath&&) noexcept = default;
 SvgXClipPath& SvgXClipPath::operator=(SvgXClipPath&&) noexcept = default;
+bool SvgXClipPath::operator==(const SvgXClipPath&) const = default;
 
 SvgXMask::SvgXMask() = default;
 SvgXMask::~SvgXMask() = default;
@@ -53,6 +66,7 @@ SvgXMask::SvgXMask(const SvgXMask&) = default;
 SvgXMask& SvgXMask::operator=(const SvgXMask&) = default;
 SvgXMask::SvgXMask(SvgXMask&&) noexcept = default;
 SvgXMask& SvgXMask::operator=(SvgXMask&&) noexcept = default;
+bool SvgXMask::operator==(const SvgXMask&) const = default;
 
 SvgXGroup::SvgXGroup() = default;
 SvgXGroup::~SvgXGroup() = default;
@@ -60,6 +74,7 @@ SvgXGroup::SvgXGroup(const SvgXGroup&) = default;
 SvgXGroup& SvgXGroup::operator=(const SvgXGroup&) = default;
 SvgXGroup::SvgXGroup(SvgXGroup&&) noexcept = default;
 SvgXGroup& SvgXGroup::operator=(SvgXGroup&&) noexcept = default;
+bool SvgXGroup::operator==(const SvgXGroup&) const = default;
 
 namespace {
 
@@ -498,13 +513,19 @@ SvgXDocument parseSvgX(std::string_view svgUtf8) {
 
     constexpr std::size_t kMaxCacheEntries = 256;
     constexpr std::size_t kMaxCacheStringBytes = 2U * 1024U * 1024U;
+    struct SvHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
     static std::mutex cacheMtx;
-    static std::unordered_map<std::string, SvgXDocument> cacheMap;
+    static boost::unordered_flat_map<std::string, SvgXDocument, SvHash, std::equal_to<>> cacheMap;
     static std::deque<std::string> cacheOrder;
 
     if (svgUtf8.size() <= kMaxCacheStringBytes) {
         std::lock_guard<std::mutex> lock(cacheMtx);
-        if (auto it = cacheMap.find(std::string(svgUtf8)); it != cacheMap.end()) {
+        if (auto it = cacheMap.find(svgUtf8); it != cacheMap.end()) {
             return it->second;
         }
     }
@@ -596,21 +617,54 @@ std::string compileTypstToSvgString(std::string_view typstSourceOrPath, int page
     return compileTypstStrImpl(typstSourceOrPath, {}, pageIndex);
 }
 
-SvgXDocument createSVGXFromTypst(std::string_view typstSourceOrPath, int pageIndex) {
+namespace {
+
+SvgXDocument fitSvgXToTargetRect(SvgXDocument doc, const SvgXRect& targetCanvasRect) {
+    const double targetW = targetCanvasRect.maxX - targetCanvasRect.minX;
+    const double targetH = targetCanvasRect.maxY - targetCanvasRect.minY;
+    if (!std::isfinite(targetCanvasRect.minX) || !std::isfinite(targetCanvasRect.minY) ||
+        !std::isfinite(targetCanvasRect.maxX) || !std::isfinite(targetCanvasRect.maxY) ||
+        !(targetW > 0.0) || !(targetH > 0.0)) {
+        throw std::invalid_argument("createSVGXFromTypst: targetCanvasRect must have positive finite width and height");
+    }
+    const double srcW = std::max(1e-6, doc.width);
+    const double srcH = std::max(1e-6, doc.height);
+    const double scale = std::min(targetW / srcW, targetH / srcH);
+    const double fittedW = srcW * scale;
+    const double fittedH = srcH * scale;
+    const double tx = targetCanvasRect.minX + 0.5 * (targetW - fittedW);
+    const double ty = targetCanvasRect.minY + 0.5 * (targetH - fittedH);
+    SvgXGroup wrapper{};
+    wrapper.transform = SvgXTransform{.sx = scale, .sy = scale, .tx = tx, .ty = ty};
+    wrapper.children.push_back(std::move(doc.root));
+    doc.width = std::max(targetCanvasRect.maxX, targetW);
+    doc.height = std::max(targetCanvasRect.maxY, targetH);
+    doc.root.payload = std::move(wrapper);
+    return doc;
+}
+
+} // namespace
+
+SvgXDocument createSVGXFromTypst(std::string_view typstSourceOrPath,
+                                 const SvgXRect& targetCanvasRect,
+                                 int pageIndex) {
     const std::string svgStr = compileTypstToSvgString(typstSourceOrPath, pageIndex);
-    return parseSvgX(svgStr);
+    return fitSvgXToTargetRect(parseSvgX(svgStr), targetCanvasRect);
 }
 
 SvgXDocument createSVGXFromTypstString(std::string_view typstUtf8,
+                                       const SvgXRect& targetCanvasRect,
                                        std::string_view rootDir,
                                        int pageIndex) {
     const std::string svgStr = compileTypstStrImpl(typstUtf8, rootDir, pageIndex);
-    return parseSvgX(svgStr);
+    return fitSvgXToTargetRect(parseSvgX(svgStr), targetCanvasRect);
 }
 
-SvgXDocument createSVGXFromTypstFile(std::string_view filePath, int pageIndex) {
+SvgXDocument createSVGXFromTypstFile(std::string_view filePath,
+                                     const SvgXRect& targetCanvasRect,
+                                     int pageIndex) {
     const std::string svgStr = compileTypstFileImpl(filePath, pageIndex);
-    return parseSvgX(svgStr);
+    return fitSvgXToTargetRect(parseSvgX(svgStr), targetCanvasRect);
 }
 
 std::size_t countSvgXNodes(const SvgXNode& node) noexcept {
@@ -826,27 +880,1219 @@ void applyWriteToNode(SvgXNode& node,
 
 } // namespace
 
-SvgXWriteAnimationFactory::SvgXWriteAnimationFactory(SvgXDocument sourceDoc, SvgXWriteAnimationConfig config)
-    : sourceDoc_(std::move(sourceDoc)),
-      config_(std::move(config)),
-      pathCount_(countWritePaths(sourceDoc_.root)) {}
-
-SvgXDocument SvgXWriteAnimationFactory::sampleAt(double progress) const {
-    SvgXDocument out = sourceDoc_;
-    double p = std::clamp(progress, 0.0, 1.0);
-    if (config_.reverse) {
-        p = 1.0 - p;
-    }
-    std::size_t cursor = 0U;
-    applyWriteToNode(out.root, p, config_, pathCount_, cursor);
-    return out;
-}
-
 SvgXDocument applySvgXWriteAnimation(const SvgXDocument& sourceDoc,
                                      double progress,
                                      const SvgXWriteAnimationConfig& config) {
-    SvgXWriteAnimationFactory factory(sourceDoc, config);
-    return factory.sampleAt(progress);
+    SvgXDocument out = sourceDoc;
+    const std::size_t totalPaths = countWritePaths(out.root);
+    double p = std::clamp(progress, 0.0, 1.0);
+    if (config.reverse) {
+        p = 1.0 - p;
+    }
+    std::size_t cursor = 0U;
+    applyWriteToNode(out.root, p, config, totalPaths, cursor);
+    return out;
+}
+
+namespace {
+
+[[nodiscard]] SvgXTransform concatTransform(const SvgXTransform& a, const SvgXTransform& b) noexcept {
+    return SvgXTransform{
+        .sx = a.sx * b.sx + a.kx * b.ky,
+        .ky = a.ky * b.sx + a.sy * b.ky,
+        .kx = a.sx * b.kx + a.kx * b.sy,
+        .sy = a.ky * b.kx + a.sy * b.sy,
+        .tx = a.sx * b.tx + a.kx * b.ty + a.tx,
+        .ty = a.ky * b.tx + a.sy * b.ty + a.ty,
+    };
+}
+
+[[nodiscard]] std::array<double, 2> applyTransformF64(const SvgXTransform& t, double x, double y) noexcept {
+    return {t.sx * x + t.kx * y + t.tx, t.ky * x + t.sy * y + t.ty};
+}
+
+[[nodiscard]] SkPath toSkPath(const SvgXPath& path,
+                              const SvgXTransform& absTransform = SvgXTransform{},
+                              std::array<double, 2> origin = {}) {
+    const auto project = [&](double x, double y) {
+        return applyTransformF64(absTransform, x - origin[0], y - origin[1]);
+    };
+    SkPathBuilder builder;
+    builder.setFillType(path.fill.rule == SvgXFillRule::EvenOdd
+                            ? SkPathFillType::kEvenOdd
+                            : SkPathFillType::kWinding);
+    for (const auto& seg : path.segments) {
+        switch (seg.verb) {
+        case SvgXPathVerb::MoveTo: {
+            const auto p0 = project(seg.x0, seg.y0);
+            builder.moveTo(static_cast<SkScalar>(p0[0]), static_cast<SkScalar>(p0[1]));
+            break;
+        }
+        case SvgXPathVerb::LineTo: {
+            const auto p0 = project(seg.x0, seg.y0);
+            builder.lineTo(static_cast<SkScalar>(p0[0]), static_cast<SkScalar>(p0[1]));
+            break;
+        }
+        case SvgXPathVerb::QuadTo: {
+            const auto p0 = project(seg.x0, seg.y0);
+            const auto p1 = project(seg.x1, seg.y1);
+            builder.quadTo(static_cast<SkScalar>(p0[0]), static_cast<SkScalar>(p0[1]),
+                           static_cast<SkScalar>(p1[0]), static_cast<SkScalar>(p1[1]));
+            break;
+        }
+        case SvgXPathVerb::CubicTo: {
+            const auto p0 = project(seg.x0, seg.y0);
+            const auto p1 = project(seg.x1, seg.y1);
+            const auto p2 = project(seg.x2, seg.y2);
+            builder.cubicTo(static_cast<SkScalar>(p0[0]), static_cast<SkScalar>(p0[1]),
+                            static_cast<SkScalar>(p1[0]), static_cast<SkScalar>(p1[1]),
+                            static_cast<SkScalar>(p2[0]), static_cast<SkScalar>(p2[1]));
+            break;
+        }
+        case SvgXPathVerb::ConicTo: {
+            const auto p0 = project(seg.x0, seg.y0);
+            const auto p1 = project(seg.x1, seg.y1);
+            builder.conicTo(static_cast<SkScalar>(p0[0]), static_cast<SkScalar>(p0[1]),
+                            static_cast<SkScalar>(p1[0]), static_cast<SkScalar>(p1[1]),
+                            static_cast<SkScalar>(seg.weight));
+            break;
+        }
+        case SvgXPathVerb::Close:
+            builder.close();
+            break;
+        }
+    }
+    return builder.detach();
+}
+
+[[nodiscard]] SvgXRect fromSkRect(const SkRect& r) noexcept {
+    if (r.isEmpty()) return SvgXRect{};
+    return SvgXRect{
+        .minX = static_cast<double>(r.left()),
+        .minY = static_cast<double>(r.top()),
+        .maxX = static_cast<double>(r.right()),
+        .maxY = static_cast<double>(r.bottom()),
+    };
+}
+
+[[nodiscard]] SvgXPath fromSkPath(const SkPath& skp,
+                                const SvgXPath& styleTemplate,
+                                const SvgXTransform& postTransform = SvgXTransform{}) {
+    SvgXPath out = styleTemplate;
+    out.segments.clear();
+    out.fill.rule = (skp.getFillType() == SkPathFillType::kEvenOdd)
+                        ? SvgXFillRule::EvenOdd
+                        : SvgXFillRule::NonZero;
+    SkPath::Iter iter(skp, false);
+    SkPoint pts[4]{};
+    for (SkPath::Verb verb = iter.next(pts); verb != SkPath::kDone_Verb; verb = iter.next(pts)) {
+        switch (verb) {
+        case SkPath::kMove_Verb: {
+            const auto p0 = applyTransformF64(postTransform, static_cast<double>(pts[0].x()), static_cast<double>(pts[0].y()));
+            out.segments.push_back(SvgXPathSegment{
+                .verb = SvgXPathVerb::MoveTo,
+                .x0 = p0[0],
+                .y0 = p0[1],
+            });
+            break;
+        }
+        case SkPath::kLine_Verb: {
+            const auto p0 = applyTransformF64(postTransform, static_cast<double>(pts[1].x()), static_cast<double>(pts[1].y()));
+            out.segments.push_back(SvgXPathSegment{
+                .verb = SvgXPathVerb::LineTo,
+                .x0 = p0[0],
+                .y0 = p0[1],
+            });
+            break;
+        }
+        case SkPath::kQuad_Verb: {
+            const auto p0 = applyTransformF64(postTransform, static_cast<double>(pts[1].x()), static_cast<double>(pts[1].y()));
+            const auto p1 = applyTransformF64(postTransform, static_cast<double>(pts[2].x()), static_cast<double>(pts[2].y()));
+            out.segments.push_back(SvgXPathSegment{
+                .verb = SvgXPathVerb::QuadTo,
+                .x0 = p0[0],
+                .y0 = p0[1],
+                .x1 = p1[0],
+                .y1 = p1[1],
+            });
+            break;
+        }
+        case SkPath::kConic_Verb: {
+            const auto p0 = applyTransformF64(postTransform, static_cast<double>(pts[1].x()), static_cast<double>(pts[1].y()));
+            const auto p1 = applyTransformF64(postTransform, static_cast<double>(pts[2].x()), static_cast<double>(pts[2].y()));
+            out.segments.push_back(SvgXPathSegment{
+                .verb = SvgXPathVerb::ConicTo,
+                .x0 = p0[0],
+                .y0 = p0[1],
+                .x1 = p1[0],
+                .y1 = p1[1],
+                .weight = static_cast<double>(iter.conicWeight()),
+            });
+            break;
+        }
+        case SkPath::kCubic_Verb: {
+            const auto p0 = applyTransformF64(postTransform, static_cast<double>(pts[1].x()), static_cast<double>(pts[1].y()));
+            const auto p1 = applyTransformF64(postTransform, static_cast<double>(pts[2].x()), static_cast<double>(pts[2].y()));
+            const auto p2 = applyTransformF64(postTransform, static_cast<double>(pts[3].x()), static_cast<double>(pts[3].y()));
+            out.segments.push_back(SvgXPathSegment{
+                .verb = SvgXPathVerb::CubicTo,
+                .x0 = p0[0],
+                .y0 = p0[1],
+                .x1 = p1[0],
+                .y1 = p1[1],
+                .x2 = p2[0],
+                .y2 = p2[1],
+            });
+            break;
+        }
+        case SkPath::kClose_Verb:
+            out.segments.push_back(SvgXPathSegment{.verb = SvgXPathVerb::Close});
+            break;
+        case SkPath::kDone_Verb:
+            break;
+        }
+    }
+    const SvgXRect rawRect = fromSkRect(skp.computeTightBounds());
+    const auto bMin = applyTransformF64(postTransform, rawRect.minX, rawRect.minY);
+    const auto bMax = applyTransformF64(postTransform, rawRect.maxX, rawRect.maxY);
+    const SvgXRect bbox{
+        .minX = std::min(bMin[0], bMax[0]),
+        .minY = std::min(bMin[1], bMax[1]),
+        .maxX = std::max(bMin[0], bMax[0]),
+        .maxY = std::max(bMin[1], bMax[1]),
+    };
+    out.boundingBox = bbox;
+    out.absBoundingBox = bbox;
+    out.strokeBoundingBox = bbox;
+    out.absStrokeBoundingBox = bbox;
+    return out;
+}
+
+struct CollectedPath {
+    std::string id{};
+    SkPath skPath{};
+    SvgXPath styleTemplate{};
+    SvgXSkiaAttrs skia{};
+    SvgXTransform pathTransform{};
+};
+
+void collectPathsImpl(const SvgXNode& node,
+                      const SvgXTransform& parentAbs,
+                      std::vector<CollectedPath>& out) {
+    if (const auto* grp = node.tryGroup()) {
+        const SvgXTransform nextAbs = concatTransform(parentAbs, grp->transform);
+        for (const auto& child : grp->children) {
+            collectPathsImpl(child, nextAbs, out);
+        }
+        return;
+    }
+    if (const auto* path = node.tryPath()) {
+        if (!path->visible || path->segments.empty()) return;
+        SkPath skp = toSkPath(*path, parentAbs);
+        CollectedPath item;
+        item.id = node.id;
+        item.skPath = std::move(skp);
+        item.styleTemplate = *path;
+        item.skia = node.skia;
+        item.pathTransform = parentAbs;
+        out.push_back(std::move(item));
+        return;
+    }
+    if (const auto* txt = node.tryText()) {
+        const SvgXTransform nextAbs = concatTransform(parentAbs, txt->flattened.transform);
+        for (const auto& child : txt->flattened.children) {
+            collectPathsImpl(child, nextAbs, out);
+        }
+    }
+}
+
+void accumBoundsF64(const SvgXNode& node,
+                      const SvgXTransform& parentAbs,
+                      SvgXRect& acc,
+                      bool& hasAny) {
+    if (const auto* grp = node.tryGroup()) {
+        const SvgXTransform nextAbs = concatTransform(parentAbs, grp->transform);
+        for (const auto& child : grp->children) accumBoundsF64(child, nextAbs, acc, hasAny);
+        return;
+    }
+    if (const auto* path = node.tryPath()) {
+        if (!path->visible || path->segments.empty()) return;
+        auto pushPt = [&](double x, double y) {
+            const auto p = applyTransformF64(parentAbs, x, y);
+            if (!hasAny) {
+                acc = SvgXRect{p[0], p[1], p[0], p[1]};
+                hasAny = true;
+            } else {
+                acc.minX = std::min(acc.minX, p[0]);
+                acc.minY = std::min(acc.minY, p[1]);
+                acc.maxX = std::max(acc.maxX, p[0]);
+                acc.maxY = std::max(acc.maxY, p[1]);
+            }
+        };
+        for (const auto& seg : path->segments) {
+            switch (seg.verb) {
+            case SvgXPathVerb::MoveTo:
+            case SvgXPathVerb::LineTo:
+                pushPt(seg.x0, seg.y0);
+                break;
+            case SvgXPathVerb::QuadTo:
+            case SvgXPathVerb::ConicTo:
+                pushPt(seg.x0, seg.y0);
+                pushPt(seg.x1, seg.y1);
+                break;
+            case SvgXPathVerb::CubicTo:
+                pushPt(seg.x0, seg.y0);
+                pushPt(seg.x1, seg.y1);
+                pushPt(seg.x2, seg.y2);
+                break;
+            case SvgXPathVerb::Close:
+                break;
+            }
+        }
+        return;
+    }
+    if (const auto* txt = node.tryText()) {
+        const SvgXTransform nextAbs = concatTransform(parentAbs, txt->flattened.transform);
+        for (const auto& child : txt->flattened.children) accumBoundsF64(child, nextAbs, acc, hasAny);
+    }
+}
+
+struct ExtremeWorldNormF64 {
+    SvgXTransform forward{};
+    SvgXTransform inverse{};
+};
+
+[[nodiscard]] ExtremeWorldNormF64 computeExtremeWorldNormF64(const SvgXDocument& docA,
+                                                            const SvgXDocument* docB = nullptr) noexcept {
+    SvgXRect b{};
+    bool hasAny = false;
+    accumBoundsF64(docA.root, SvgXTransform{}, b, hasAny);
+    if (docB != nullptr) accumBoundsF64(docB->root, SvgXTransform{}, b, hasAny);
+    if (!hasAny) return {};
+    const double cx = 0.5 * (b.minX + b.maxX);
+    const double cy = 0.5 * (b.minY + b.maxY);
+    const double diag = std::hypot(b.maxX - b.minX, b.maxY - b.minY);
+    const bool needsNorm = (std::abs(cx) > 1e4 || std::abs(cy) > 1e4 || diag > 1e4 || (diag > 0.0 && diag < 1e-1));
+    if (!needsNorm) return {};
+    const double scale = (diag > 1e-12) ? (1000.0 / diag) : 1.0;
+    const double invScale = 1.0 / scale;
+    return ExtremeWorldNormF64{
+        .forward = SvgXTransform{.sx = scale, .sy = scale, .tx = -cx * scale, .ty = -cy * scale},
+        .inverse = SvgXTransform{.sx = invScale, .sy = invScale, .tx = cx, .ty = cy},
+    };
+}
+
+[[nodiscard]] std::vector<CollectedPath> collectDocumentPaths(const SvgXDocument& doc,
+                                                              const SvgXTransform& preTransform = SvgXTransform{}) {
+    std::vector<CollectedPath> out;
+    collectPathsImpl(doc.root, preTransform, out);
+    return out;
+}
+
+[[nodiscard]] SkPath unionAllPaths(const std::vector<CollectedPath>& paths) {
+    if (paths.empty()) return SkPath{};
+    SkOpBuilder builder;
+    for (const auto& p : paths) {
+        if (!p.skPath.isEmpty()) {
+            builder.add(p.skPath, kUnion_SkPathOp);
+        }
+    }
+    SkPath out;
+    if (!builder.resolve(&out)) {
+        return paths.front().skPath;
+    }
+    return out;
+}
+
+[[nodiscard]] SvgXPath makeDefaultNeutralPathStyle() {
+    SvgXPath p;
+    p.visible = true;
+    p.fill.present = false;
+    p.stroke.present = true;
+    p.stroke.paint.kind = SvgXPaintKind::Color;
+    p.stroke.paint.color = SvgXColor{20, 20, 20, 255};
+    p.stroke.width = 1.5;
+    p.stroke.lineCap = SvgXLineCap::Round;
+    p.stroke.lineJoin = SvgXLineJoin::Round;
+    return p;
+}
+
+[[nodiscard]] SvgXDocument wrapPathsInDocument(double width,
+                                               double height,
+                                               std::vector<SvgXNode> pathNodes) {
+    SvgXDocument doc;
+    doc.width = width;
+    doc.height = height;
+    SvgXGroup rootGrp;
+    rootGrp.children = std::move(pathNodes);
+    doc.root.payload = std::move(rootGrp);
+    return doc;
+}
+
+template <typename WarpFn>
+[[nodiscard]] SkPath subdivideAndWarpSkPath(const SkPath& input,
+                                            std::uint32_t subdivisions,
+                                            WarpFn&& warpFn) {
+    const std::uint32_t sub = std::max<std::uint32_t>(1U, subdivisions);
+    SkPathBuilder out;
+    out.setFillType(input.getFillType());
+    SkPathMeasure measure(input, false);
+    do {
+        const SkScalar len = measure.getLength();
+        const bool isClosed = measure.isClosed();
+        if (len <= 1e-6f) {
+            SkPoint pt{};
+            if (measure.getPosTan(0.0f, &pt, nullptr)) {
+                const auto wp = warpFn(static_cast<double>(pt.x()), static_cast<double>(pt.y()));
+                out.moveTo(static_cast<SkScalar>(wp[0]), static_cast<SkScalar>(wp[1]));
+                if (isClosed) out.close();
+            }
+            continue;
+        }
+        // Estimate segment count scaled by subdivisions so curves & straight lines warp smoothly.
+        const std::size_t steps = std::clamp<std::size_t>(
+            static_cast<std::size_t>(sub) * 4U, 8U, 512U);
+        for (std::size_t i = 0; i <= steps; ++i) {
+            if (isClosed && i == steps) break;
+            const SkScalar dist = (len * static_cast<SkScalar>(i)) / static_cast<SkScalar>(steps);
+            SkPoint pt{};
+            if (!measure.getPosTan(dist, &pt, nullptr)) continue;
+            const auto wp = warpFn(static_cast<double>(pt.x()), static_cast<double>(pt.y()));
+            if (i == 0) {
+                out.moveTo(static_cast<SkScalar>(wp[0]), static_cast<SkScalar>(wp[1]));
+            } else {
+                out.lineTo(static_cast<SkScalar>(wp[0]), static_cast<SkScalar>(wp[1]));
+            }
+        }
+        if (isClosed) {
+            out.close();
+        }
+    } while (measure.nextContour());
+    return out.detach();
+}
+
+template <typename WarpFn>
+void warpNodeRecursive(SvgXNode& node,
+                       const SvgXTransform& parentAbs,
+                       std::uint32_t subdivisions,
+                       WarpFn&& warpFn) {
+    node.absTransform = SvgXTransform{};
+    if (auto* grp = node.tryGroup()) {
+        const SvgXTransform nextAbs = concatTransform(parentAbs, grp->transform);
+        grp->transform = SvgXTransform{};
+        for (auto& child : grp->children) {
+            warpNodeRecursive(child, nextAbs, subdivisions, warpFn);
+        }
+        return;
+    }
+    if (auto* path = node.tryPath()) {
+        if (path->segments.empty()) return;
+        SkPath skp = toSkPath(*path, parentAbs);
+        const SkPath warped = subdivideAndWarpSkPath(skp, subdivisions, warpFn);
+        *path = fromSkPath(warped, *path);
+        return;
+    }
+    if (auto* txt = node.tryText()) {
+        const SvgXTransform nextAbs = concatTransform(parentAbs, txt->flattened.transform);
+        txt->flattened.transform = SvgXTransform{};
+        for (auto& child : txt->flattened.children) {
+            warpNodeRecursive(child, nextAbs, subdivisions, warpFn);
+        }
+        return;
+    }
+    if (node.tryImage()) {
+        node.absTransform = parentAbs;
+    }
+}
+
+[[nodiscard]] SvgXRect computePathsBounds(const std::vector<CollectedPath>& paths) noexcept {
+    if (paths.empty()) return SvgXRect{};
+    bool hasAny = false;
+    SvgXRect acc{};
+    for (const auto& p : paths) {
+        if (p.skPath.isEmpty()) continue;
+        const SvgXRect r = fromSkRect(p.skPath.computeTightBounds());
+        if (!hasAny) {
+            acc = r;
+            hasAny = true;
+        } else {
+            acc.minX = std::min(acc.minX, r.minX);
+            acc.minY = std::min(acc.minY, r.minY);
+            acc.maxX = std::max(acc.maxX, r.maxX);
+            acc.maxY = std::max(acc.maxY, r.maxY);
+        }
+    }
+    return acc;
+}
+
+[[nodiscard]] SvgXColor lerpColor(const SvgXColor& a, const SvgXColor& b, double t) noexcept {
+    auto ch = [t](std::uint8_t u, std::uint8_t v) -> std::uint8_t {
+        const double val = (1.0 - t) * static_cast<double>(u) + t * static_cast<double>(v);
+        return static_cast<std::uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+    };
+    return SvgXColor{ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), ch(a.a, b.a)};
+}
+
+[[nodiscard]] SvgXPath lerpPathStyle(const SvgXPath& a, const SvgXPath& b, double t) {
+    SvgXPath out = (t < 0.5) ? a : b;
+    out.visible = a.visible || b.visible;
+    if (a.fill.present && b.fill.present) {
+        out.fill.present = true;
+        out.fill.opacity = (1.0 - t) * a.fill.opacity + t * b.fill.opacity;
+        out.fill.paint.color = lerpColor(a.fill.paint.color, b.fill.paint.color, t);
+    } else if (a.fill.present) {
+        out.fill = a.fill;
+        out.fill.opacity = a.fill.opacity * (1.0 - t);
+    } else if (b.fill.present) {
+        out.fill = b.fill;
+        out.fill.opacity = b.fill.opacity * t;
+    }
+    if (a.stroke.present && b.stroke.present) {
+        out.stroke.present = true;
+        out.stroke.opacity = (1.0 - t) * a.stroke.opacity + t * b.stroke.opacity;
+        out.stroke.width = (1.0 - t) * a.stroke.width + t * b.stroke.width;
+        out.stroke.paint.color = lerpColor(a.stroke.paint.color, b.stroke.paint.color, t);
+    } else if (a.stroke.present) {
+        out.stroke = a.stroke;
+        out.stroke.opacity = a.stroke.opacity * (1.0 - t);
+    } else if (b.stroke.present) {
+        out.stroke = b.stroke;
+        out.stroke.opacity = b.stroke.opacity * t;
+    }
+    return out;
+}
+
+struct SampledContour {
+    std::vector<std::array<double, 2>> pts;
+    bool closed{false};
+};
+
+[[nodiscard]] std::vector<SampledContour> sampleSkPathContours(const SkPath& skp, std::size_t samplesPerContour) {
+    std::vector<SampledContour> out;
+    const std::size_t n = std::max<std::size_t>(4U, samplesPerContour);
+    SkPathMeasure measure(skp, false);
+    do {
+        SampledContour c;
+        c.closed = measure.isClosed();
+        const SkScalar len = measure.getLength();
+        c.pts.reserve(n);
+        if (len <= 1e-6f) {
+            SkPoint pt{};
+            if (measure.getPosTan(0.0f, &pt, nullptr)) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    c.pts.push_back({static_cast<double>(pt.x()), static_cast<double>(pt.y())});
+                }
+            }
+        } else {
+            for (std::size_t i = 0; i < n; ++i) {
+                const double u = c.closed ? (static_cast<double>(i) / static_cast<double>(n))
+                                          : (static_cast<double>(i) / static_cast<double>(n - 1U));
+                SkPoint pt{};
+                if (measure.getPosTan(static_cast<SkScalar>(u) * len, &pt, nullptr)) {
+                    c.pts.push_back({static_cast<double>(pt.x()), static_cast<double>(pt.y())});
+                }
+            }
+        }
+        if (!c.pts.empty()) {
+            out.push_back(std::move(c));
+        }
+    } while (measure.nextContour());
+    return out;
+}
+
+[[nodiscard]] std::size_t bestCyclicShift(const std::vector<std::array<double, 2>>& a,
+                                          const std::vector<std::array<double, 2>>& b) noexcept {
+    const std::size_t n = std::min(a.size(), b.size());
+    if (n == 0U) return 0U;
+    std::size_t bestShift = 0U;
+    double bestDist = std::numeric_limits<double>::infinity();
+    for (std::size_t shift = 0; shift < n; ++shift) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& pa = a[i];
+            const auto& pb = b[(i + shift) % n];
+            const double dx = pa[0] - pb[0];
+            const double dy = pa[1] - pb[1];
+            sum += dx * dx + dy * dy;
+        }
+        if (sum < bestDist) {
+            bestDist = sum;
+            bestShift = shift;
+        }
+    }
+    return bestShift;
+}
+
+[[nodiscard]] SkPath buildSkPathFromContours(const std::vector<SampledContour>& contours, SkPathFillType fillType) {
+    SkPathBuilder builder;
+    builder.setFillType(fillType);
+    for (const auto& c : contours) {
+        if (c.pts.empty()) continue;
+        builder.moveTo(static_cast<SkScalar>(c.pts[0][0]), static_cast<SkScalar>(c.pts[0][1]));
+        for (std::size_t i = 1; i < c.pts.size(); ++i) {
+            builder.lineTo(static_cast<SkScalar>(c.pts[i][0]), static_cast<SkScalar>(c.pts[i][1]));
+        }
+        if (c.closed) builder.close();
+    }
+    return builder.detach();
+}
+
+struct ShapeDescriptor {
+    SvgXRect bbox{};
+    double cx{0.0};
+    double cy{0.0};
+    double width{0.0};
+    double height{0.0};
+    double diag{1.0};
+    std::size_t contourCount{0U};
+    std::vector<std::array<double, 2>> normalizedPts{};
+};
+
+[[nodiscard]] ShapeDescriptor computeShapeDescriptor(const CollectedPath& cp, std::size_t samples) {
+    ShapeDescriptor d;
+    d.bbox = fromSkRect(cp.skPath.computeTightBounds());
+    d.cx = 0.5 * (d.bbox.minX + d.bbox.maxX);
+    d.cy = 0.5 * (d.bbox.minY + d.bbox.maxY);
+    d.width = std::max(1e-6, d.bbox.maxX - d.bbox.minX);
+    d.height = std::max(1e-6, d.bbox.maxY - d.bbox.minY);
+    d.diag = std::max(1e-6, std::hypot(d.width, d.height));
+
+    const auto contours = sampleSkPathContours(cp.skPath, std::max<std::size_t>(8U, samples));
+    d.contourCount = contours.size();
+    for (const auto& c : contours) {
+        for (const auto& p : c.pts) {
+            d.normalizedPts.push_back({(p[0] - d.cx) / d.diag, (p[1] - d.cy) / d.diag});
+        }
+    }
+    return d;
+}
+
+[[nodiscard]] double computeShapeMatchCost(const CollectedPath& a,
+                                           const ShapeDescriptor& da,
+                                           const CollectedPath& b,
+                                           const ShapeDescriptor& db,
+                                           double sceneDiag) noexcept {
+    if (!a.id.empty() && a.id == b.id) {
+        return 0.0;
+    }
+    double shapeErr = 1.0;
+    if (!da.normalizedPts.empty() && !db.normalizedPts.empty()) {
+        const std::size_t n = std::min(da.normalizedPts.size(), db.normalizedPts.size());
+        const std::size_t shift = (da.contourCount == 1U && db.contourCount == 1U)
+                                      ? bestCyclicShift(da.normalizedPts, db.normalizedPts)
+                                      : 0U;
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& pa = da.normalizedPts[i];
+            const auto& pb = db.normalizedPts[(i + shift) % n];
+            sum += std::hypot(pa[0] - pb[0], pa[1] - pb[1]);
+        }
+        shapeErr = sum / static_cast<double>(n);
+    }
+    const double arA = da.width / da.height;
+    const double arB = db.width / db.height;
+    const double arPenalty = 0.15 * std::min(2.0, std::abs(std::log(std::max(1e-3, arA / arB))));
+    const double subPenalty = 0.35 * static_cast<double>(
+        da.contourCount > db.contourCount ? da.contourCount - db.contourCount : db.contourCount - da.contourCount);
+    const double scalePenalty = 0.08 * std::min(2.0, std::abs(std::log(std::max(1e-3, da.diag / db.diag))));
+    const double spatialTiebreak = 0.02 * (std::hypot(da.cx - db.cx, da.cy - db.cy) / std::max(1.0, sceneDiag));
+    return shapeErr + arPenalty + subPenalty + scalePenalty + spatialTiebreak;
+}
+
+} // namespace
+
+SvgXDocument applySvgXWarp(const SvgXDocument& sourceDoc, const SvgXWarpConfig& config) {
+    SvgXDocument out = sourceDoc;
+    const double t = config.progress;
+    const auto collected = collectDocumentPaths(out);
+    const SvgXRect bounds = computePathsBounds(collected);
+    const double cx = config.autoCenter ? 0.5 * (bounds.minX + bounds.maxX) : config.centerX;
+    const double cy = config.autoCenter ? 0.5 * (bounds.minY + bounds.maxY) : config.centerY;
+    const double autoR = std::max(1.0, 0.5 * std::hypot(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY));
+    const double radius = (config.radius > 0.0) ? config.radius : autoR;
+
+    auto warpFn = [&](double x, double y) -> std::array<double, 2> {
+        if (config.kind == SvgXWarpKind::Custom && config.customFunc) {
+            return config.customFunc(x, y, t);
+        }
+        const double dx = x - cx;
+        const double dy = y - cy;
+        const double dist = std::hypot(dx, dy);
+        const double normR = dist / radius;
+        switch (config.kind) {
+        case SvgXWarpKind::Wave: {
+            const double offset = config.amplitude * t * std::sin(config.frequency * x + config.phase);
+            return {x, y + offset};
+        }
+        case SvgXWarpKind::Twist: {
+            const double angle = config.amplitude * 0.02 * t * std::exp(-normR * 0.5) + config.phase * 0.0;
+            const double c = std::cos(angle);
+            const double s = std::sin(angle);
+            return {cx + dx * c - dy * s, cy + dx * s + dy * c};
+        }
+        case SvgXWarpKind::Bulge: {
+            const double factor = 1.0 + (config.amplitude * 0.02 * t) * std::exp(-normR * normR);
+            return {cx + dx * factor, cy + dy * factor};
+        }
+        case SvgXWarpKind::Bend: {
+            const double k = config.amplitude * 0.002 * t;
+            return {x, y + k * dx * dx};
+        }
+        case SvgXWarpKind::Ripple: {
+            if (dist <= 1e-6) return {x, y};
+            const double dr = config.amplitude * t * std::sin(config.frequency * dist + config.phase);
+            return {x + (dx / dist) * dr, y + (dy / dist) * dr};
+        }
+        case SvgXWarpKind::Custom:
+            return {x, y};
+        }
+        return {x, y};
+    };
+
+    warpNodeRecursive(out.root, SvgXTransform{}, config.subdivisions, warpFn);
+    return out;
+}
+
+SvgXDocument applySvgXLocalWarp(const SvgXDocument& sourceDoc, const SvgXLocalWarpConfig& config) {
+    SvgXDocument out = sourceDoc;
+    const double radius = std::max(1e-6, config.radius);
+    const double t = config.progress;
+
+    auto warpFn = [&](double x, double y) -> std::array<double, 2> {
+        const double dx = x - config.centerX;
+        const double dy = y - config.centerY;
+        const double dist = std::hypot(dx, dy);
+        if (dist >= radius) return {x, y};
+        const double u = 1.0 - (dist / radius);
+        const double falloff = u * u * (3.0 - 2.0 * u); // smoothstep
+
+        if (config.kind == SvgXLocalWarpKind::Custom && config.customFunc) {
+            return config.customFunc(x, y, falloff, t);
+        }
+        switch (config.kind) {
+        case SvgXLocalWarpKind::Pull:
+            return {x + config.dx * config.strength * falloff * t,
+                    y + config.dy * config.strength * falloff * t};
+        case SvgXLocalWarpKind::Bulge: {
+            const double factor = 1.0 + config.strength * 0.5 * falloff * t;
+            return {config.centerX + dx * factor, config.centerY + dy * factor};
+        }
+        case SvgXLocalWarpKind::Pinch: {
+            const double factor = std::max(0.05, 1.0 - config.strength * 0.5 * falloff * t);
+            return {config.centerX + dx * factor, config.centerY + dy * factor};
+        }
+        case SvgXLocalWarpKind::Twist: {
+            const double angle = config.twistRadians * config.strength * falloff * t;
+            const double c = std::cos(angle);
+            const double s = std::sin(angle);
+            return {config.centerX + dx * c - dy * s, config.centerY + dx * s + dy * c};
+        }
+        case SvgXLocalWarpKind::Wave: {
+            const double offset = config.strength * 12.0 * falloff * t *
+                                  std::sin(config.frequency * dist + config.phase);
+            return {x, y + offset};
+        }
+        case SvgXLocalWarpKind::Custom:
+            return {x, y};
+        }
+        return {x, y};
+    };
+
+    warpNodeRecursive(out.root, SvgXTransform{}, config.subdivisions, warpFn);
+    return out;
+}
+
+SvgXDocument applySvgXBoolean(const SvgXDocument& docA,
+                              const SvgXDocument& docB,
+                              SvgXBooleanOp op) {
+    const auto norm = computeExtremeWorldNormF64(docA, &docB);
+    const auto pathsA = collectDocumentPaths(docA, norm.forward);
+    const auto pathsB = collectDocumentPaths(docB, norm.forward);
+    const SkPath combinedA = unionAllPaths(pathsA);
+    const SkPath combinedB = unionAllPaths(pathsB);
+
+    SkPathOp skOp = kUnion_SkPathOp;
+    switch (op) {
+    case SvgXBooleanOp::Union: skOp = kUnion_SkPathOp; break;
+    case SvgXBooleanOp::Difference: skOp = kDifference_SkPathOp; break;
+    case SvgXBooleanOp::Intersection: skOp = kIntersect_SkPathOp; break;
+    case SvgXBooleanOp::Xor: skOp = kXOR_SkPathOp; break;
+    case SvgXBooleanOp::ReverseDifference: skOp = kReverseDifference_SkPathOp; break;
+    }
+
+    SkPath result;
+    if (!Op(combinedA, combinedB, skOp, &result)) {
+        result = combinedA;
+    }
+
+    const SvgXPath styleTpl = !pathsA.empty()
+                                  ? pathsA.front().styleTemplate
+                                  : (!pathsB.empty() ? pathsB.front().styleTemplate : makeDefaultNeutralPathStyle());
+    std::vector<SvgXNode> nodes;
+    if (!result.isEmpty()) {
+        SvgXNode n;
+        n.payload = fromSkPath(result, styleTpl, norm.inverse);
+        nodes.push_back(std::move(n));
+    }
+    return wrapPathsInDocument(std::max(docA.width, docB.width),
+                               std::max(docA.height, docB.height),
+                               std::move(nodes));
+}
+
+SvgXDocument applySvgXCutByDocument(const SvgXDocument& sourceDoc,
+                                    const SvgXDocument& cutterDoc,
+                                    SvgXCutSide side) {
+    const auto norm = computeExtremeWorldNormF64(sourceDoc, &cutterDoc);
+    const auto pathsA = collectDocumentPaths(sourceDoc, norm.forward);
+    const auto pathsC = collectDocumentPaths(cutterDoc, norm.forward);
+    const SkPath combinedA = unionAllPaths(pathsA);
+    const SkPath combinedC = unionAllPaths(pathsC);
+    const SvgXPath styleTpl = !pathsA.empty() ? pathsA.front().styleTemplate : makeDefaultNeutralPathStyle();
+
+    std::vector<SvgXNode> nodes;
+    if (side == SvgXCutSide::Left || side == SvgXCutSide::Both) {
+        SkPath leftRes;
+        if (Op(combinedA, combinedC, kIntersect_SkPathOp, &leftRes) && !leftRes.isEmpty()) {
+            SvgXNode n;
+            n.id = "cut_left";
+            n.payload = fromSkPath(leftRes, styleTpl, norm.inverse);
+            nodes.push_back(std::move(n));
+        }
+    }
+    if (side == SvgXCutSide::Right || side == SvgXCutSide::Both) {
+        SkPath rightRes;
+        if (Op(combinedA, combinedC, kDifference_SkPathOp, &rightRes) && !rightRes.isEmpty()) {
+            SvgXNode n;
+            n.id = "cut_right";
+            n.payload = fromSkPath(rightRes, styleTpl, norm.inverse);
+            nodes.push_back(std::move(n));
+        }
+    }
+    return wrapPathsInDocument(sourceDoc.width, sourceDoc.height, std::move(nodes));
+}
+
+SvgXDocument applySvgXCut(const SvgXDocument& sourceDoc, const SvgXCutConfig& config) {
+    const double dx = config.x1 - config.x0;
+    const double dy = config.y1 - config.y0;
+    const double len = std::hypot(dx, dy);
+    if (len <= 1e-9) {
+        return sourceDoc;
+    }
+    const double tx = dx / len;
+    const double ty = dy / len;
+    const double nx = -ty; // left-hand normal
+    const double ny = tx;
+    const double ext = std::max(100.0, config.cutHalfExtent);
+    const double mx = 0.5 * (config.x0 + config.x1);
+    const double my = 0.5 * (config.y0 + config.y1);
+
+    SvgXPath halfPlanePath = makeDefaultNeutralPathStyle();
+    halfPlanePath.segments = {
+        SvgXPathSegment{.verb = SvgXPathVerb::MoveTo, .x0 = mx - tx * ext, .y0 = my - ty * ext},
+        SvgXPathSegment{.verb = SvgXPathVerb::LineTo, .x0 = mx + tx * ext, .y0 = my + ty * ext},
+        SvgXPathSegment{.verb = SvgXPathVerb::LineTo, .x0 = mx + tx * ext + nx * ext, .y0 = my + ty * ext + ny * ext},
+        SvgXPathSegment{.verb = SvgXPathVerb::LineTo, .x0 = mx - tx * ext + nx * ext, .y0 = my - ty * ext + ny * ext},
+        SvgXPathSegment{.verb = SvgXPathVerb::Close},
+    };
+
+    SvgXDocument cutterDoc;
+    cutterDoc.width = sourceDoc.width;
+    cutterDoc.height = sourceDoc.height;
+    SvgXNode cutterNode;
+    cutterNode.payload = std::move(halfPlanePath);
+    SvgXGroup grp;
+    grp.children.push_back(std::move(cutterNode));
+    cutterDoc.root.payload = std::move(grp);
+    return applySvgXCutByDocument(sourceDoc, cutterDoc, config.side);
+}
+
+SvgXFlattenedContours extractSvgXContours(const SvgXDocument& doc,
+                                            std::uint32_t curveSubdivisions,
+                                            bool expandStrokes) {
+    SvgXFlattenedContours out;
+    out.width = doc.width;
+    out.height = doc.height;
+    const auto norm = computeExtremeWorldNormF64(doc);
+    const auto paths = collectDocumentPaths(doc, norm.forward);
+    const std::size_t sub = std::max<std::size_t>(4U, curveSubdivisions);
+
+    for (const auto& cp : paths) {
+        SkPath targetPath = cp.skPath;
+        std::uint8_t effectiveFillRule = (cp.styleTemplate.fill.rule == SvgXFillRule::EvenOdd) ? 1U : 0U;
+        if (expandStrokes) {
+            const auto& fill = cp.styleTemplate.fill;
+            const bool hasFill = fill.present && fill.paint.kind != SvgXPaintKind::None && fill.opacity > 0.0;
+            if (!hasFill) {
+                const auto& stroke = cp.styleTemplate.stroke;
+                if (!stroke.present || stroke.paint.kind == SvgXPaintKind::None || !(stroke.opacity > 0.0)) continue;
+
+                // Stroke in path space, then transform the outline. Under nonuniform scaling or
+                // shear, stroking an already transformed centerline gives a different shape.
+                const auto& t = cp.pathTransform;
+                const double localScale = std::max({std::abs(t.sx), std::abs(t.kx), std::abs(t.ky), std::abs(t.sy)});
+                if (!(localScale > 0.0) || !std::isfinite(localScale)) continue;
+                const SkScalar strokeWidth = static_cast<SkScalar>(stroke.width * localScale);
+                if (!(strokeWidth > 0.0f) || !std::isfinite(strokeWidth)) continue;
+                const auto& first = cp.styleTemplate.segments.front();
+                const std::array<double, 2> origin{first.x0, first.y0};
+                const SkPath localPath = toSkPath(cp.styleTemplate,
+                                                 SvgXTransform{.sx = localScale, .sy = localScale}, origin);
+                const auto translation = applyTransformF64(t, origin[0], origin[1]);
+                const auto outlineToWorld = SkMatrix::MakeAll(
+                    static_cast<SkScalar>(t.sx / localScale), static_cast<SkScalar>(t.kx / localScale),
+                    static_cast<SkScalar>(translation[0]),
+                    static_cast<SkScalar>(t.ky / localScale), static_cast<SkScalar>(t.sy / localScale),
+                    static_cast<SkScalar>(translation[1]), 0.0f, 0.0f, 1.0f);
+
+                SkPaint strokePaint;
+                strokePaint.setStyle(SkPaint::kStroke_Style);
+                strokePaint.setStrokeWidth(strokeWidth);
+                switch (stroke.lineCap) {
+                case SvgXLineCap::Butt: strokePaint.setStrokeCap(SkPaint::kButt_Cap); break;
+                case SvgXLineCap::Round: strokePaint.setStrokeCap(SkPaint::kRound_Cap); break;
+                case SvgXLineCap::Square: strokePaint.setStrokeCap(SkPaint::kSquare_Cap); break;
+                }
+                switch (stroke.lineJoin) {
+                case SvgXLineJoin::Miter:
+                case SvgXLineJoin::MiterClip: strokePaint.setStrokeJoin(SkPaint::kMiter_Join); break;
+                case SvgXLineJoin::Round: strokePaint.setStrokeJoin(SkPaint::kRound_Join); break;
+                case SvgXLineJoin::Bevel: strokePaint.setStrokeJoin(SkPaint::kBevel_Join); break;
+                }
+                strokePaint.setStrokeMiter(static_cast<SkScalar>(stroke.miterLimit));
+                if (!stroke.dasharray.empty()) {
+                    std::vector<SkScalar> intervals;
+                    intervals.reserve(stroke.dasharray.size());
+                    for (const double interval : stroke.dasharray) {
+                        intervals.push_back(static_cast<SkScalar>(interval * localScale));
+                    }
+                    if (intervals.size() % 2U != 0U) {
+                        const auto oddCount = intervals.size();
+                        for (std::size_t i = 0; i < oddCount; ++i) {
+                            const auto interval = intervals[i];
+                            intervals.push_back(interval);
+                        }
+                    }
+                    strokePaint.setPathEffect(SkDashPathEffect::Make(
+                        SkSpan<const SkScalar>(intervals.data(), intervals.size()),
+                        static_cast<SkScalar>(stroke.dashOffset * localScale)));
+                }
+                SkPathBuilder strokeOut;
+                if (!skpathutils::FillPathWithPaint(localPath, strokePaint, &strokeOut)) continue;
+                targetPath = strokeOut.detach().makeTransform(outlineToWorld);
+                effectiveFillRule = 0U;
+            }
+        }
+        std::uint32_t ringsForPath = 0U;
+        SkPathMeasure measure(targetPath, false);
+        do {
+            const SkScalar len = measure.getLength();
+            const bool isClosed = measure.isClosed();
+            std::vector<std::array<double, 2>> ring;
+            if (len <= 1e-6f) continue;
+            const std::size_t steps = std::clamp<std::size_t>(sub * 2U, 4U, 512U);
+            ring.reserve(steps);
+            for (std::size_t i = 0; i < steps; ++i) {
+                const double u = isClosed ? (static_cast<double>(i) / static_cast<double>(steps))
+                                          : (static_cast<double>(i) / static_cast<double>(steps - 1U));
+                SkPoint pt{};
+                if (measure.getPosTan(static_cast<SkScalar>(u) * len, &pt, nullptr)) {
+                    const double rx = static_cast<double>(pt.x());
+                    const double ry = static_cast<double>(pt.y());
+                    const double wx = norm.inverse.sx * rx + norm.inverse.kx * ry + norm.inverse.tx;
+                    const double wy = norm.inverse.ky * rx + norm.inverse.sy * ry + norm.inverse.ty;
+                    ring.push_back({wx, wy});
+                }
+            }
+            if (ring.size() >= 2U) {
+                out.contours.push_back(std::move(ring));
+                out.closed.push_back(isClosed);
+                ++ringsForPath;
+            }
+        } while (measure.nextContour());
+        if (ringsForPath > 0U) {
+            out.pathRingCounts.push_back(ringsForPath);
+            out.pathFillRules.push_back(effectiveFillRule);
+        }
+    }
+    return out;
+}
+
+SvgXDocument createSvgXFromContours(const SvgXFlattenedContours& contours) {
+    const SvgXPath neutralStyle = makeDefaultNeutralPathStyle();
+    std::vector<SvgXNode> nodes;
+    auto appendRing = [](SvgXPath& dst, const std::vector<std::array<double, 2>>& pts, bool isClosed) {
+        if (pts.size() < 2U) return;
+        dst.segments.push_back(SvgXPathSegment{.verb = SvgXPathVerb::MoveTo, .x0 = pts[0][0], .y0 = pts[0][1]});
+        for (std::size_t k = 1; k < pts.size(); ++k) {
+            dst.segments.push_back(SvgXPathSegment{.verb = SvgXPathVerb::LineTo, .x0 = pts[k][0], .y0 = pts[k][1]});
+        }
+        if (isClosed) {
+            dst.segments.push_back(SvgXPathSegment{.verb = SvgXPathVerb::Close});
+        }
+    };
+
+    if (!contours.pathRingCounts.empty()) {
+        std::size_t cursor = 0;
+        nodes.reserve(contours.pathRingCounts.size());
+        for (std::size_t p = 0; p < contours.pathRingCounts.size(); ++p) {
+            const std::uint32_t rCount = contours.pathRingCounts[p];
+            SvgXPath path = neutralStyle;
+            path.fill.rule = (p < contours.pathFillRules.size() && contours.pathFillRules[p] != 0U)
+                                 ? SvgXFillRule::EvenOdd
+                                 : SvgXFillRule::NonZero;
+            for (std::uint32_t r = 0; r < rCount && cursor < contours.contours.size(); ++r, ++cursor) {
+                const bool isClosed = (cursor < contours.closed.size()) ? contours.closed[cursor] : true;
+                appendRing(path, contours.contours[cursor], isClosed);
+            }
+            if (!path.segments.empty()) {
+                SvgXNode n;
+                n.payload = std::move(path);
+                nodes.push_back(std::move(n));
+            }
+        }
+    } else {
+        nodes.reserve(contours.contours.size());
+        for (std::size_t i = 0; i < contours.contours.size(); ++i) {
+            const auto& pts = contours.contours[i];
+            if (pts.size() < 2U) continue;
+            const bool isClosed = (i < contours.closed.size()) ? contours.closed[i] : true;
+            SvgXPath path = neutralStyle;
+            appendRing(path, pts, isClosed);
+            SvgXNode n;
+            n.payload = std::move(path);
+            nodes.push_back(std::move(n));
+        }
+    }
+    return wrapPathsInDocument(contours.width, contours.height, std::move(nodes));
+}
+
+SvgXDocument applySvgXMorph(const SvgXDocument& sourceDoc,
+                            const SvgXDocument& targetDoc,
+                            const SvgXMorphConfig& config) {
+    const double t = std::clamp(config.progress, 0.0, 1.0);
+    const auto pathsA = collectDocumentPaths(sourceDoc);
+    const auto pathsB = collectDocumentPaths(targetDoc);
+    const std::size_t count = std::max(pathsA.size(), pathsB.size());
+    if (count == 0U) {
+        return wrapPathsInDocument(std::max(sourceDoc.width, targetDoc.width),
+                                   std::max(sourceDoc.height, targetDoc.height),
+                                   {});
+    }
+
+    auto fallbackFrom = [&](const CollectedPath& ref) {
+        const SvgXRect r = fromSkRect(ref.skPath.computeTightBounds());
+        const SkScalar cx = static_cast<SkScalar>(0.5 * (r.minX + r.maxX));
+        const SkScalar cy = static_cast<SkScalar>(0.5 * (r.minY + r.maxY));
+        SkPathBuilder b;
+        b.moveTo(cx, cy);
+        b.lineTo(cx + 0.01f, cy);
+        b.lineTo(cx, cy + 0.01f);
+        b.close();
+        CollectedPath p = ref;
+        p.skPath = b.detach();
+        p.styleTemplate.fill.opacity = 0.0;
+        p.styleTemplate.stroke.opacity = 0.0;
+        return p;
+    };
+
+    std::vector<SvgXNode> nodes;
+    nodes.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const CollectedPath pa = (i < pathsA.size()) ? pathsA[i] : fallbackFrom(pathsB[i]);
+        const CollectedPath pb = (i < pathsB.size()) ? pathsB[i] : fallbackFrom(pathsA[i]);
+        auto ca = sampleSkPathContours(pa.skPath, config.samplesPerPath);
+        auto cb = sampleSkPathContours(pb.skPath, config.samplesPerPath);
+        if (ca.empty() && cb.empty()) continue;
+        auto makePointFallback = [](const SampledContour& ref) {
+            SampledContour d;
+            d.closed = ref.closed;
+            if (!ref.pts.empty()) {
+                double sx = 0.0, sy = 0.0;
+                for (const auto& p : ref.pts) { sx += p[0]; sy += p[1]; }
+                const double inv = 1.0 / static_cast<double>(ref.pts.size());
+                d.pts.assign(ref.pts.size(), {sx * inv, sy * inv});
+            }
+            return d;
+        };
+        const std::size_t cCount = std::max(ca.size(), cb.size());
+        std::vector<SampledContour> blended;
+        blended.reserve(cCount);
+        for (std::size_t c = 0; c < cCount; ++c) {
+            const SampledContour sa = !ca.empty() ? ((c < ca.size()) ? ca[c] : ca.back())
+                                                  : makePointFallback(cb[c]);
+            const SampledContour sb = !cb.empty() ? ((c < cb.size()) ? cb[c] : cb.back())
+                                                  : makePointFallback(ca[c]);
+            const std::size_t n = std::min(sa.pts.size(), sb.pts.size());
+            if (n == 0U) continue;
+            const std::size_t shift = (sa.closed && sb.closed) ? bestCyclicShift(sa.pts, sb.pts) : 0U;
+            SampledContour outC;
+            outC.closed = sa.closed || sb.closed;
+            outC.pts.reserve(n);
+            for (std::size_t k = 0; k < n; ++k) {
+                const auto& p0 = sa.pts[k];
+                const auto& p1 = sb.pts[(k + shift) % n];
+                outC.pts.push_back({(1.0 - t) * p0[0] + t * p1[0],
+                                    (1.0 - t) * p0[1] + t * p1[1]});
+            }
+            blended.push_back(std::move(outC));
+        }
+        const SkPath blendedSk = buildSkPathFromContours(blended, pa.skPath.getFillType());
+        const SvgXPath style = config.interpolateStyle
+                                   ? lerpPathStyle(pa.styleTemplate, pb.styleTemplate, t)
+                                   : pa.styleTemplate;
+        SvgXNode n;
+        n.payload = fromSkPath(blendedSk, style);
+        nodes.push_back(std::move(n));
+    }
+    return wrapPathsInDocument(std::max(sourceDoc.width, targetDoc.width),
+                               std::max(sourceDoc.height, targetDoc.height),
+                               std::move(nodes));
+}
+
+SvgXDocument applySvgXFeatureMorph(const SvgXDocument& sourceDoc,
+                                   const SvgXDocument& targetDoc,
+                                   const SvgXFeatureMorphConfig& config) {
+    const double t = std::clamp(config.progress, 0.0, 1.0);
+    const auto pathsA = collectDocumentPaths(sourceDoc);
+    const auto pathsB = collectDocumentPaths(targetDoc);
+
+    const SvgXRect boundsA = computePathsBounds(pathsA);
+    const SvgXRect boundsB = computePathsBounds(pathsB);
+    const double sceneDiag = std::max(
+        1.0, std::hypot(std::max(boundsA.maxX, boundsB.maxX) - std::min(boundsA.minX, boundsB.minX),
+                        std::max(boundsA.maxY, boundsB.maxY) - std::min(boundsA.minY, boundsB.minY)));
+
+    std::vector<ShapeDescriptor> descA;
+    std::vector<ShapeDescriptor> descB;
+    descA.reserve(pathsA.size());
+    descB.reserve(pathsB.size());
+    for (const auto& p : pathsA) descA.push_back(computeShapeDescriptor(p, config.samplesPerShape));
+    for (const auto& p : pathsB) descB.push_back(computeShapeDescriptor(p, config.samplesPerShape));
+
+    struct MatchCandidate {
+        std::size_t ia{0};
+        std::size_t ib{0};
+        double cost{0.0};
+    };
+    std::vector<MatchCandidate> candidates;
+    candidates.reserve(pathsA.size() * pathsB.size());
+    for (std::size_t i = 0; i < pathsA.size(); ++i) {
+        for (std::size_t j = 0; j < pathsB.size(); ++j) {
+            const double cost = computeShapeMatchCost(pathsA[i], descA[i], pathsB[j], descB[j], sceneDiag);
+            if (cost <= config.matchThreshold) {
+                candidates.push_back({i, j, cost});
+            }
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const MatchCandidate& x, const MatchCandidate& y) {
+        return x.cost < y.cost;
+    });
+
+    std::vector<bool> usedA(pathsA.size(), false);
+    std::vector<bool> usedB(pathsB.size(), false);
+    std::vector<std::pair<std::size_t, std::size_t>> matchedPairs;
+    for (const auto& cand : candidates) {
+        if (!usedA[cand.ia] && !usedB[cand.ib]) {
+            usedA[cand.ia] = true;
+            usedB[cand.ib] = true;
+            matchedPairs.emplace_back(cand.ia, cand.ib);
+        }
+    }
+
+    auto transformPathAroundCenter = [](const SkPath& skp,
+                                        double srcCx, double srcCy,
+                                        double dstCx, double dstCy,
+                                        double scaleX, double scaleY) -> SkPath {
+        SkMatrix m;
+        m.setTranslate(static_cast<SkScalar>(dstCx), static_cast<SkScalar>(dstCy));
+        m.preScale(static_cast<SkScalar>(scaleX), static_cast<SkScalar>(scaleY));
+        m.preTranslate(static_cast<SkScalar>(-srcCx), static_cast<SkScalar>(-srcCy));
+        return skp.makeTransform(m);
+    };
+
+    std::vector<SvgXNode> nodes;
+    // 1. Matched features: preserve shape via affine interpolation (translation + scale)
+    for (const auto& [ia, ib] : matchedPairs) {
+        const auto& pa = pathsA[ia];
+        const auto& pb = pathsB[ib];
+        const auto& da = descA[ia];
+        const auto& db = descB[ib];
+        const double curCx = (1.0 - t) * da.cx + t * db.cx;
+        const double curCy = (1.0 - t) * da.cy + t * db.cy;
+        const double sx = (1.0 - t) + t * (db.width / da.width);
+        const double sy = (1.0 - t) + t * (db.height / da.height);
+
+        SkPath morphedSk;
+        if (config.preserveMatchedShape) {
+            morphedSk = transformPathAroundCenter(pa.skPath, da.cx, da.cy, curCx, curCy, sx, sy);
+        } else {
+            const SkPath alignedA = transformPathAroundCenter(pa.skPath, da.cx, da.cy, curCx, curCy, sx, sy);
+            const double invSx = da.width / db.width;
+            const double invSy = da.height / db.height;
+            const SkPath alignedB = transformPathAroundCenter(
+                pb.skPath, db.cx, db.cy, curCx, curCy, (1.0 - t) * invSx + t, (1.0 - t) * invSy + t);
+            auto ca = sampleSkPathContours(alignedA, config.samplesPerShape);
+            auto cb = sampleSkPathContours(alignedB, config.samplesPerShape);
+            const std::size_t cCount = std::min(ca.size(), cb.size());
+            std::vector<SampledContour> blended;
+            for (std::size_t c = 0; c < cCount; ++c) {
+                const std::size_t n = std::min(ca[c].pts.size(), cb[c].pts.size());
+                SampledContour sc;
+                sc.closed = ca[c].closed || cb[c].closed;
+                for (std::size_t k = 0; k < n; ++k) {
+                    sc.pts.push_back({(1.0 - t) * ca[c].pts[k][0] + t * cb[c].pts[k][0],
+                                      (1.0 - t) * ca[c].pts[k][1] + t * cb[c].pts[k][1]});
+                }
+                blended.push_back(std::move(sc));
+            }
+            morphedSk = buildSkPathFromContours(blended, pa.skPath.getFillType());
+        }
+        const SvgXPath style = config.interpolateStyle
+                                   ? lerpPathStyle(pa.styleTemplate, pb.styleTemplate, t)
+                                   : pa.styleTemplate;
+        SvgXNode n;
+        n.id = !pa.id.empty() ? pa.id : pb.id;
+        n.payload = fromSkPath(morphedSk, style);
+        nodes.push_back(std::move(n));
+    }
+
+    // 2. Unmatched source paths: smoothly fade & shrink out
+    if (t < 1.0) {
+        for (std::size_t i = 0; i < pathsA.size(); ++i) {
+            if (usedA[i]) continue;
+            const double s = 1.0 - 0.75 * t;
+            const SkPath outSk = transformPathAroundCenter(
+                pathsA[i].skPath, descA[i].cx, descA[i].cy, descA[i].cx, descA[i].cy, s, s);
+            SvgXPath style = pathsA[i].styleTemplate;
+            style.fill.opacity *= (1.0 - t);
+            style.stroke.opacity *= (1.0 - t);
+            SvgXNode n;
+            n.id = pathsA[i].id;
+            n.payload = fromSkPath(outSk, style);
+            nodes.push_back(std::move(n));
+        }
+    }
+
+    // 3. Unmatched target paths (e.g. '(', ')', '^2'): smoothly fade & grow in
+    if (t > 0.0) {
+        for (std::size_t j = 0; j < pathsB.size(); ++j) {
+            if (usedB[j]) continue;
+            const double s = 0.25 + 0.75 * t;
+            const SkPath outSk = transformPathAroundCenter(
+                pathsB[j].skPath, descB[j].cx, descB[j].cy, descB[j].cx, descB[j].cy, s, s);
+            SvgXPath style = pathsB[j].styleTemplate;
+            style.fill.opacity *= t;
+            style.stroke.opacity *= t;
+            SvgXNode n;
+            n.id = pathsB[j].id;
+            n.payload = fromSkPath(outSk, style);
+            nodes.push_back(std::move(n));
+        }
+    }
+
+    return wrapPathsInDocument(std::max(sourceDoc.width, targetDoc.width),
+                               std::max(sourceDoc.height, targetDoc.height),
+                               std::move(nodes));
 }
 
 } // namespace stucanvas::svgx

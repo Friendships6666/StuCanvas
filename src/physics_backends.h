@@ -21,7 +21,7 @@ struct ScBody3DDesc {
     double rotationQuat[4]{0.0, 0.0, 0.0, 1.0};
     double linearVelocity[3]{0.0, 0.0, 0.0};
     double angularVelocity[3]{0.0, 0.0, 0.0};
-    double mass{1.0};
+    double massKg{1.0};
     double friction{0.5};
     double restitution{0.2};
     double linearDamping{0.05};
@@ -75,8 +75,8 @@ struct ScSoftBodyState3D {
 };
 
 struct ScWorld3DConfig {
-    double gravity[3]{0.0, -9.81, 0.0};
-    double fixedTimeStep{1.0 / 60.0};
+    double gravityMps2[3]{0.0, -9.81, 0.0};
+    double fixedTimeStepSeconds{1.0 / 60.0};
     std::uint32_t collisionSteps{1};
     std::uint32_t maxBodies{16384};
     std::uint32_t workerThreads{0};
@@ -114,8 +114,8 @@ struct ScBodyState2D {
 };
 
 struct ScWorld2DConfig {
-    double gravity[2]{0.0, -9.81};
-    double fixedTimeStep{1.0 / 60.0};
+    double gravityMps2[2]{0.0, -9.81};
+    double fixedTimeStepSeconds{1.0 / 60.0};
     std::uint32_t subStepCount{4};
 };
 
@@ -172,10 +172,10 @@ bool scIpcIsStepCollisionFree(const double* verticesT0,
 
 // NVIDIA Flow 2 (sparse-voxel gas/smoke/fire simulation isolated behind C++ ABI boundary)
 struct ScFluidWorld3DConfig {
-    double cellSize{0.05};
+    double cellSizeMeters{0.05};
     std::uint32_t maxBlocks{1024};
     bool preferGpu{true};
-    double gravity[3]{0.0, -9.81, 0.0};
+    double gravityMps2[3]{0.0, -9.81, 0.0};
     double buoyancyPerTemp{1.5};
     double buoyancyPerSmoke{-0.1};
     double coolingRate{1.5};
@@ -223,7 +223,7 @@ struct ScFluidVoxelGrid {
     std::uint32_t depth{0};
     double boundsMin[3]{0.0, 0.0, 0.0};
     double boundsMax[3]{0.0, 0.0, 0.0};
-    double cellSize{0.05};
+    double cellSizeMeters{0.05};
     const float* smoke{nullptr};
     const float* temperature{nullptr};
     const float* burn{nullptr};

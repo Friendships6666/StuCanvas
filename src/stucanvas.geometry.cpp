@@ -4,6 +4,10 @@ module;
 #include "geometry_manifold_ops.h"
 #include "geometry_occt.h"
 #include "geometry_openvdb_ops.h"
+#include "geometry_artistic_mesh_ops.h"
+#include "utils/cow_pool.hpp"
+#include "utils/flex_vector.hpp"
+#include "utils/pinned_vector.hpp"
 #include <oneapi/tbb/parallel_for.h>
 #include <stuplot/stuplot.hpp>
 
@@ -12,6 +16,7 @@ module;
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -78,6 +83,7 @@ constexpr std::string_view assetKindName(AssetKind k) noexcept {
     case AssetKind::Mesh3d: return "Mesh3d";
     case AssetKind::Brep3d: return "Brep3d";
     case AssetKind::Volume3d: return "Volume3d";
+    case AssetKind::SvgX2d: return "SvgX2d";
     case AssetKind::MeshValidation3d: return "MeshValidation3d";
     case AssetKind::GeometryMetrics3d: return "GeometryMetrics3d";
     }
@@ -126,7 +132,33 @@ constexpr std::string_view assetKindName(AssetKind k) noexcept {
 struct ManifoldBufferGuard { ScMeshBuffer* value; ~ManifoldBufferGuard() { sc_manifold_ops_release_mesh(value); } };
 struct CgalBufferGuard { ScMeshBuffer* value; ~CgalBufferGuard() { sc_cgal_epeck_release_mesh(value); } };
 struct OcctBufferGuard { ScOcctMeshBuffer* value; ~OcctBufferGuard() { sc_occt_release_mesh(value); } };
+struct ManifoldPointsGuard { ScPointListBuffer* value; ~ManifoldPointsGuard() { sc_manifold_ops_release_points(value); } };
+struct OcctPointsGuard { ScPointListBuffer* value; ~OcctPointsGuard() { sc_occt_release_points(value); } };
+
+[[nodiscard]] std::size_t checkedVolumeVoxelCount(std::uint32_t width, std::uint32_t height, std::uint32_t depth) {
+    if (width == 0U || height == 0U || depth == 0U) {
+        throw std::invalid_argument("volume dimensions must be positive");
+    }
+    const auto planeSize = static_cast<std::uint64_t>(width) * height;
+    if (planeSize > std::numeric_limits<std::uint32_t>::max() / depth) {
+        throw std::length_error("volume voxel count exceeds 32-bit range");
+    }
+    return static_cast<std::size_t>(planeSize * depth);
+}
+
 struct ShapeGuard { std::uint32_t value; ~ShapeGuard() { if (value) sc_occt_release_shape(value); } };
+
+} // namespace
+
+struct AssetStoreAccess {
+    static AssetId addMesh3(AssetStore& assets, const double* xyz, std::uint64_t vertexCount,
+                            const std::uint32_t* indices, std::uint64_t triangleCount,
+                            std::uint32_t node) {
+        return assets.addMesh3(xyz, vertexCount, indices, triangleCount, node);
+    }
+};
+
+namespace {
 
 void publishManifoldMesh(AssetStore& assets, GeometryNode& current, ScMeshBuffer& buffer,
                          double offsetX = 0.0, double offsetY = 0.0, double offsetZ = 0.0) {
@@ -138,171 +170,585 @@ void publishManifoldMesh(AssetStore& assets, GeometryNode& current, ScMeshBuffer
             buffer.positions_xyz[i * 3 + 2] += offsetZ;
         }
     }
-    current.output = assets.addMesh3(buffer.positions_xyz, buffer.vertex_count,
-                                     buffer.triangle_indices, buffer.triangle_count, current.id);
+    current.output = AssetStoreAccess::addMesh3(
+        assets, buffer.positions_xyz, buffer.vertex_count,
+        buffer.triangle_indices, buffer.triangle_count, current.id);
 }
 
 void publishCgalMesh(AssetStore& assets, GeometryNode& current, ScMeshBuffer& buffer) {
     CgalBufferGuard guard{&buffer};
-    current.output = assets.addMesh3(buffer.positions_xyz, buffer.vertex_count,
-                                     buffer.triangle_indices, buffer.triangle_count, current.id);
+    current.output = AssetStoreAccess::addMesh3(
+        assets, buffer.positions_xyz, buffer.vertex_count,
+        buffer.triangle_indices, buffer.triangle_count, current.id);
+}
+
+std::uint8_t requireValidAxis3(Axis3 axis, const char* context) {
+    const auto raw = static_cast<std::uint8_t>(axis);
+    if (raw > 2U) {
+        throw std::invalid_argument(std::string(context) + ": axis must be Axis3::X, Axis3::Y, or Axis3::Z");
+    }
+    return raw;
+}
+
+void reorientZAxisBuffer(ScMeshBuffer& buffer, std::uint8_t axis) noexcept {
+    if (!buffer.positions_xyz) return;
+    if (axis == 0U) { // +Z -> +X via R_y(+90 deg): (x, y, z) -> (z, y, -x), det = +1
+        for (std::uint64_t i = 0; i < buffer.vertex_count; ++i) {
+            const double x = buffer.positions_xyz[i * 3 + 0];
+            const double z = buffer.positions_xyz[i * 3 + 2];
+            buffer.positions_xyz[i * 3 + 0] = z;
+            buffer.positions_xyz[i * 3 + 2] = -x;
+        }
+    } else if (axis == 1U) { // +Z -> +Y via R_x(-90 deg): (x, y, z) -> (x, z, -y), det = +1
+        for (std::uint64_t i = 0; i < buffer.vertex_count; ++i) {
+            const double y = buffer.positions_xyz[i * 3 + 1];
+            const double z = buffer.positions_xyz[i * 3 + 2];
+            buffer.positions_xyz[i * 3 + 1] = z;
+            buffer.positions_xyz[i * 3 + 2] = -y;
+        }
+    }
+}
+
+void reorientYNormalBuffer(ScMeshBuffer& buffer, std::uint8_t normalAxis) noexcept {
+    if (!buffer.positions_xyz) return;
+    if (normalAxis == 0U) { // +Y -> +X via R_z(-90 deg): (x, y, z) -> (y, -x, z), det = +1
+        for (std::uint64_t i = 0; i < buffer.vertex_count; ++i) {
+            const double x = buffer.positions_xyz[i * 3 + 0];
+            const double y = buffer.positions_xyz[i * 3 + 1];
+            buffer.positions_xyz[i * 3 + 0] = y;
+            buffer.positions_xyz[i * 3 + 1] = -x;
+        }
+    } else if (normalAxis == 2U) { // +Y -> +Z via R_x(+90 deg): (x, y, z) -> (x, -z, y), det = +1
+        for (std::uint64_t i = 0; i < buffer.vertex_count; ++i) {
+            const double y = buffer.positions_xyz[i * 3 + 1];
+            const double z = buffer.positions_xyz[i * 3 + 2];
+            buffer.positions_xyz[i * 3 + 1] = -z;
+            buffer.positions_xyz[i * 3 + 2] = y;
+        }
+    }
+}
+
+void orientStrutBuffer(ScMeshBuffer& buffer, Point3d start, Point3d end) noexcept {
+    if (!buffer.positions_xyz) return;
+    const double dx = end.x - start.x;
+    const double dy = end.y - start.y;
+    const double dz = end.z - start.z;
+    const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (len <= 1e-12) return;
+    const double dirX = dx / len, dirY = dy / len, dirZ = dz / len;
+    const double refX = (std::abs(dirY) < 0.99) ? 0.0 : 1.0;
+    const double refY = (std::abs(dirY) < 0.99) ? 1.0 : 0.0;
+    const double refZ = 0.0;
+    double ux = refY * dirZ - refZ * dirY;
+    double uy = refZ * dirX - refX * dirZ;
+    double uz = refX * dirY - refY * dirX;
+    const double uLen = std::sqrt(ux * ux + uy * uy + uz * uz);
+    if (uLen <= 1e-12) return;
+    ux /= uLen; uy /= uLen; uz /= uLen;
+    const double vx = dirY * uz - dirZ * uy;
+    const double vy = dirZ * ux - dirX * uz;
+    const double vz = dirX * uy - dirY * ux;
+    for (std::uint64_t i = 0; i < buffer.vertex_count; ++i) {
+        const double lx = buffer.positions_xyz[i * 3 + 0];
+        const double ly = buffer.positions_xyz[i * 3 + 1];
+        const double lz = buffer.positions_xyz[i * 3 + 2];
+        buffer.positions_xyz[i * 3 + 0] = start.x + ux * lx + vx * ly + dirX * lz;
+        buffer.positions_xyz[i * 3 + 1] = start.y + uy * lx + vy * ly + dirY * lz;
+        buffer.positions_xyz[i * 3 + 2] = start.z + uz * lx + vz * ly + dirZ * lz;
+    }
 }
 
 } // namespace
 
 // =========================================================================
-// AssetStore
+// AssetStore (Pimpl - keeps FlexVector/DynamicBuffer out of module BMI)
 // =========================================================================
 
-AssetStore::AssetStore() {
-    records_.push_back(AssetRecord{});
-    nodeSlots_.emplace_back();
-}
+struct AssetStore::Impl {
+    struct Mesh2dStorage {
+        Mesh2dRecord record{};
+        StuCanvas::utils::CowArc<StuCanvas::utils::DynamicBuffer<Point2d>> positions{};
+        StuCanvas::utils::CowArc<StuCanvas::utils::DynamicBuffer<std::uint32_t>> indices{};
+    };
+    struct Mesh3dStorage {
+        Mesh3dRecord record{};
+        StuCanvas::utils::CowArc<StuCanvas::utils::DynamicBuffer<double>> positions{};
+        StuCanvas::utils::CowArc<StuCanvas::utils::DynamicBuffer<std::uint32_t>> indices{};
+    };
+    struct Volume3dStorage {
+        Volume3dRecord record{};
+        StuCanvas::utils::DynamicBuffer<float> density{};
+        StuCanvas::utils::DynamicBuffer<float> temperature{};
+        StuCanvas::utils::DynamicBuffer<float> flame{};
+        std::shared_ptr<const void> sparseVdbGrid{};
+    };
+    struct PointCloud2dStorage {
+        PointCloud2dRecord record{};
+        StuCanvas::utils::DynamicBuffer<Point2d> points{};
+    };
+    struct PointCloud3dStorage {
+        PointCloud3dRecord record{};
+        StuCanvas::utils::DynamicBuffer<Point3d> points{};
+    };
+    struct LineSegments2dStorage {
+        LineSegments2dRecord record{};
+        StuCanvas::utils::DynamicBuffer<Segment2d> segments{};
+    };
+    struct Polyline3dStorage {
+        Polyline3dRecord record{};
+        StuCanvas::utils::DynamicBuffer<Point3d> points{};
+    };
 
-AssetStore::~AssetStore() {
-    for (const auto& slot : nodeSlots_) {
-        if (const auto* brep = slot.get<Brep3dRecord>(); brep != nullptr && brep->backendShape != 0) {
-            sc_occt_release_shape(brep->backendShape);
+    StuCanvas::utils::PinnedVector<AssetRecord, 1> records_;
+    StuCanvas::utils::PinnedVector<StuCanvas::utils::FlexVector<>, 1> nodeSlots_;
+
+    struct SvgXDocHash {
+        static std::uint64_t hashTransform(const stucanvas::svgx::SvgXTransform& t, std::uint64_t h) noexcept {
+            h = StuCanvas::utils::xxh3HashPod(t.sx, h);
+            h = StuCanvas::utils::xxh3HashPod(t.ky, h);
+            h = StuCanvas::utils::xxh3HashPod(t.kx, h);
+            h = StuCanvas::utils::xxh3HashPod(t.sy, h);
+            h = StuCanvas::utils::xxh3HashPod(t.tx, h);
+            return StuCanvas::utils::xxh3HashPod(t.ty, h);
+        }
+        static std::uint64_t hashColor(const stucanvas::svgx::SvgXColor& c, std::uint64_t h) noexcept {
+            static_assert(std::has_unique_object_representations_v<stucanvas::svgx::SvgXColor>);
+            return StuCanvas::utils::xxh3HashPod(c, h);
+        }
+        static std::uint64_t hashPaint(const stucanvas::svgx::SvgXPaint& p, std::uint64_t h) noexcept {
+            h = StuCanvas::utils::xxh3HashPod(p.kind, h);
+            h = hashColor(p.color, h);
+            h = StuCanvas::utils::xxh3HashPod(p.opacity, h);
+            if (!p.id.empty()) h = StuCanvas::utils::xxh3HashBytes(p.id.data(), p.id.size(), h);
+            h = StuCanvas::utils::xxh3HashPod(p.x1, h);
+            h = StuCanvas::utils::xxh3HashPod(p.y1, h);
+            h = StuCanvas::utils::xxh3HashPod(p.x2, h);
+            h = StuCanvas::utils::xxh3HashPod(p.y2, h);
+            h = StuCanvas::utils::xxh3HashPod(p.cx, h);
+            h = StuCanvas::utils::xxh3HashPod(p.cy, h);
+            h = StuCanvas::utils::xxh3HashPod(p.r, h);
+            h = StuCanvas::utils::xxh3HashPod(p.fx, h);
+            h = StuCanvas::utils::xxh3HashPod(p.fy, h);
+            h = StuCanvas::utils::xxh3HashPod(p.fr, h);
+            h = StuCanvas::utils::xxh3HashPod(p.spread, h);
+            h = hashTransform(p.transform, h);
+            h = StuCanvas::utils::xxh3HashPod(p.stops.size(), h);
+            for (const auto& s : p.stops) {
+                h = StuCanvas::utils::xxh3HashPod(s.offset, h);
+                h = hashColor(s.color, h);
+            }
+            return h;
+        }
+        static std::uint64_t hashRect(const stucanvas::svgx::SvgXRect& r, std::uint64_t h) noexcept {
+            h = StuCanvas::utils::xxh3HashPod(r.minX, h);
+            h = StuCanvas::utils::xxh3HashPod(r.minY, h);
+            h = StuCanvas::utils::xxh3HashPod(r.maxX, h);
+            return StuCanvas::utils::xxh3HashPod(r.maxY, h);
+        }
+        static std::uint64_t hashSkia(const stucanvas::svgx::SvgXSkiaAttrs& sk, std::uint64_t h) noexcept {
+            h = StuCanvas::utils::xxh3HashPod(sk.antiAlias, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.dither, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.saveLayer, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.zIndex, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.alpha, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.blendMode, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.blurSigmaX, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.blurSigmaY, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.blurTileMode, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.backdropBlurSigmaX, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.backdropBlurSigmaY, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.offsetDx, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.offsetDy, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.cornerRadius, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.lumaToAlpha, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.srgbToLinearGamma, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.linearToSrgbGamma, h);
+            h = StuCanvas::utils::xxh3HashPod(sk.dropShadow.enabled, h);
+            if (sk.dropShadow.enabled) {
+                h = StuCanvas::utils::xxh3HashPod(sk.dropShadow.shadowOnly, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.dropShadow.dx, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.dropShadow.dy, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.dropShadow.sigmaX, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.dropShadow.sigmaY, h);
+                h = hashColor(sk.dropShadow.color, h);
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.morphology.enabled, h);
+            if (sk.morphology.enabled) {
+                h = StuCanvas::utils::xxh3HashPod(sk.morphology.dilate, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.morphology.radiusX, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.morphology.radiusY, h);
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.magnifier.enabled, h);
+            if (sk.magnifier.enabled) {
+                h = hashRect(sk.magnifier.lensBounds, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.magnifier.zoomAmount, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.magnifier.inset, h);
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.convolveMatrix.enabled, h);
+            if (sk.convolveMatrix.enabled) {
+                h = StuCanvas::utils::xxh3HashPod(sk.convolveMatrix.kernelWidth, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.convolveMatrix.kernelHeight, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.convolveMatrix.gain, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.convolveMatrix.bias, h);
+                if (!sk.convolveMatrix.kernel.empty()) {
+                    h = StuCanvas::utils::xxh3HashBytes(
+                        sk.convolveMatrix.kernel.data(), sk.convolveMatrix.kernel.size() * sizeof(float), h);
+                }
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.maskBlur.enabled, h);
+            if (sk.maskBlur.enabled) {
+                h = StuCanvas::utils::xxh3HashPod(sk.maskBlur.style, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.maskBlur.sigma, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.maskBlur.respectCTM, h);
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.colorMatrix.has_value(), h);
+            if (sk.colorMatrix.has_value()) {
+                h = StuCanvas::utils::xxh3HashBytes(sk.colorMatrix->data(), sizeof(float) * 20U, h);
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.colorBlend.enabled, h);
+            if (sk.colorBlend.enabled) {
+                h = hashColor(sk.colorBlend.color, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.colorBlend.mode, h);
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.highContrast.enabled, h);
+            if (sk.highContrast.enabled) {
+                h = StuCanvas::utils::xxh3HashPod(sk.highContrast.grayscale, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.highContrast.invertStyle, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.highContrast.contrast, h);
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.lightingColorFilter.enabled, h);
+            if (sk.lightingColorFilter.enabled) {
+                h = hashColor(sk.lightingColorFilter.mul, h);
+                h = hashColor(sk.lightingColorFilter.add, h);
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.trimPath.enabled, h);
+            if (sk.trimPath.enabled) {
+                h = StuCanvas::utils::xxh3HashPod(sk.trimPath.startT, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.trimPath.stopT, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.trimPath.inverted, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.trimPath.strokeOnly, h);
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.discretePath.enabled, h);
+            if (sk.discretePath.enabled) {
+                h = StuCanvas::utils::xxh3HashPod(sk.discretePath.segLength, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.discretePath.deviation, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.discretePath.seedAssist, h);
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.customShader.index(), h);
+            if (const auto* sg = std::get_if<stucanvas::svgx::SvgXSweepGradient>(&sk.customShader)) {
+                h = StuCanvas::utils::xxh3HashPod(sg->enabled, h);
+                h = StuCanvas::utils::xxh3HashPod(sg->cx, h);
+                h = StuCanvas::utils::xxh3HashPod(sg->cy, h);
+                h = StuCanvas::utils::xxh3HashPod(sg->startAngle, h);
+                h = StuCanvas::utils::xxh3HashPod(sg->endAngle, h);
+                for (const auto& st : sg->stops) {
+                    h = StuCanvas::utils::xxh3HashPod(st.offset, h);
+                    h = hashColor(st.color, h);
+                }
+            } else if (const auto* pn = std::get_if<stucanvas::svgx::SvgXPerlinNoise>(&sk.customShader)) {
+                h = StuCanvas::utils::xxh3HashPod(pn->enabled, h);
+                h = StuCanvas::utils::xxh3HashPod(pn->fractal, h);
+                h = StuCanvas::utils::xxh3HashPod(pn->baseFreqX, h);
+                h = StuCanvas::utils::xxh3HashPod(pn->baseFreqY, h);
+                h = StuCanvas::utils::xxh3HashPod(pn->numOctaves, h);
+                h = StuCanvas::utils::xxh3HashPod(pn->seed, h);
+            } else if (const auto* sl = std::get_if<stucanvas::svgx::SvgXSkiaAttrs::SvgXSkSLShader>(&sk.customShader)) {
+                if (!sl->source.empty()) {
+                    h = StuCanvas::utils::xxh3HashBytes(sl->source.data(), sl->source.size(), h);
+                }
+                if (!sl->uniforms.empty()) {
+                    h = StuCanvas::utils::xxh3HashBytes(sl->uniforms.data(), sl->uniforms.size() * sizeof(float), h);
+                }
+            }
+            h = StuCanvas::utils::xxh3HashPod(sk.clipRRect.enabled, h);
+            if (sk.clipRRect.enabled) {
+                h = hashRect(sk.clipRRect.rect, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.clipRRect.rx, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.clipRRect.ry, h);
+                h = StuCanvas::utils::xxh3HashPod(sk.clipRRect.antiAlias, h);
+            }
+            return h;
+        }
+        static std::uint64_t hashNode(const stucanvas::svgx::SvgXNode& n, std::uint64_t h) noexcept {
+            if (!n.id.empty()) h = StuCanvas::utils::xxh3HashBytes(n.id.data(), n.id.size(), h);
+            h = StuCanvas::utils::xxh3HashPod(n.kind(), h);
+            h = hashTransform(n.absTransform, h);
+            h = hashSkia(n.skia, h);
+            if (const auto* g = n.tryGroup()) {
+                h = hashTransform(g->transform, h);
+                h = StuCanvas::utils::xxh3HashPod(g->opacity, h);
+                h = StuCanvas::utils::xxh3HashPod(g->blendMode, h);
+                h = StuCanvas::utils::xxh3HashPod(g->isolate, h);
+                h = StuCanvas::utils::xxh3HashPod(g->shouldIsolate, h);
+                h = StuCanvas::utils::xxh3HashPod(g->clipPath.present, h);
+                h = StuCanvas::utils::xxh3HashPod(g->mask.present, h);
+                h = StuCanvas::utils::xxh3HashPod(g->filters.size(), h);
+                h = StuCanvas::utils::xxh3HashPod(g->children.size(), h);
+                for (const auto& c : g->children) h = hashNode(c, h);
+            } else if (const auto* p = n.tryPath()) {
+                h = StuCanvas::utils::xxh3HashPod(p->visible, h);
+                h = StuCanvas::utils::xxh3HashPod(p->paintOrder, h);
+                h = StuCanvas::utils::xxh3HashPod(p->fill.present, h);
+                if (p->fill.present) {
+                    h = StuCanvas::utils::xxh3HashPod(p->fill.opacity, h);
+                    h = StuCanvas::utils::xxh3HashPod(p->fill.rule, h);
+                    h = hashPaint(p->fill.paint, h);
+                }
+                h = StuCanvas::utils::xxh3HashPod(p->stroke.present, h);
+                if (p->stroke.present) {
+                    h = StuCanvas::utils::xxh3HashPod(p->stroke.opacity, h);
+                    h = StuCanvas::utils::xxh3HashPod(p->stroke.width, h);
+                    h = StuCanvas::utils::xxh3HashPod(p->stroke.miterLimit, h);
+                    h = StuCanvas::utils::xxh3HashPod(p->stroke.lineCap, h);
+                    h = StuCanvas::utils::xxh3HashPod(p->stroke.lineJoin, h);
+                    h = StuCanvas::utils::xxh3HashPod(p->stroke.dashOffset, h);
+                    if (!p->stroke.dasharray.empty()) {
+                        h = StuCanvas::utils::xxh3HashBytes(
+                            p->stroke.dasharray.data(), p->stroke.dasharray.size() * sizeof(double), h);
+                    }
+                    h = hashPaint(p->stroke.paint, h);
+                }
+                h = StuCanvas::utils::xxh3HashPod(p->segments.size(), h);
+                for (const auto& seg : p->segments) {
+                    h = StuCanvas::utils::xxh3HashPod(seg.verb, h);
+                    h = StuCanvas::utils::xxh3HashPod(seg.x0, h);
+                    h = StuCanvas::utils::xxh3HashPod(seg.y0, h);
+                    h = StuCanvas::utils::xxh3HashPod(seg.x1, h);
+                    h = StuCanvas::utils::xxh3HashPod(seg.y1, h);
+                    h = StuCanvas::utils::xxh3HashPod(seg.x2, h);
+                    h = StuCanvas::utils::xxh3HashPod(seg.y2, h);
+                    h = StuCanvas::utils::xxh3HashPod(seg.weight, h);
+                }
+            } else if (const auto* im = n.tryImage()) {
+                h = StuCanvas::utils::xxh3HashPod(im->width, h);
+                h = StuCanvas::utils::xxh3HashPod(im->height, h);
+                if (!im->bytes.empty()) {
+                    h = StuCanvas::utils::xxh3HashBytes(im->bytes.data(), im->bytes.size(), h);
+                }
+            } else if (const auto* tx = n.tryText()) {
+                h = StuCanvas::utils::xxh3HashPod(tx->flattened.children.size(), h);
+                for (const auto& c : tx->flattened.children) h = hashNode(c, h);
+            }
+            return h;
+        }
+        std::uint64_t operator()(const stucanvas::svgx::SvgXDocument& doc) const noexcept {
+            std::uint64_t h = StuCanvas::utils::xxh3HashPod(doc.width, 0x517CC1B727220A95ULL);
+            h = StuCanvas::utils::xxh3HashPod(doc.height, h);
+            return hashNode(doc.root, h);
+        }
+    };
+
+    StuCanvas::utils::ContentMergePool<
+        stucanvas::svgx::SvgXDocument,
+        SvgXDocHash,
+        std::equal_to<stucanvas::svgx::SvgXDocument>> svgxPool;
+
+    Impl() {
+        records_.push_back(AssetRecord{});
+        nodeSlots_.emplace_back();
+    }
+
+    ~Impl() {
+        for (const auto& slot : nodeSlots_) {
+            if (const auto* brep = slot.get<Brep3dRecord>(); brep != nullptr && brep->backendShape != 0) {
+                sc_occt_release_shape(brep->backendShape);
+            }
         }
     }
-}
+
+    static std::uint32_t checkedSize(std::size_t value) {
+        if (value > UINT32_MAX) throw std::length_error("asset pool exceeds 32-bit index range");
+        return static_cast<std::uint32_t>(value);
+    }
+
+    void ensureNodeSlot(std::uint32_t node) {
+        if (node == 0) {
+            throw std::out_of_range("AssetStore: node id 0 is reserved");
+        }
+        if (node >= records_.size()) {
+            records_.resize(static_cast<std::size_t>(node) + 1U);
+            nodeSlots_.resize(static_cast<std::size_t>(node) + 1U);
+        }
+    }
+
+    AssetId setRecord(AssetKind kind, Representation representation, std::uint32_t node) {
+        records_[node] = AssetRecord{kind, representation, node, node, 0};
+        return AssetId{node};
+    }
+
+    void validate(AssetId id) const {
+        if (id.slot == 0 || id.slot >= records_.size() || records_[id.slot].kind == AssetKind::Empty)
+            throw std::out_of_range("invalid stateless node asset handle");
+    }
+
+    template <class T>
+    const T& payload(AssetId id, AssetKind expected) const {
+        validate(id);
+        const auto& asset = records_[id.slot];
+        if (asset.kind != expected || id.slot >= nodeSlots_.size())
+            throw std::invalid_argument("asset representation mismatch");
+        const T* ptr = nodeSlots_[id.slot].get<T>();
+        if (ptr == nullptr) {
+            throw std::invalid_argument("asset representation missing in node FlexVector");
+        }
+        return *ptr;
+    }
+};
+
+AssetStore::AssetStore() : impl_(std::make_unique<Impl>()) {}
+AssetStore::~AssetStore() = default;
 
 void AssetStore::reserve(std::size_t assetCount) {
-    records_.reserve(assetCount + 1);
-    nodeSlots_.reserve(assetCount + 1);
+    impl_->records_.reserve(assetCount + 1);
+    impl_->nodeSlots_.reserve(assetCount + 1);
 }
 
-void AssetStore::ensureNodeSlot(std::uint32_t node) {
-    if (node == 0) {
-        throw std::out_of_range("AssetStore: node id 0 is reserved");
-    }
-    if (node >= records_.size()) {
-        records_.resize(static_cast<std::size_t>(node) + 1U);
-        nodeSlots_.resize(static_cast<std::size_t>(node) + 1U);
-    }
+std::size_t AssetStore::size() const noexcept {
+    return impl_->records_.size() - 1;
 }
 
 AssetId AssetStore::addPoint2(Point2d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Point2d>(value);
-    return setRecord(AssetKind::Point2d, Representation::Analytic2d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Point2d>(value);
+    return impl_->setRecord(AssetKind::Point2d, Representation::Analytic2d, node);
 }
 AssetId AssetStore::addCircle2(Circle2d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Circle2d>(value);
-    return setRecord(AssetKind::Circle2d, Representation::Analytic2d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Circle2d>(value);
+    return impl_->setRecord(AssetKind::Circle2d, Representation::Analytic2d, node);
 }
 AssetId AssetStore::addRectangle2(Rectangle2d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Rectangle2d>(value);
-    return setRecord(AssetKind::Rectangle2d, Representation::Analytic2d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Rectangle2d>(value);
+    return impl_->setRecord(AssetKind::Rectangle2d, Representation::Analytic2d, node);
 }
 AssetId AssetStore::addPoint3(Point3d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Point3d>(value);
-    return setRecord(AssetKind::Point3d, Representation::Analytic3d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Point3d>(value);
+    return impl_->setRecord(AssetKind::Point3d, Representation::Analytic3d, node);
 }
 AssetId AssetStore::addSegment2(Segment2d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Segment2d>(value);
-    return setRecord(AssetKind::Segment2d, Representation::Analytic2d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Segment2d>(value);
+    return impl_->setRecord(AssetKind::Segment2d, Representation::Analytic2d, node);
 }
 AssetId AssetStore::addSegment3(Segment3d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Segment3d>(value);
-    return setRecord(AssetKind::Segment3d, Representation::Analytic3d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Segment3d>(value);
+    return impl_->setRecord(AssetKind::Segment3d, Representation::Analytic3d, node);
 }
 AssetId AssetStore::addTriangle2(Triangle2d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Triangle2d>(value);
-    return setRecord(AssetKind::Triangle2d, Representation::Analytic2d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Triangle2d>(value);
+    return impl_->setRecord(AssetKind::Triangle2d, Representation::Analytic2d, node);
 }
 AssetId AssetStore::addTriangle3(Triangle3d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Triangle3d>(value);
-    return setRecord(AssetKind::Triangle3d, Representation::Analytic3d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Triangle3d>(value);
+    return impl_->setRecord(AssetKind::Triangle3d, Representation::Analytic3d, node);
 }
 AssetId AssetStore::addMesh2Triangle(Triangle2d value, std::uint32_t node) {
-    const auto positionOffset = checkedSize(positions2_.size());
-    const auto indexOffset = checkedSize(indices2_.size());
-    positions2_.insert(positions2_.end(), {value.a, value.b, value.c});
-    indices2_.insert(indices2_.end(), {0, 1, 2});
-    const Mesh2dRecord mesh{positionOffset, 3, indexOffset, 1};
-    const auto idx = checkedSize(meshes2_.size());
-    meshes2_.push_back(mesh);
-    ensureNodeSlot(node);
-    records_[node] = AssetRecord{AssetKind::Mesh2d, Representation::Discrete2d, idx, node, 0};
-    return AssetId{node};
+    const Point2d pts[3] = {value.a, value.b, value.c};
+    const std::uint32_t idx[3] = {0, 1, 2};
+    return addMesh2(pts, 3, idx, 1, node);
+}
+AssetId AssetStore::addMesh2(const Point2d* positions, std::uint64_t vertexCount,
+                             const std::uint32_t* indices, std::uint64_t triangleCount,
+                             std::uint32_t node) {
+    impl_->ensureNodeSlot(node);
+    auto* storage = impl_->nodeSlots_[node].get<Impl::Mesh2dStorage>();
+    if (storage == nullptr) {
+        impl_->nodeSlots_[node].set<Impl::Mesh2dStorage>(Impl::Mesh2dStorage{});
+        storage = impl_->nodeSlots_[node].get<Impl::Mesh2dStorage>();
+    }
+    auto& posBuf = storage->positions.write();
+    auto& idxBuf = storage->indices.write();
+    posBuf.clear();
+    idxBuf.clear();
+    if (positions && vertexCount > 0) {
+        posBuf.assign(positions, positions + vertexCount);
+    }
+    if (indices && triangleCount > 0) {
+        idxBuf.assign(indices, indices + triangleCount * 3U);
+    }
+    storage->record = Mesh2dRecord{
+        0,
+        Impl::checkedSize(vertexCount),
+        0,
+        Impl::checkedSize(triangleCount),
+        node,
+    };
+    return impl_->setRecord(AssetKind::Mesh2d, Representation::Discrete2d, node);
 }
 AssetId AssetStore::addScalar(double value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<double>(value);
-    return setRecord(AssetKind::Scalar, Representation::Analytic2d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<double>(value);
+    return impl_->setRecord(AssetKind::Scalar, Representation::Analytic2d, node);
 }
 AssetId AssetStore::addLine2(Line2d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Line2d>(value);
-    return setRecord(AssetKind::Line2d, Representation::Analytic2d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Line2d>(value);
+    return impl_->setRecord(AssetKind::Line2d, Representation::Analytic2d, node);
 }
 AssetId AssetStore::addRay2(Ray2d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Ray2d>(value);
-    return setRecord(AssetKind::Ray2d, Representation::Analytic2d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Ray2d>(value);
+    return impl_->setRecord(AssetKind::Ray2d, Representation::Analytic2d, node);
 }
 AssetId AssetStore::addArc2(Arc2d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Arc2d>(value);
-    return setRecord(AssetKind::Arc2d, Representation::Analytic2d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Arc2d>(value);
+    return impl_->setRecord(AssetKind::Arc2d, Representation::Analytic2d, node);
 }
 AssetId AssetStore::addLine3(Line3d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Line3d>(value);
-    return setRecord(AssetKind::Line3d, Representation::Analytic3d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Line3d>(value);
+    return impl_->setRecord(AssetKind::Line3d, Representation::Analytic3d, node);
 }
 AssetId AssetStore::addRay3(Ray3d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Ray3d>(value);
-    return setRecord(AssetKind::Ray3d, Representation::Analytic3d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Ray3d>(value);
+    return impl_->setRecord(AssetKind::Ray3d, Representation::Analytic3d, node);
 }
 AssetId AssetStore::addCircle3(Circle3d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Circle3d>(value);
-    return setRecord(AssetKind::Circle3d, Representation::Analytic3d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Circle3d>(value);
+    return impl_->setRecord(AssetKind::Circle3d, Representation::Analytic3d, node);
 }
 AssetId AssetStore::addArc3(Arc3d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Arc3d>(value);
-    return setRecord(AssetKind::Arc3d, Representation::Analytic3d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Arc3d>(value);
+    return impl_->setRecord(AssetKind::Arc3d, Representation::Analytic3d, node);
 }
 AssetId AssetStore::addPlane3(Plane3d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Plane3d>(value);
-    return setRecord(AssetKind::Plane3d, Representation::Analytic3d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Plane3d>(value);
+    return impl_->setRecord(AssetKind::Plane3d, Representation::Analytic3d, node);
 }
 AssetId AssetStore::addPatch3(Patch3d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<Patch3d>(value);
-    return setRecord(AssetKind::Patch3d, Representation::Analytic3d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<Patch3d>(value);
+    return impl_->setRecord(AssetKind::Patch3d, Representation::Analytic3d, node);
 }
 AssetId AssetStore::addBrep3(std::uint32_t backendShape, std::uint32_t node, double tolerance) {
-    ensureNodeSlot(node);
-    if (auto* existing = nodeSlots_[node].get<Brep3dRecord>(); existing != nullptr) {
+    impl_->ensureNodeSlot(node);
+    if (auto* existing = impl_->nodeSlots_[node].get<Brep3dRecord>(); existing != nullptr) {
         if (existing->backendShape != 0 && existing->backendShape != backendShape) {
             sc_occt_release_shape(existing->backendShape);
         }
     }
-    nodeSlots_[node].set<Brep3dRecord>(Brep3dRecord{backendShape, tolerance});
-    return setRecord(AssetKind::Brep3d, Representation::Brep, node);
+    impl_->nodeSlots_[node].set<Brep3dRecord>(Brep3dRecord{backendShape, tolerance});
+    return impl_->setRecord(AssetKind::Brep3d, Representation::Brep, node);
 }
 AssetId AssetStore::addValidation3(MeshValidation3d value, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<MeshValidation3d>(value);
-    return setRecord(AssetKind::MeshValidation3d, Representation::Discrete3d, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<MeshValidation3d>(value);
+    return impl_->setRecord(AssetKind::MeshValidation3d, Representation::Discrete3d, node);
 }
 AssetId AssetStore::addMetrics3(GeometryMetrics3d value, Representation rep, std::uint32_t node) {
-    ensureNodeSlot(node);
-    nodeSlots_[node].set<GeometryMetrics3d>(value);
-    return setRecord(AssetKind::GeometryMetrics3d, rep, node);
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<GeometryMetrics3d>(value);
+    return impl_->setRecord(AssetKind::GeometryMetrics3d, rep, node);
 }
 AssetId AssetStore::addMesh3(const double* xyz, std::uint64_t vertexCount,
                              const std::uint32_t* indices, std::uint64_t triangleCount,
@@ -314,19 +760,21 @@ AssetId AssetStore::addMesh3(const double* xyz, std::uint64_t vertexCount,
     for (std::uint64_t i = 0; i < triangleCount * 3; ++i)
         if (indices[i] >= vertexCount) throw std::out_of_range("mesh index out of range");
 
-    ensureNodeSlot(node);
-    auto* storage = nodeSlots_[node].get<Mesh3dStorage>();
+    impl_->ensureNodeSlot(node);
+    auto* storage = impl_->nodeSlots_[node].get<Impl::Mesh3dStorage>();
     if (storage == nullptr) {
-        nodeSlots_[node].set<Mesh3dStorage>(Mesh3dStorage{});
-        storage = nodeSlots_[node].get<Mesh3dStorage>();
+        impl_->nodeSlots_[node].set<Impl::Mesh3dStorage>(Impl::Mesh3dStorage{});
+        storage = impl_->nodeSlots_[node].get<Impl::Mesh3dStorage>();
     }
-    storage->positions.clear();
-    storage->indices.clear();
+    auto& posBuf = storage->positions.write();
+    auto& idxBuf = storage->indices.write();
+    posBuf.clear();
+    idxBuf.clear();
     if (vertexCount != 0) {
-        storage->positions.assign(xyz, xyz + vertexCount * 3U);
+        posBuf.assign(xyz, xyz + vertexCount * 3U);
     }
     if (triangleCount != 0) {
-        storage->indices.assign(indices, indices + triangleCount * 3U);
+        idxBuf.assign(indices, indices + triangleCount * 3U);
     }
     storage->record = Mesh3dRecord{
         0U,
@@ -334,29 +782,23 @@ AssetId AssetStore::addMesh3(const double* xyz, std::uint64_t vertexCount,
         0U,
         static_cast<std::uint32_t>(triangleCount),
         node};
-    return setRecord(AssetKind::Mesh3d, Representation::Discrete3d, node);
+    return impl_->setRecord(AssetKind::Mesh3d, Representation::Discrete3d, node);
 }
 AssetId AssetStore::addVolume3(std::uint32_t width, std::uint32_t height, std::uint32_t depth,
                                Point3d boundsMin, Point3d boundsMax, double voxelSize,
                                VolumeFieldKind fieldKind,
                                const float* density, const float* temperature, const float* flame,
                                std::uint32_t node) {
-    if (width == 0 || height == 0 || depth == 0) {
-        throw std::invalid_argument("volume3 dimensions must be positive");
-    }
-    const std::size_t voxelCountSz = static_cast<std::size_t>(width) * height * depth;
-    if (voxelCountSz > UINT32_MAX) {
-        throw std::length_error("volume3 voxel count exceeds 32-bit range");
-    }
+    const std::size_t voxelCountSz = checkedVolumeVoxelCount(width, height, depth);
     if (density == nullptr) {
         throw std::invalid_argument("volume3 density buffer must not be null");
     }
 
-    ensureNodeSlot(node);
-    auto* storage = nodeSlots_[node].get<Volume3dStorage>();
+    impl_->ensureNodeSlot(node);
+    auto* storage = impl_->nodeSlots_[node].get<Impl::Volume3dStorage>();
     if (storage == nullptr) {
-        nodeSlots_[node].set<Volume3dStorage>(Volume3dStorage{});
-        storage = nodeSlots_[node].get<Volume3dStorage>();
+        impl_->nodeSlots_[node].set<Impl::Volume3dStorage>(Impl::Volume3dStorage{});
+        storage = impl_->nodeSlots_[node].get<Impl::Volume3dStorage>();
     }
     storage->density.assign(density, density + voxelCountSz);
 
@@ -374,24 +816,23 @@ AssetId AssetStore::addVolume3(std::uint32_t width, std::uint32_t height, std::u
         storage->flame.clear();
     }
 
-    auto fnvMix = [](std::uint64_t h, const void* data, std::size_t bytes) noexcept {
-        const auto* p = static_cast<const std::uint8_t*>(data);
-        for (std::size_t i = 0; i < bytes; ++i) {
-            h ^= p[i];
-            h *= 1099511628211ULL;
-        }
-        return h;
-    };
-    std::uint64_t hash = 14695981039346656037ULL;
-    hash = fnvMix(hash, &width, sizeof(width));
-    hash = fnvMix(hash, &height, sizeof(height));
-    hash = fnvMix(hash, &depth, sizeof(depth));
-    hash = fnvMix(hash, &boundsMin, sizeof(boundsMin));
-    hash = fnvMix(hash, &boundsMax, sizeof(boundsMax));
-    hash = fnvMix(hash, &fieldKind, sizeof(fieldKind));
-    hash = fnvMix(hash, density, voxelCountSz * sizeof(float));
-    if (hasTemp) hash = fnvMix(hash, temperature, voxelCountSz * sizeof(float));
-    if (hasFlm) hash = fnvMix(hash, flame, voxelCountSz * sizeof(float));
+    std::uint64_t hash = 0x9E3779B97F4A7C15ULL;
+    hash = StuCanvas::utils::xxh3HashPod(width, hash);
+    hash = StuCanvas::utils::xxh3HashPod(height, hash);
+    hash = StuCanvas::utils::xxh3HashPod(depth, hash);
+    hash = StuCanvas::utils::xxh3HashPod(boundsMin.x, hash);
+    hash = StuCanvas::utils::xxh3HashPod(boundsMin.y, hash);
+    hash = StuCanvas::utils::xxh3HashPod(boundsMin.z, hash);
+    hash = StuCanvas::utils::xxh3HashPod(boundsMax.x, hash);
+    hash = StuCanvas::utils::xxh3HashPod(boundsMax.y, hash);
+    hash = StuCanvas::utils::xxh3HashPod(boundsMax.z, hash);
+    hash = StuCanvas::utils::xxh3HashPod(voxelSize, hash);
+    hash = StuCanvas::utils::xxh3HashPod(fieldKind, hash);
+    hash = StuCanvas::utils::xxh3HashPod(hasTemp, hash);
+    hash = StuCanvas::utils::xxh3HashPod(hasFlm, hash);
+    hash = StuCanvas::utils::xxh3HashBytes(density, voxelCountSz * sizeof(float), hash);
+    if (hasTemp) hash = StuCanvas::utils::xxh3HashBytes(temperature, voxelCountSz * sizeof(float), hash);
+    if (hasFlm) hash = StuCanvas::utils::xxh3HashBytes(flame, voxelCountSz * sizeof(float), hash);
 
     storage->record = Volume3dRecord{
         width, height, depth,
@@ -401,191 +842,206 @@ AssetId AssetStore::addVolume3(std::uint32_t width, std::uint32_t height, std::u
         static_cast<std::uint32_t>(voxelCountSz),
         node,
         hasTemp, hasFlm, hash};
-    return setRecord(AssetKind::Volume3d, Representation::Volume, node);
+    return impl_->setRecord(AssetKind::Volume3d, Representation::Volume, node);
 }
 AssetId AssetStore::addPointCloud2(const Point2d* points, std::uint64_t count, std::uint32_t node) {
     if (count > UINT32_MAX) throw std::length_error("point cloud exceeds 32-bit range");
     if (count != 0 && points == nullptr) throw std::invalid_argument("null point cloud buffer");
-    ensureNodeSlot(node);
-    auto* storage = nodeSlots_[node].get<PointCloud2dStorage>();
+    impl_->ensureNodeSlot(node);
+    auto* storage = impl_->nodeSlots_[node].get<Impl::PointCloud2dStorage>();
     if (storage == nullptr) {
-        nodeSlots_[node].set<PointCloud2dStorage>(PointCloud2dStorage{});
-        storage = nodeSlots_[node].get<PointCloud2dStorage>();
+        impl_->nodeSlots_[node].set<Impl::PointCloud2dStorage>(Impl::PointCloud2dStorage{});
+        storage = impl_->nodeSlots_[node].get<Impl::PointCloud2dStorage>();
     }
     if (count != 0) storage->points.assign(points, points + count);
     else storage->points.clear();
     storage->record = PointCloud2dRecord{0U, static_cast<std::uint32_t>(count), node};
-    return setRecord(AssetKind::PointCloud2d, Representation::Discrete2d, node);
+    return impl_->setRecord(AssetKind::PointCloud2d, Representation::Discrete2d, node);
 }
 AssetId AssetStore::addPointCloud3(const Point3d* points, std::uint64_t count, std::uint32_t node) {
     if (count > UINT32_MAX) throw std::length_error("point cloud exceeds 32-bit range");
     if (count != 0 && points == nullptr) throw std::invalid_argument("null point cloud buffer");
-    ensureNodeSlot(node);
-    auto* storage = nodeSlots_[node].get<PointCloud3dStorage>();
+    impl_->ensureNodeSlot(node);
+    auto* storage = impl_->nodeSlots_[node].get<Impl::PointCloud3dStorage>();
     if (storage == nullptr) {
-        nodeSlots_[node].set<PointCloud3dStorage>(PointCloud3dStorage{});
-        storage = nodeSlots_[node].get<PointCloud3dStorage>();
+        impl_->nodeSlots_[node].set<Impl::PointCloud3dStorage>(Impl::PointCloud3dStorage{});
+        storage = impl_->nodeSlots_[node].get<Impl::PointCloud3dStorage>();
     }
     if (count != 0) storage->points.assign(points, points + count);
     else storage->points.clear();
     storage->record = PointCloud3dRecord{0U, static_cast<std::uint32_t>(count), node};
-    return setRecord(AssetKind::PointCloud3d, Representation::Discrete3d, node);
+    return impl_->setRecord(AssetKind::PointCloud3d, Representation::Discrete3d, node);
 }
 AssetId AssetStore::addLineSegments2(const Segment2d* segments, std::uint64_t count, std::uint32_t node) {
     if (count > UINT32_MAX) throw std::length_error("lineSegments2 exceeds 32-bit range");
     if (count != 0 && segments == nullptr) throw std::invalid_argument("null lineSegments2 buffer");
-    ensureNodeSlot(node);
-    auto* storage = nodeSlots_[node].get<LineSegments2dStorage>();
+    impl_->ensureNodeSlot(node);
+    auto* storage = impl_->nodeSlots_[node].get<Impl::LineSegments2dStorage>();
     if (storage == nullptr) {
-        nodeSlots_[node].set<LineSegments2dStorage>(LineSegments2dStorage{});
-        storage = nodeSlots_[node].get<LineSegments2dStorage>();
+        impl_->nodeSlots_[node].set<Impl::LineSegments2dStorage>(Impl::LineSegments2dStorage{});
+        storage = impl_->nodeSlots_[node].get<Impl::LineSegments2dStorage>();
     }
     if (count != 0) storage->segments.assign(segments, segments + count);
     else storage->segments.clear();
     storage->record = LineSegments2dRecord{0U, static_cast<std::uint32_t>(count), node};
-    return setRecord(AssetKind::LineSegments2d, Representation::Discrete2d, node);
+    return impl_->setRecord(AssetKind::LineSegments2d, Representation::Discrete2d, node);
 }
 AssetId AssetStore::addPolyline3(const Point3d* points, std::uint64_t count, std::uint32_t node) {
     if (count > UINT32_MAX) throw std::length_error("polyline3 exceeds 32-bit range");
     if (count != 0 && points == nullptr) throw std::invalid_argument("null polyline3 buffer");
-    ensureNodeSlot(node);
-    auto* storage = nodeSlots_[node].get<Polyline3dStorage>();
+    impl_->ensureNodeSlot(node);
+    auto* storage = impl_->nodeSlots_[node].get<Impl::Polyline3dStorage>();
     if (storage == nullptr) {
-        nodeSlots_[node].set<Polyline3dStorage>(Polyline3dStorage{});
-        storage = nodeSlots_[node].get<Polyline3dStorage>();
+        impl_->nodeSlots_[node].set<Impl::Polyline3dStorage>(Impl::Polyline3dStorage{});
+        storage = impl_->nodeSlots_[node].get<Impl::Polyline3dStorage>();
     }
     if (count != 0) storage->points.assign(points, points + count);
     else storage->points.clear();
     storage->record = Polyline3dRecord{0U, static_cast<std::uint32_t>(count), node};
-    return setRecord(AssetKind::Polyline3d, Representation::Discrete3d, node);
+    return impl_->setRecord(AssetKind::Polyline3d, Representation::Discrete3d, node);
+}
+AssetId AssetStore::addSvgX(stucanvas::svgx::SvgXDocument doc, std::uint32_t node) {
+    impl_->ensureNodeSlot(node);
+    impl_->nodeSlots_[node].set<StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument>>(
+        impl_->svgxPool.intern(std::move(doc)));
+    return impl_->setRecord(AssetKind::SvgX2d, Representation::Discrete2d, node);
+}
+AssetId AssetStore::addSvgX(StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument> doc, std::uint32_t node) {
+    impl_->ensureNodeSlot(node);
+    if (doc.valid() && doc.contentHash() == 0ULL) {
+        doc = impl_->svgxPool.intern(doc.read());
+    }
+    impl_->nodeSlots_[node].set<StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument>>(std::move(doc));
+    return impl_->setRecord(AssetKind::SvgX2d, Representation::Discrete2d, node);
 }
 
 const AssetRecord& AssetStore::record(AssetId id) const {
-    validate(id);
-    return records_[id.slot];
+    impl_->validate(id);
+    return impl_->records_[id.slot];
 }
-double AssetStore::scalar(AssetId id) const { return payload<double>(id, AssetKind::Scalar); }
-const Point2d& AssetStore::point2(AssetId id) const { return payload<Point2d>(id, AssetKind::Point2d); }
-const Circle2d& AssetStore::circle2(AssetId id) const { return payload<Circle2d>(id, AssetKind::Circle2d); }
-const Rectangle2d& AssetStore::rectangle2(AssetId id) const { return payload<Rectangle2d>(id, AssetKind::Rectangle2d); }
-const Line2d& AssetStore::line2(AssetId id) const { return payload<Line2d>(id, AssetKind::Line2d); }
-const Ray2d& AssetStore::ray2(AssetId id) const { return payload<Ray2d>(id, AssetKind::Ray2d); }
-const Arc2d& AssetStore::arc2(AssetId id) const { return payload<Arc2d>(id, AssetKind::Arc2d); }
-const Point3d& AssetStore::point3(AssetId id) const { return payload<Point3d>(id, AssetKind::Point3d); }
-const Line3d& AssetStore::line3(AssetId id) const { return payload<Line3d>(id, AssetKind::Line3d); }
-const Ray3d& AssetStore::ray3(AssetId id) const { return payload<Ray3d>(id, AssetKind::Ray3d); }
-const Circle3d& AssetStore::circle3(AssetId id) const { return payload<Circle3d>(id, AssetKind::Circle3d); }
-const Arc3d& AssetStore::arc3(AssetId id) const { return payload<Arc3d>(id, AssetKind::Arc3d); }
-const Plane3d& AssetStore::plane3(AssetId id) const { return payload<Plane3d>(id, AssetKind::Plane3d); }
-const Patch3d& AssetStore::patch3(AssetId id) const { return payload<Patch3d>(id, AssetKind::Patch3d); }
-const Segment2d& AssetStore::segment2(AssetId id) const { return payload<Segment2d>(id, AssetKind::Segment2d); }
-const Segment3d& AssetStore::segment3(AssetId id) const { return payload<Segment3d>(id, AssetKind::Segment3d); }
-const Triangle2d& AssetStore::triangle2(AssetId id) const { return payload<Triangle2d>(id, AssetKind::Triangle2d); }
-const Triangle3d& AssetStore::triangle3(AssetId id) const { return payload<Triangle3d>(id, AssetKind::Triangle3d); }
-const Mesh3dRecord& AssetStore::mesh3(AssetId id) const { return payload<Mesh3dStorage>(id, AssetKind::Mesh3d).record; }
+double AssetStore::scalar(AssetId id) const { return impl_->payload<double>(id, AssetKind::Scalar); }
+const Point2d& AssetStore::point2(AssetId id) const { return impl_->payload<Point2d>(id, AssetKind::Point2d); }
+const Circle2d& AssetStore::circle2(AssetId id) const { return impl_->payload<Circle2d>(id, AssetKind::Circle2d); }
+const Rectangle2d& AssetStore::rectangle2(AssetId id) const { return impl_->payload<Rectangle2d>(id, AssetKind::Rectangle2d); }
+const Line2d& AssetStore::line2(AssetId id) const { return impl_->payload<Line2d>(id, AssetKind::Line2d); }
+const Ray2d& AssetStore::ray2(AssetId id) const { return impl_->payload<Ray2d>(id, AssetKind::Ray2d); }
+const Arc2d& AssetStore::arc2(AssetId id) const { return impl_->payload<Arc2d>(id, AssetKind::Arc2d); }
+const Point3d& AssetStore::point3(AssetId id) const { return impl_->payload<Point3d>(id, AssetKind::Point3d); }
+const Line3d& AssetStore::line3(AssetId id) const { return impl_->payload<Line3d>(id, AssetKind::Line3d); }
+const Ray3d& AssetStore::ray3(AssetId id) const { return impl_->payload<Ray3d>(id, AssetKind::Ray3d); }
+const Circle3d& AssetStore::circle3(AssetId id) const { return impl_->payload<Circle3d>(id, AssetKind::Circle3d); }
+const Arc3d& AssetStore::arc3(AssetId id) const { return impl_->payload<Arc3d>(id, AssetKind::Arc3d); }
+const Plane3d& AssetStore::plane3(AssetId id) const { return impl_->payload<Plane3d>(id, AssetKind::Plane3d); }
+const Patch3d& AssetStore::patch3(AssetId id) const { return impl_->payload<Patch3d>(id, AssetKind::Patch3d); }
+const Segment2d& AssetStore::segment2(AssetId id) const { return impl_->payload<Segment2d>(id, AssetKind::Segment2d); }
+const Segment3d& AssetStore::segment3(AssetId id) const { return impl_->payload<Segment3d>(id, AssetKind::Segment3d); }
+const Triangle2d& AssetStore::triangle2(AssetId id) const { return impl_->payload<Triangle2d>(id, AssetKind::Triangle2d); }
+const Triangle3d& AssetStore::triangle3(AssetId id) const { return impl_->payload<Triangle3d>(id, AssetKind::Triangle3d); }
+const Mesh3dRecord& AssetStore::mesh3(AssetId id) const { return impl_->payload<Impl::Mesh3dStorage>(id, AssetKind::Mesh3d).record; }
+const Mesh2dRecord& AssetStore::mesh2(AssetId id) const {
+    return impl_->payload<Impl::Mesh2dStorage>(id, AssetKind::Mesh2d).record;
+}
+const Point2d* AssetStore::mesh2Positions(const Mesh2dRecord& mesh) const noexcept {
+    if (mesh.positionCount == 0 || mesh.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[mesh.ownerNode].get<Impl::Mesh2dStorage>();
+    return (st && st->positions.valid()) ? st->positions.read().data() : nullptr;
+}
+const std::uint32_t* AssetStore::mesh2Indices(const Mesh2dRecord& mesh) const noexcept {
+    if (mesh.triangleCount == 0 || mesh.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[mesh.ownerNode].get<Impl::Mesh2dStorage>();
+    return (st && st->indices.valid()) ? st->indices.read().data() : nullptr;
+}
 const PointCloud2dRecord& AssetStore::pointCloud2(AssetId id) const {
-    return payload<PointCloud2dStorage>(id, AssetKind::PointCloud2d).record;
+    return impl_->payload<Impl::PointCloud2dStorage>(id, AssetKind::PointCloud2d).record;
 }
 const PointCloud3dRecord& AssetStore::pointCloud3(AssetId id) const {
-    return payload<PointCloud3dStorage>(id, AssetKind::PointCloud3d).record;
+    return impl_->payload<Impl::PointCloud3dStorage>(id, AssetKind::PointCloud3d).record;
 }
 const LineSegments2dRecord& AssetStore::lineSegments2(AssetId id) const {
-    return payload<LineSegments2dStorage>(id, AssetKind::LineSegments2d).record;
+    return impl_->payload<Impl::LineSegments2dStorage>(id, AssetKind::LineSegments2d).record;
 }
 const Polyline3dRecord& AssetStore::polyline3(AssetId id) const {
-    return payload<Polyline3dStorage>(id, AssetKind::Polyline3d).record;
+    return impl_->payload<Impl::Polyline3dStorage>(id, AssetKind::Polyline3d).record;
 }
 const Point2d* AssetStore::pointCloud2Points(const PointCloud2dRecord& cloud) const noexcept {
-    if (cloud.count == 0 || cloud.ownerNode >= nodeSlots_.size()) return nullptr;
-    const auto* st = nodeSlots_[cloud.ownerNode].get<PointCloud2dStorage>();
+    if (cloud.count == 0 || cloud.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[cloud.ownerNode].get<Impl::PointCloud2dStorage>();
     return st ? st->points.data() : nullptr;
 }
 const Point3d* AssetStore::pointCloud3Points(const PointCloud3dRecord& cloud) const noexcept {
-    if (cloud.count == 0 || cloud.ownerNode >= nodeSlots_.size()) return nullptr;
-    const auto* st = nodeSlots_[cloud.ownerNode].get<PointCloud3dStorage>();
+    if (cloud.count == 0 || cloud.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[cloud.ownerNode].get<Impl::PointCloud3dStorage>();
     return st ? st->points.data() : nullptr;
 }
 const Segment2d* AssetStore::lineSegments2Data(const LineSegments2dRecord& segs) const noexcept {
-    if (segs.count == 0 || segs.ownerNode >= nodeSlots_.size()) return nullptr;
-    const auto* st = nodeSlots_[segs.ownerNode].get<LineSegments2dStorage>();
+    if (segs.count == 0 || segs.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[segs.ownerNode].get<Impl::LineSegments2dStorage>();
     return st ? st->segments.data() : nullptr;
 }
 const Point3d* AssetStore::polyline3Points(const Polyline3dRecord& poly) const noexcept {
-    if (poly.count == 0 || poly.ownerNode >= nodeSlots_.size()) return nullptr;
-    const auto* st = nodeSlots_[poly.ownerNode].get<Polyline3dStorage>();
+    if (poly.count == 0 || poly.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[poly.ownerNode].get<Impl::Polyline3dStorage>();
     return st ? st->points.data() : nullptr;
 }
-const Brep3dRecord& AssetStore::brep3(AssetId id) const { return payload<Brep3dRecord>(id, AssetKind::Brep3d); }
-const Volume3dRecord& AssetStore::volume3(AssetId id) const { return payload<Volume3dStorage>(id, AssetKind::Volume3d).record; }
+const Brep3dRecord& AssetStore::brep3(AssetId id) const { return impl_->payload<Brep3dRecord>(id, AssetKind::Brep3d); }
+const Volume3dRecord& AssetStore::volume3(AssetId id) const { return impl_->payload<Impl::Volume3dStorage>(id, AssetKind::Volume3d).record; }
+const stucanvas::svgx::SvgXDocument& AssetStore::svgx(AssetId id) const {
+    return impl_->payload<StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument>>(id, AssetKind::SvgX2d).read();
+}
+StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument> AssetStore::svgxCow(AssetId id) const {
+    return impl_->payload<StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument>>(id, AssetKind::SvgX2d);
+}
+AssetMemoryStats AssetStore::memoryStats() const noexcept {
+    return AssetMemoryStats{
+        .svgxUniquePayloads = impl_->svgxPool.uniqueCount(),
+        .svgxMergedHits = impl_->svgxPool.mergedHits(),
+    };
+}
 const MeshValidation3d& AssetStore::validation3(AssetId id) const {
-    return payload<MeshValidation3d>(id, AssetKind::MeshValidation3d);
+    return impl_->payload<MeshValidation3d>(id, AssetKind::MeshValidation3d);
 }
 const GeometryMetrics3d& AssetStore::metrics3(AssetId id) const {
-    return payload<GeometryMetrics3d>(id, AssetKind::GeometryMetrics3d);
+    return impl_->payload<GeometryMetrics3d>(id, AssetKind::GeometryMetrics3d);
 }
 const double* AssetStore::mesh3Positions(const Mesh3dRecord& mesh) const noexcept {
-    if (mesh.positionCount == 0 || mesh.ownerNode >= nodeSlots_.size()) return nullptr;
-    const auto* st = nodeSlots_[mesh.ownerNode].get<Mesh3dStorage>();
-    return st ? st->positions.data() : nullptr;
+    if (mesh.positionCount == 0 || mesh.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[mesh.ownerNode].get<Impl::Mesh3dStorage>();
+    return (st && st->positions.valid()) ? st->positions.read().data() : nullptr;
 }
 const std::uint32_t* AssetStore::mesh3Indices(const Mesh3dRecord& mesh) const noexcept {
-    if (mesh.triangleCount == 0 || mesh.ownerNode >= nodeSlots_.size()) return nullptr;
-    const auto* st = nodeSlots_[mesh.ownerNode].get<Mesh3dStorage>();
-    return st ? st->indices.data() : nullptr;
+    if (mesh.triangleCount == 0 || mesh.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[mesh.ownerNode].get<Impl::Mesh3dStorage>();
+    return (st && st->indices.valid()) ? st->indices.read().data() : nullptr;
 }
 const float* AssetStore::volume3Density(const Volume3dRecord& vol) const noexcept {
-    if (vol.voxelCount == 0 || vol.ownerNode >= nodeSlots_.size()) return nullptr;
-    const auto* st = nodeSlots_[vol.ownerNode].get<Volume3dStorage>();
+    if (vol.voxelCount == 0 || vol.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[vol.ownerNode].get<Impl::Volume3dStorage>();
     return st ? st->density.data() : nullptr;
 }
 const float* AssetStore::volume3Temperature(const Volume3dRecord& vol) const noexcept {
-    if (!vol.hasTemperature || vol.voxelCount == 0 || vol.ownerNode >= nodeSlots_.size()) return nullptr;
-    const auto* st = nodeSlots_[vol.ownerNode].get<Volume3dStorage>();
+    if (!vol.hasTemperature || vol.voxelCount == 0 || vol.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[vol.ownerNode].get<Impl::Volume3dStorage>();
     return st ? st->temperature.data() : nullptr;
 }
 const float* AssetStore::volume3Flame(const Volume3dRecord& vol) const noexcept {
-    if (!vol.hasFlame || vol.voxelCount == 0 || vol.ownerNode >= nodeSlots_.size()) return nullptr;
-    const auto* st = nodeSlots_[vol.ownerNode].get<Volume3dStorage>();
+    if (!vol.hasFlame || vol.voxelCount == 0 || vol.ownerNode >= impl_->nodeSlots_.size()) return nullptr;
+    const auto* st = impl_->nodeSlots_[vol.ownerNode].get<Impl::Volume3dStorage>();
     return st ? st->flame.data() : nullptr;
 }
 
-std::uint32_t AssetStore::checkedSize(std::size_t value) {
-    if (value > UINT32_MAX) throw std::length_error("asset pool exceeds 32-bit index range");
-    return static_cast<std::uint32_t>(value);
-}
-AssetId AssetStore::setRecord(AssetKind kind, Representation representation, std::uint32_t node) {
-    records_[node] = AssetRecord{kind, representation, node, node, 0};
-    return AssetId{node};
-}
-void AssetStore::validate(AssetId id) const {
-    if (id.slot == 0 || id.slot >= records_.size() || records_[id.slot].kind == AssetKind::Empty)
-        throw std::out_of_range("invalid stateless node asset handle");
-}
-template <class T>
-const T& AssetStore::payload(AssetId id, AssetKind expected) const {
-    const auto& asset = record(id);
-    if (asset.kind != expected || id.slot >= nodeSlots_.size())
-        throw std::invalid_argument("asset representation mismatch");
-    const T* ptr = nodeSlots_[id.slot].get<T>();
-    if (ptr == nullptr) {
-        throw std::invalid_argument("asset representation missing in node FlexVector");
-    }
-    return *ptr;
-}
-
 // =========================================================================
-// GeometryGraph
+// GeoArtDag
 // =========================================================================
 
-GeometryGraph::GeometryGraph(std::size_t expectedNodes) {
+GeoArtDag::GeoArtDag(std::size_t expectedNodes) {
     nodes_.reserve(expectedNodes + 1);
     nodes_.push_back(GeometryNode{});
     assets_.reserve(expectedNodes * 2);
 }
 
-const GeometryNode& GeometryGraph::node(std::uint32_t id) const { return requireNode(id); }
+const GeometryNode& GeoArtDag::node(std::uint32_t id) const { return requireNode(id); }
 
-BrepShapeStats GeometryGraph::brepStats(AssetId id) const {
+BrepShapeStats GeoArtDag::brepStats(AssetId id) const {
     const auto& brep = assets_.brep3(id);
     BrepShapeStats stats{};
     if (sc_occt_shape_stats(brep.backendShape, &stats.solids, &stats.shells,
@@ -595,7 +1051,7 @@ BrepShapeStats GeometryGraph::brepStats(AssetId id) const {
     return stats;
 }
 
-std::uint32_t GeometryGraph::createScalar(double value) {
+std::uint32_t GeoArtDag::createScalar(double value) {
     requireFinite(value, "scalar must be finite");
     auto item = makeNode(GeometryNodeKind::Scalar);
     item.scalar = value;
@@ -605,7 +1061,7 @@ std::uint32_t GeometryGraph::createScalar(double value) {
     return id;
 }
 
-void GeometryGraph::modifyScalar(std::uint32_t scalarNodeId, double value) {
+void GeoArtDag::modifyScalar(std::uint32_t scalarNodeId, double value) {
     auto& target = mutableNode(scalarNodeId);
     if (target.kind != GeometryNodeKind::Scalar) {
         throw std::invalid_argument("node is not a free Scalar");
@@ -615,7 +1071,7 @@ void GeometryGraph::modifyScalar(std::uint32_t scalarNodeId, double value) {
     markDirty(scalarNodeId);
 }
 
-std::uint32_t GeometryGraph::createDistanceScalar(const DistanceScalarDesc& desc) {
+std::uint32_t GeoArtDag::createDistanceScalar(const DistanceScalarDesc& desc) {
     auto pointA = desc.pointA;
     auto pointB = desc.pointB;
 
@@ -628,7 +1084,7 @@ std::uint32_t GeometryGraph::createDistanceScalar(const DistanceScalarDesc& desc
     return createBinary(GeometryNodeKind::DistanceScalar, pointA, pointB);
 }
 
-std::uint32_t GeometryGraph::createPoint2(Point2d value) {
+std::uint32_t GeoArtDag::createPoint2(Point2d value) {
     requireFinite(value);
     auto item = makeNode(GeometryNodeKind::Point2);
     item.point2 = value;
@@ -638,7 +1094,7 @@ std::uint32_t GeometryGraph::createPoint2(Point2d value) {
     return id;
 }
 
-void GeometryGraph::modifyPoint2(std::uint32_t pointNodeId, Point2d value) {
+void GeoArtDag::modifyPoint2(std::uint32_t pointNodeId, Point2d value) {
     auto& target = mutableNode(pointNodeId);
     if (target.kind != GeometryNodeKind::Point2) {
         throw std::invalid_argument("node is not a free Point2");
@@ -648,7 +1104,7 @@ void GeometryGraph::modifyPoint2(std::uint32_t pointNodeId, Point2d value) {
     markDirty(pointNodeId);
 }
 
-std::uint32_t GeometryGraph::createCircle2(const Circle2CenterRadiusDesc& desc) {
+std::uint32_t GeoArtDag::createCircle2(const Circle2CenterRadiusDesc& desc) {
     auto centerPointId = desc.centerPointId;
     auto radius = desc.radius;
 
@@ -662,7 +1118,7 @@ std::uint32_t GeometryGraph::createCircle2(const Circle2CenterRadiusDesc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createCircle2(const Circle2ThreePointsDesc& desc) {
+std::uint32_t GeoArtDag::createCircle2(const Circle2ThreePointsDesc& desc) {
     auto p0Id = desc.p0Id;
     auto p1Id = desc.p1Id;
     auto p2Id = desc.p2Id;
@@ -679,7 +1135,7 @@ std::uint32_t GeometryGraph::createCircle2(const Circle2ThreePointsDesc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createCircle2FromScalar(const Circle2FromScalarDesc& desc) {
+std::uint32_t GeoArtDag::createCircle2FromScalar(const Circle2FromScalarDesc& desc) {
     auto centerPointId = desc.centerPointId;
     auto radiusScalarId = desc.radiusScalarId;
 
@@ -693,7 +1149,7 @@ std::uint32_t GeometryGraph::createCircle2FromScalar(const Circle2FromScalarDesc
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createLine2(const Line2Desc& desc) {
+std::uint32_t GeoArtDag::createLine2(const Line2Desc& desc) {
     auto pointA = desc.pointA;
     auto pointB = desc.pointB;
 
@@ -702,7 +1158,7 @@ std::uint32_t GeometryGraph::createLine2(const Line2Desc& desc) {
     return createBinary(GeometryNodeKind::Line2, pointA, pointB);
 }
 
-std::uint32_t GeometryGraph::createPerpendicularLine2(const PerpendicularLine2Desc& desc) {
+std::uint32_t GeoArtDag::createPerpendicularLine2(const PerpendicularLine2Desc& desc) {
     auto pointId = desc.pointId;
     auto lineOrRayOrSegId = desc.lineOrRayOrSegId;
 
@@ -714,7 +1170,7 @@ std::uint32_t GeometryGraph::createPerpendicularLine2(const PerpendicularLine2De
     return createBinary(GeometryNodeKind::PerpendicularLine2, pointId, lineOrRayOrSegId);
 }
 
-std::uint32_t GeometryGraph::createParallelLine2(const ParallelLine2Desc& desc) {
+std::uint32_t GeoArtDag::createParallelLine2(const ParallelLine2Desc& desc) {
     auto pointId = desc.pointId;
     auto lineOrRayOrSegId = desc.lineOrRayOrSegId;
 
@@ -726,7 +1182,7 @@ std::uint32_t GeometryGraph::createParallelLine2(const ParallelLine2Desc& desc) 
     return createBinary(GeometryNodeKind::ParallelLine2, pointId, lineOrRayOrSegId);
 }
 
-std::uint32_t GeometryGraph::createRay2(const Ray2Desc& desc) {
+std::uint32_t GeoArtDag::createRay2(const Ray2Desc& desc) {
     auto originPointId = desc.originPointId;
     auto throughPointId = desc.throughPointId;
 
@@ -735,7 +1191,7 @@ std::uint32_t GeometryGraph::createRay2(const Ray2Desc& desc) {
     return createBinary(GeometryNodeKind::Ray2, originPointId, throughPointId);
 }
 
-std::uint32_t GeometryGraph::createArc2ByThreePoints(const Arc2ByThreePointsDesc& desc) {
+std::uint32_t GeoArtDag::createArc2ByThreePoints(const Arc2ByThreePointsDesc& desc) {
     auto pStartId = desc.pStartId;
     auto pMidId = desc.pMidId;
     auto pEndId = desc.pEndId;
@@ -752,7 +1208,7 @@ std::uint32_t GeometryGraph::createArc2ByThreePoints(const Arc2ByThreePointsDesc
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createArc2ByCenterAndPoints(const Arc2ByCenterAndPointsDesc& desc) {
+std::uint32_t GeoArtDag::createArc2ByCenterAndPoints(const Arc2ByCenterAndPointsDesc& desc) {
     auto centerPointId = desc.centerPointId;
     auto startPointId = desc.startPointId;
     auto endPointId = desc.endPointId;
@@ -770,7 +1226,7 @@ std::uint32_t GeometryGraph::createArc2ByCenterAndPoints(const Arc2ByCenterAndPo
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPointOnObject2(const PointOnObject2Desc& desc) {
+std::uint32_t GeoArtDag::createPointOnObject2(const PointOnObject2Desc& desc) {
     auto targetId = desc.targetId;
     auto parameterT = desc.parameterT;
     auto mode = desc.mode;
@@ -789,7 +1245,7 @@ std::uint32_t GeometryGraph::createPointOnObject2(const PointOnObject2Desc& desc
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createProjectPointOnObject2(const ProjectPointOnObject2Desc& desc) {
+std::uint32_t GeoArtDag::createProjectPointOnObject2(const ProjectPointOnObject2Desc& desc) {
     auto pointId = desc.pointId;
     auto targetId = desc.targetId;
     auto mode = desc.mode;
@@ -808,7 +1264,7 @@ std::uint32_t GeometryGraph::createProjectPointOnObject2(const ProjectPointOnObj
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createIntersectPoint2(const IntersectPoint2Desc& desc) {
+std::uint32_t GeoArtDag::createIntersectPoint2(const IntersectPoint2Desc& desc) {
     auto objA = desc.objA;
     auto objB = desc.objB;
     auto rootIndex = desc.rootIndex;
@@ -835,7 +1291,7 @@ std::uint32_t GeometryGraph::createIntersectPoint2(const IntersectPoint2Desc& de
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createTangentLine2(const TangentLine2Desc& desc) {
+std::uint32_t GeoArtDag::createTangentLine2(const TangentLine2Desc& desc) {
     auto pointId = desc.pointId;
     auto circleOrArcId = desc.circleOrArcId;
     auto branchIndex = desc.branchIndex;
@@ -855,7 +1311,7 @@ std::uint32_t GeometryGraph::createTangentLine2(const TangentLine2Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createCommonTangentLine2(const CommonTangentLine2Desc& desc) {
+std::uint32_t GeoArtDag::createCommonTangentLine2(const CommonTangentLine2Desc& desc) {
     auto circleA = desc.circleA;
     auto circleB = desc.circleB;
     auto branchIndex = desc.branchIndex;
@@ -872,7 +1328,7 @@ std::uint32_t GeometryGraph::createCommonTangentLine2(const CommonTangentLine2De
     return append(std::move(item));
 }
 
-void GeometryGraph::modifyPoint3(std::uint32_t pointNodeId, Point3d value) {
+void GeoArtDag::modifyPoint3(std::uint32_t pointNodeId, Point3d value) {
     auto& target = mutableNode(pointNodeId);
     if (target.kind != GeometryNodeKind::Point3) {
         throw std::invalid_argument("node is not a free Point3");
@@ -882,7 +1338,7 @@ void GeometryGraph::modifyPoint3(std::uint32_t pointNodeId, Point3d value) {
     markDirty(pointNodeId);
 }
 
-std::uint32_t GeometryGraph::createLine3(const Line3Desc& desc) {
+std::uint32_t GeoArtDag::createLine3(const Line3Desc& desc) {
     auto pointA = desc.pointA;
     auto pointB = desc.pointB;
 
@@ -891,7 +1347,7 @@ std::uint32_t GeometryGraph::createLine3(const Line3Desc& desc) {
     return createBinary(GeometryNodeKind::Line3, pointA, pointB);
 }
 
-std::uint32_t GeometryGraph::createRay3(const Ray3Desc& desc) {
+std::uint32_t GeoArtDag::createRay3(const Ray3Desc& desc) {
     auto originPointId = desc.originPointId;
     auto throughPointId = desc.throughPointId;
 
@@ -900,7 +1356,7 @@ std::uint32_t GeometryGraph::createRay3(const Ray3Desc& desc) {
     return createBinary(GeometryNodeKind::Ray3, originPointId, throughPointId);
 }
 
-std::uint32_t GeometryGraph::createCircle3(const Circle3CenterRadiusDesc& desc) {
+std::uint32_t GeoArtDag::createCircle3(const Circle3CenterRadiusDesc& desc) {
     auto centerPointId = desc.centerPointId;
     auto radius = desc.radius;
     auto normal = desc.normal;
@@ -919,7 +1375,7 @@ std::uint32_t GeometryGraph::createCircle3(const Circle3CenterRadiusDesc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createCircle3(const Circle3ThreePointsDesc& desc) {
+std::uint32_t GeoArtDag::createCircle3(const Circle3ThreePointsDesc& desc) {
     auto p0Id = desc.p0Id;
     auto p1Id = desc.p1Id;
     auto p2Id = desc.p2Id;
@@ -936,7 +1392,7 @@ std::uint32_t GeometryGraph::createCircle3(const Circle3ThreePointsDesc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createArc3ByThreePoints(const Arc3ByThreePointsDesc& desc) {
+std::uint32_t GeoArtDag::createArc3ByThreePoints(const Arc3ByThreePointsDesc& desc) {
     auto pStartId = desc.pStartId;
     auto pMidId = desc.pMidId;
     auto pEndId = desc.pEndId;
@@ -947,7 +1403,7 @@ std::uint32_t GeometryGraph::createArc3ByThreePoints(const Arc3ByThreePointsDesc
     return createTernary(GeometryNodeKind::Arc3, pStartId, pMidId, pEndId);
 }
 
-std::uint32_t GeometryGraph::createPlane3(const Plane3Desc& desc) {
+std::uint32_t GeoArtDag::createPlane3(const Plane3Desc& desc) {
     auto p0Id = desc.p0Id;
     auto p1Id = desc.p1Id;
     auto p2Id = desc.p2Id;
@@ -964,7 +1420,7 @@ std::uint32_t GeometryGraph::createPlane3(const Plane3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPlane3PointNormal(const Plane3PointNormalDesc& desc) {
+std::uint32_t GeoArtDag::createPlane3PointNormal(const Plane3PointNormalDesc& desc) {
     auto pointId = desc.pointId;
     auto normal = desc.normal;
 
@@ -980,7 +1436,7 @@ std::uint32_t GeometryGraph::createPlane3PointNormal(const Plane3PointNormalDesc
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPatch3(const Patch3Desc& desc) {
+std::uint32_t GeoArtDag::createPatch3(const Patch3Desc& desc) {
     auto p0Id = desc.p0Id;
     auto p1Id = desc.p1Id;
     auto p2Id = desc.p2Id;
@@ -999,7 +1455,7 @@ std::uint32_t GeometryGraph::createPatch3(const Patch3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPointOnObject3(const PointOnObject3Desc& desc) {
+std::uint32_t GeoArtDag::createPointOnObject3(const PointOnObject3Desc& desc) {
     auto targetId = desc.targetId;
     auto u = desc.u;
     auto v = desc.v;
@@ -1022,7 +1478,7 @@ std::uint32_t GeometryGraph::createPointOnObject3(const PointOnObject3Desc& desc
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createProjectPointOnObject3(const ProjectPointOnObject3Desc& desc) {
+std::uint32_t GeoArtDag::createProjectPointOnObject3(const ProjectPointOnObject3Desc& desc) {
     auto pointId = desc.pointId;
     auto targetId = desc.targetId;
     auto mode = desc.mode;
@@ -1043,7 +1499,7 @@ std::uint32_t GeometryGraph::createProjectPointOnObject3(const ProjectPointOnObj
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createIntersectPoint3(const IntersectPoint3Desc& desc) {
+std::uint32_t GeoArtDag::createIntersectPoint3(const IntersectPoint3Desc& desc) {
     auto objA = desc.objA;
     auto objB = desc.objB;
     auto rootIndex = desc.rootIndex;
@@ -1072,7 +1528,7 @@ std::uint32_t GeometryGraph::createIntersectPoint3(const IntersectPoint3Desc& de
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createTangentPlane3(const TangentPlane3Desc& desc) {
+std::uint32_t GeoArtDag::createTangentPlane3(const TangentPlane3Desc& desc) {
     auto pointId = desc.pointId;
     auto targetSurfaceId = desc.targetSurfaceId;
     auto mode = desc.mode;
@@ -1113,7 +1569,7 @@ PlatonicKind platonicKindFromFaceCount(double faceCount) {
 
 } // namespace
 
-std::uint32_t GeometryGraph::createPlatonicMesh3(const PlatonicMesh3FromNodesDesc& desc) {
+std::uint32_t GeoArtDag::createPlatonicMesh3(const PlatonicMesh3FromNodesDesc& desc) {
     auto kind = desc.kind;
     auto centerPointId = desc.centerPointId;
     auto radiusScalarId = desc.radiusScalarId;
@@ -1128,7 +1584,7 @@ std::uint32_t GeometryGraph::createPlatonicMesh3(const PlatonicMesh3FromNodesDes
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPlatonicMesh3FromFaceCount(const PlatonicMesh3FromFaceCountDesc& desc) {
+std::uint32_t GeoArtDag::createPlatonicMesh3FromFaceCount(const PlatonicMesh3FromFaceCountDesc& desc) {
     auto faceCountScalarId = desc.faceCountScalarId;
     auto centerPointId = desc.centerPointId;
     auto radiusScalarId = desc.radiusScalarId;
@@ -1144,7 +1600,7 @@ std::uint32_t GeometryGraph::createPlatonicMesh3FromFaceCount(const PlatonicMesh
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPlatonicMesh3(const PlatonicMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createPlatonicMesh3(const PlatonicMesh3Desc& desc) {
     auto kind = desc.kind;
     auto radius = desc.radius;
     auto center = desc.center;
@@ -1154,7 +1610,7 @@ std::uint32_t GeometryGraph::createPlatonicMesh3(const PlatonicMesh3Desc& desc) 
     return createPlatonicMesh3({.kind = kind, .centerPointId = createPoint3(center), .radiusScalarId = createScalar(radius)});
 }
 
-std::uint32_t GeometryGraph::createPlatonicBrep3(const PlatonicBrep3FromNodesDesc& desc) {
+std::uint32_t GeoArtDag::createPlatonicBrep3(const PlatonicBrep3FromNodesDesc& desc) {
     auto kind = desc.kind;
     auto centerPointId = desc.centerPointId;
     auto radiusScalarId = desc.radiusScalarId;
@@ -1169,7 +1625,7 @@ std::uint32_t GeometryGraph::createPlatonicBrep3(const PlatonicBrep3FromNodesDes
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPlatonicBrep3FromFaceCount(const PlatonicBrep3FromFaceCountDesc& desc) {
+std::uint32_t GeoArtDag::createPlatonicBrep3FromFaceCount(const PlatonicBrep3FromFaceCountDesc& desc) {
     auto faceCountScalarId = desc.faceCountScalarId;
     auto centerPointId = desc.centerPointId;
     auto radiusScalarId = desc.radiusScalarId;
@@ -1185,7 +1641,7 @@ std::uint32_t GeometryGraph::createPlatonicBrep3FromFaceCount(const PlatonicBrep
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPlatonicBrep3(const PlatonicBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createPlatonicBrep3(const PlatonicBrep3Desc& desc) {
     auto kind = desc.kind;
     auto radius = desc.radius;
     auto center = desc.center;
@@ -1195,7 +1651,7 @@ std::uint32_t GeometryGraph::createPlatonicBrep3(const PlatonicBrep3Desc& desc) 
     return createPlatonicBrep3({.kind = kind, .centerPointId = createPoint3(center), .radiusScalarId = createScalar(radius)});
 }
 
-std::uint32_t GeometryGraph::createPatchMesh3(std::uint32_t patchNodeId) {
+std::uint32_t GeoArtDag::createPatchMesh3(std::uint32_t patchNodeId) {
     requireInput(patchNodeId, AssetKind::Patch3d);
     auto item = makeNode(GeometryNodeKind::PatchMesh3);
     item.inputCount = 1;
@@ -1203,7 +1659,7 @@ std::uint32_t GeometryGraph::createPatchMesh3(std::uint32_t patchNodeId) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPatchBrep3(const PatchBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createPatchBrep3(const PatchBrep3Desc& desc) {
     auto patchNodeId = desc.patchNodeId;
     auto thickness = desc.thickness;
 
@@ -1216,7 +1672,7 @@ std::uint32_t GeometryGraph::createPatchBrep3(const PatchBrep3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createImplicitPlot2(const ImplicitPlot2Desc& desc) {
+std::uint32_t GeoArtDag::createImplicitPlot2(const ImplicitPlot2Desc& desc) {
     auto func = desc.func;
     auto xMin = desc.xMin;
     auto xMax = desc.xMax;
@@ -1243,7 +1699,7 @@ std::uint32_t GeometryGraph::createImplicitPlot2(const ImplicitPlot2Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createImplicitPlot3(const ImplicitPlot3Desc& desc) {
+std::uint32_t GeoArtDag::createImplicitPlot3(const ImplicitPlot3Desc& desc) {
     auto func = desc.func;
     auto xMin = desc.xMin;
     auto xMax = desc.xMax;
@@ -1278,7 +1734,7 @@ std::uint32_t GeometryGraph::createImplicitPlot3(const ImplicitPlot3Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createParametricPlot2(const ParametricPlot2Desc& desc) {
+std::uint32_t GeoArtDag::createParametricPlot2(const ParametricPlot2Desc& desc) {
     auto xFunc = desc.xFunc;
     auto yFunc = desc.yFunc;
     auto tMin = desc.tMin;
@@ -1311,7 +1767,7 @@ std::uint32_t GeometryGraph::createParametricPlot2(const ParametricPlot2Desc& de
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createParametricPlot3(const ParametricPlot3Desc& desc) {
+std::uint32_t GeoArtDag::createParametricPlot3(const ParametricPlot3Desc& desc) {
     auto xFunc = desc.xFunc;
     auto yFunc = desc.yFunc;
     auto zFunc = desc.zFunc;
@@ -1448,7 +1904,7 @@ void assignParametricSurfaceMesh3Node(GeometryNode& item,
 
 } // namespace
 
-std::uint32_t GeometryGraph::createImplicitContour2(const ImplicitContour2Desc& desc) {
+std::uint32_t GeoArtDag::createImplicitContour2(const ImplicitContour2Desc& desc) {
     auto func = desc.func;
     auto xMin = desc.xMin;
     auto xMax = desc.xMax;
@@ -1462,7 +1918,7 @@ std::uint32_t GeometryGraph::createImplicitContour2(const ImplicitContour2Desc& 
     return append(std::move(item));
 }
 
-void GeometryGraph::modifyImplicitContour2(const ModifyImplicitContour2Desc& desc) {
+void GeoArtDag::modifyImplicitContour2(const ModifyImplicitContour2Desc& desc) {
     auto nodeId = desc.nodeId;
     auto func = desc.func;
     auto xMin = desc.xMin;
@@ -1481,7 +1937,7 @@ void GeometryGraph::modifyImplicitContour2(const ModifyImplicitContour2Desc& des
     markDirty(nodeId);
 }
 
-std::uint32_t GeometryGraph::createImplicitSurfaceMesh3(const ImplicitSurfaceMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createImplicitSurfaceMesh3(const ImplicitSurfaceMesh3Desc& desc) {
     auto func = desc.func;
     auto xMin = desc.xMin;
     auto xMax = desc.xMax;
@@ -1499,7 +1955,7 @@ std::uint32_t GeometryGraph::createImplicitSurfaceMesh3(const ImplicitSurfaceMes
     return append(std::move(item));
 }
 
-void GeometryGraph::modifyImplicitSurfaceMesh3(const ModifyImplicitSurfaceMesh3Desc& desc) {
+void GeoArtDag::modifyImplicitSurfaceMesh3(const ModifyImplicitSurfaceMesh3Desc& desc) {
     auto nodeId = desc.nodeId;
     auto func = desc.func;
     auto xMin = desc.xMin;
@@ -1522,7 +1978,7 @@ void GeometryGraph::modifyImplicitSurfaceMesh3(const ModifyImplicitSurfaceMesh3D
     markDirty(nodeId);
 }
 
-std::uint32_t GeometryGraph::createParametricCurve2(const ParametricCurve2Desc& desc) {
+std::uint32_t GeoArtDag::createParametricCurve2(const ParametricCurve2Desc& desc) {
     auto xFunc = desc.xFunc;
     auto yFunc = desc.yFunc;
     auto tMin = desc.tMin;
@@ -1535,7 +1991,7 @@ std::uint32_t GeometryGraph::createParametricCurve2(const ParametricCurve2Desc& 
     return append(std::move(item));
 }
 
-void GeometryGraph::modifyParametricCurve2(const ModifyParametricCurve2Desc& desc) {
+void GeoArtDag::modifyParametricCurve2(const ModifyParametricCurve2Desc& desc) {
     auto nodeId = desc.nodeId;
     auto xFunc = desc.xFunc;
     auto yFunc = desc.yFunc;
@@ -1553,7 +2009,7 @@ void GeometryGraph::modifyParametricCurve2(const ModifyParametricCurve2Desc& des
     markDirty(nodeId);
 }
 
-std::uint32_t GeometryGraph::createParametricSurfaceMesh3(const ParametricSurfaceMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createParametricSurfaceMesh3(const ParametricSurfaceMesh3Desc& desc) {
     auto xFunc = desc.xFunc;
     auto yFunc = desc.yFunc;
     auto zFunc = desc.zFunc;
@@ -1571,7 +2027,7 @@ std::uint32_t GeometryGraph::createParametricSurfaceMesh3(const ParametricSurfac
     return append(std::move(item));
 }
 
-void GeometryGraph::modifyParametricSurfaceMesh3(const ModifyParametricSurfaceMesh3Desc& desc) {
+void GeoArtDag::modifyParametricSurfaceMesh3(const ModifyParametricSurfaceMesh3Desc& desc) {
     auto nodeId = desc.nodeId;
     auto xFunc = desc.xFunc;
     auto yFunc = desc.yFunc;
@@ -1594,7 +2050,7 @@ void GeometryGraph::modifyParametricSurfaceMesh3(const ModifyParametricSurfaceMe
     markDirty(nodeId);
 }
 
-std::uint32_t GeometryGraph::createRectangle2(const Rectangle2Desc& desc) {
+std::uint32_t GeoArtDag::createRectangle2(const Rectangle2Desc& desc) {
     auto minimum = desc.minimum;
     auto maximum = desc.maximum;
 
@@ -1611,7 +2067,7 @@ std::uint32_t GeometryGraph::createRectangle2(const Rectangle2Desc& desc) {
     return id;
 }
 
-std::uint32_t GeometryGraph::createSquare2(const Square2Desc& desc) {
+std::uint32_t GeoArtDag::createSquare2(const Square2Desc& desc) {
     auto center = desc.center;
     auto side = desc.side;
 
@@ -1621,7 +2077,7 @@ std::uint32_t GeometryGraph::createSquare2(const Square2Desc& desc) {
     return createRectangle2({.minimum = Point2d{center.x - half, center.y - half}, .maximum = Point2d{center.x + half, center.y + half}});
 }
 
-std::uint32_t GeometryGraph::createBrepPrimitive(const BrepPrimitiveDesc& desc) {
+std::uint32_t GeoArtDag::createBrepPrimitive(const BrepPrimitiveDesc& desc) {
     auto kind = desc.kind;
     auto origin = desc.origin;
     auto a = desc.a;
@@ -1650,7 +2106,7 @@ std::uint32_t GeometryGraph::createBrepPrimitive(const BrepPrimitiveDesc& desc) 
     return id;
 }
 
-std::uint32_t GeometryGraph::createExtrudeCircleBrep3(const ExtrudeCircleBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createExtrudeCircleBrep3(const ExtrudeCircleBrep3Desc& desc) {
     auto circle = desc.circle;
     auto height = desc.height;
 
@@ -1664,7 +2120,7 @@ std::uint32_t GeometryGraph::createExtrudeCircleBrep3(const ExtrudeCircleBrep3De
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createExtrudeRectangleBrep3(const ExtrudeRectangleBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createExtrudeRectangleBrep3(const ExtrudeRectangleBrep3Desc& desc) {
     auto rectangle = desc.rectangle;
     auto height = desc.height;
 
@@ -1678,7 +2134,7 @@ std::uint32_t GeometryGraph::createExtrudeRectangleBrep3(const ExtrudeRectangleB
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createSweepCircleBrep3(const SweepCircleBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createSweepCircleBrep3(const SweepCircleBrep3Desc& desc) {
     auto circle = desc.circle;
     auto start = desc.start;
     auto end = desc.end;
@@ -1698,7 +2154,7 @@ std::uint32_t GeometryGraph::createSweepCircleBrep3(const SweepCircleBrep3Desc& 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createBrepEdgeFeature(const BrepEdgeFeatureDesc& desc) {
+std::uint32_t GeoArtDag::createBrepEdgeFeature(const BrepEdgeFeatureDesc& desc) {
     auto brep = desc.brep;
     auto kind = desc.kind;
     auto amount = desc.amount;
@@ -1714,7 +2170,7 @@ std::uint32_t GeometryGraph::createBrepEdgeFeature(const BrepEdgeFeatureDesc& de
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createDraftBrep3(const DraftBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createDraftBrep3(const DraftBrep3Desc& desc) {
     auto brep = desc.brep;
     auto faceIndex = desc.faceIndex;
     auto angleRadians = desc.angleRadians;
@@ -1733,7 +2189,7 @@ std::uint32_t GeometryGraph::createDraftBrep3(const DraftBrep3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createTorusBrep3(const TorusBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createTorusBrep3(const TorusBrep3Desc& desc) {
     auto origin = desc.origin;
     auto majorRadius = desc.majorRadius;
     auto minorRadius = desc.minorRadius;
@@ -1750,7 +2206,7 @@ std::uint32_t GeometryGraph::createTorusBrep3(const TorusBrep3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createRevolveCircleBrep3(const RevolveCircleBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createRevolveCircleBrep3(const RevolveCircleBrep3Desc& desc) {
     auto circle = desc.circle;
     auto angleRadians = desc.angleRadians;
 
@@ -1770,7 +2226,7 @@ std::uint32_t GeometryGraph::createRevolveCircleBrep3(const RevolveCircleBrep3De
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createRevolveRectangleBrep3(const RevolveRectangleBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createRevolveRectangleBrep3(const RevolveRectangleBrep3Desc& desc) {
     auto rectangle = desc.rectangle;
     auto angleRadians = desc.angleRadians;
 
@@ -1790,7 +2246,7 @@ std::uint32_t GeometryGraph::createRevolveRectangleBrep3(const RevolveRectangleB
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createShellBrep3(const ShellBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createShellBrep3(const ShellBrep3Desc& desc) {
     auto brep = desc.brep;
     auto faceIndex = desc.faceIndex;
     auto thickness = desc.thickness;
@@ -1805,7 +2261,7 @@ std::uint32_t GeometryGraph::createShellBrep3(const ShellBrep3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createTransformBrep3(const TransformBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createTransformBrep3(const TransformBrep3Desc& desc) {
     auto brep = desc.brep;
     auto translation = desc.translation;
     auto rotationDegrees = desc.rotationDegrees;
@@ -1824,7 +2280,7 @@ std::uint32_t GeometryGraph::createTransformBrep3(const TransformBrep3Desc& desc
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createMirrorBrep3(const MirrorBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createMirrorBrep3(const MirrorBrep3Desc& desc) {
     auto brep = desc.brep;
     auto planePoint = desc.planePoint;
     auto planeNormal = desc.planeNormal;
@@ -1842,7 +2298,7 @@ std::uint32_t GeometryGraph::createMirrorBrep3(const MirrorBrep3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createWedgeBrep3(const WedgeBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createWedgeBrep3(const WedgeBrep3Desc& desc) {
     auto dx = desc.dx;
     auto dy = desc.dy;
     auto dz = desc.dz;
@@ -1859,7 +2315,7 @@ std::uint32_t GeometryGraph::createWedgeBrep3(const WedgeBrep3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createLoftCirclesBrep3(const LoftCirclesBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createLoftCirclesBrep3(const LoftCirclesBrep3Desc& desc) {
     auto circle0 = desc.circle0;
     auto z0 = desc.z0;
     auto circle1 = desc.circle1;
@@ -1879,7 +2335,7 @@ std::uint32_t GeometryGraph::createLoftCirclesBrep3(const LoftCirclesBrep3Desc& 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createLoftRectanglesBrep3(const LoftRectanglesBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createLoftRectanglesBrep3(const LoftRectanglesBrep3Desc& desc) {
     auto rect0 = desc.rect0;
     auto z0 = desc.z0;
     auto rect1 = desc.rect1;
@@ -1899,7 +2355,7 @@ std::uint32_t GeometryGraph::createLoftRectanglesBrep3(const LoftRectanglesBrep3
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createMeasureBrep3(std::uint32_t brep) {
+std::uint32_t GeoArtDag::createMeasureBrep3(std::uint32_t brep) {
     requireInput(brep, AssetKind::Brep3d);
     auto item = makeNode(GeometryNodeKind::MeasureBrep3);
     item.inputCount = 1;
@@ -1907,7 +2363,7 @@ std::uint32_t GeometryGraph::createMeasureBrep3(std::uint32_t brep) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPoint3(Point3d value) {
+std::uint32_t GeoArtDag::createPoint3(Point3d value) {
     requireFinite(value);
     auto item = makeNode(GeometryNodeKind::Point3);
     item.point3 = value;
@@ -1917,7 +2373,7 @@ std::uint32_t GeometryGraph::createPoint3(Point3d value) {
     return id;
 }
 
-std::uint32_t GeometryGraph::createMesh3(const Mesh3Desc& desc) {
+std::uint32_t GeoArtDag::createMesh3(const Mesh3Desc& desc) {
     auto positions = desc.positions;
     auto vertexCount = desc.vertexCount;
     auto indices = desc.indices;
@@ -1931,7 +2387,7 @@ std::uint32_t GeometryGraph::createMesh3(const Mesh3Desc& desc) {
     return id;
 }
 
-std::uint32_t GeometryGraph::createSegment2(const Segment2Desc& desc) {
+std::uint32_t GeoArtDag::createSegment2(const Segment2Desc& desc) {
     auto a = desc.a;
     auto b = desc.b;
 
@@ -1940,7 +2396,7 @@ std::uint32_t GeometryGraph::createSegment2(const Segment2Desc& desc) {
     return createBinary(GeometryNodeKind::Segment2, a, b);
 }
 
-std::uint32_t GeometryGraph::createSegment3(const Segment3Desc& desc) {
+std::uint32_t GeoArtDag::createSegment3(const Segment3Desc& desc) {
     auto a = desc.a;
     auto b = desc.b;
 
@@ -1949,7 +2405,7 @@ std::uint32_t GeometryGraph::createSegment3(const Segment3Desc& desc) {
     return createBinary(GeometryNodeKind::Segment3, a, b);
 }
 
-std::uint32_t GeometryGraph::createTriangle2(const Triangle2Desc& desc) {
+std::uint32_t GeoArtDag::createTriangle2(const Triangle2Desc& desc) {
     auto a = desc.a;
     auto b = desc.b;
     auto c = desc.c;
@@ -1960,7 +2416,7 @@ std::uint32_t GeometryGraph::createTriangle2(const Triangle2Desc& desc) {
     return createTernary(GeometryNodeKind::Triangle2, a, b, c);
 }
 
-std::uint32_t GeometryGraph::createTriangle3(const Triangle3Desc& desc) {
+std::uint32_t GeoArtDag::createTriangle3(const Triangle3Desc& desc) {
     auto a = desc.a;
     auto b = desc.b;
     auto c = desc.c;
@@ -1971,7 +2427,7 @@ std::uint32_t GeometryGraph::createTriangle3(const Triangle3Desc& desc) {
     return createTernary(GeometryNodeKind::Triangle3, a, b, c);
 }
 
-std::uint32_t GeometryGraph::createTriangulate2(std::uint32_t triangle) {
+std::uint32_t GeoArtDag::createTriangulate2(std::uint32_t triangle) {
     requireInput(triangle, AssetKind::Triangle2d);
     auto item = makeNode(GeometryNodeKind::Triangulate2);
     item.inputCount = 1;
@@ -1979,7 +2435,7 @@ std::uint32_t GeometryGraph::createTriangulate2(std::uint32_t triangle) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createTriangulate3(std::uint32_t triangle) {
+std::uint32_t GeoArtDag::createTriangulate3(std::uint32_t triangle) {
     requireInput(triangle, AssetKind::Triangle3d);
     auto item = makeNode(GeometryNodeKind::Triangulate3);
     item.inputCount = 1;
@@ -1987,7 +2443,7 @@ std::uint32_t GeometryGraph::createTriangulate3(std::uint32_t triangle) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createBoxBrep3(const BoxBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createBoxBrep3(const BoxBrep3Desc& desc) {
     auto minimum = desc.minimum;
     auto maximum = desc.maximum;
     auto tolerance = desc.tolerance;
@@ -2012,7 +2468,7 @@ std::uint32_t GeometryGraph::createBoxBrep3(const BoxBrep3Desc& desc) {
     return id;
 }
 
-std::uint32_t GeometryGraph::createBrepBoolean3(const BrepBoolean3Desc& desc) {
+std::uint32_t GeoArtDag::createBrepBoolean3(const BrepBoolean3Desc& desc) {
     auto a = desc.a;
     auto b = desc.b;
     auto operation = desc.operation;
@@ -2030,7 +2486,7 @@ std::uint32_t GeometryGraph::createBrepBoolean3(const BrepBoolean3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createTessellateBrep3(const TessellateBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createTessellateBrep3(const TessellateBrep3Desc& desc) {
     auto brep = desc.brep;
     auto linearTolerance = desc.linearTolerance;
     auto angularTolerance = desc.angularTolerance;
@@ -2046,7 +2502,7 @@ std::uint32_t GeometryGraph::createTessellateBrep3(const TessellateBrep3Desc& de
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createBoxMesh3(const BoxMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createBoxMesh3(const BoxMesh3Desc& desc) {
     auto size = desc.size;
     auto centered = desc.centered;
 
@@ -2059,7 +2515,7 @@ std::uint32_t GeometryGraph::createBoxMesh3(const BoxMesh3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createSphereMesh3(const SphereMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createSphereMesh3(const SphereMesh3Desc& desc) {
     auto radius = desc.radius;
     auto circularSegments = desc.circularSegments;
 
@@ -2071,7 +2527,7 @@ std::uint32_t GeometryGraph::createSphereMesh3(const SphereMesh3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createCylinderMesh3(const CylinderMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createCylinderMesh3(const CylinderMesh3Desc& desc) {
     auto height = desc.height;
     auto radiusLow = desc.radiusLow;
     auto radiusHigh = desc.radiusHigh;
@@ -2082,16 +2538,61 @@ std::uint32_t GeometryGraph::createCylinderMesh3(const CylinderMesh3Desc& desc) 
     requirePositive(radiusLow, "mesh cylinder lower radius must be positive");
     requireNonNegative(radiusHigh, "mesh cylinder upper radius must be non-negative");
     if (circularSegments < 0) throw std::invalid_argument("segments must be non-negative");
+    const auto axisParam = requireValidAxis3(desc.axis, "CylinderMesh3");
     auto item = makeNode(GeometryNodeKind::CylinderMesh3);
     item.scalar = height;
     item.scalar2 = radiusLow;
     item.scalar3 = radiusHigh;
     item.integerParameter = static_cast<std::uint32_t>(circularSegments);
+    item.axisParameter = axisParam;
     item.boxMaximum.x = centered ? 1.0 : 0.0;
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createExtrudeCircleMesh3(const ExtrudeCircleMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createStrutMesh3(const StrutMesh3Desc& desc) {
+    requireFinite(desc.startMeters);
+    requireFinite(desc.endMeters);
+    requirePositive(desc.radiusStartMeters, "StrutMesh3 radiusStartMeters must be positive");
+    requireNonNegative(desc.radiusEndMeters, "StrutMesh3 radiusEndMeters must be non-negative");
+    if (desc.circularSegments < 0) throw std::invalid_argument("StrutMesh3 circularSegments must be non-negative");
+    const double dx = desc.endMeters.x - desc.startMeters.x;
+    const double dy = desc.endMeters.y - desc.startMeters.y;
+    const double dz = desc.endMeters.z - desc.startMeters.z;
+    if (std::sqrt(dx * dx + dy * dy + dz * dz) <= 1e-9) {
+        throw std::invalid_argument("StrutMesh3 startMeters and endMeters must be distinct");
+    }
+    auto item = makeNode(GeometryNodeKind::StrutMesh3);
+    item.point3 = desc.startMeters;
+    item.boxMaximum = desc.endMeters;
+    item.scalar = desc.radiusStartMeters;
+    item.scalar2 = desc.radiusEndMeters;
+    item.integerParameter = static_cast<std::uint32_t>(desc.circularSegments);
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifyStrutMesh3(const ModifyStrutMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::StrutMesh3) throw std::invalid_argument("node is not StrutMesh3");
+    requireFinite(desc.startMeters);
+    requireFinite(desc.endMeters);
+    requirePositive(desc.radiusStartMeters, "StrutMesh3 radiusStartMeters must be positive");
+    requireNonNegative(desc.radiusEndMeters, "StrutMesh3 radiusEndMeters must be non-negative");
+    if (desc.circularSegments < 0) throw std::invalid_argument("StrutMesh3 circularSegments must be non-negative");
+    const double dx = desc.endMeters.x - desc.startMeters.x;
+    const double dy = desc.endMeters.y - desc.startMeters.y;
+    const double dz = desc.endMeters.z - desc.startMeters.z;
+    if (std::sqrt(dx * dx + dy * dy + dz * dz) <= 1e-9) {
+        throw std::invalid_argument("StrutMesh3 startMeters and endMeters must be distinct");
+    }
+    n.point3 = desc.startMeters;
+    n.boxMaximum = desc.endMeters;
+    n.scalar = desc.radiusStartMeters;
+    n.scalar2 = desc.radiusEndMeters;
+    n.integerParameter = static_cast<std::uint32_t>(desc.circularSegments);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createExtrudeCircleMesh3(const ExtrudeCircleMesh3Desc& desc) {
     auto circle = desc.circle;
     auto height = desc.height;
     auto circularSegments = desc.circularSegments;
@@ -2108,7 +2609,7 @@ std::uint32_t GeometryGraph::createExtrudeCircleMesh3(const ExtrudeCircleMesh3De
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createExtrudeRectangleMesh3(const ExtrudeRectangleMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createExtrudeRectangleMesh3(const ExtrudeRectangleMesh3Desc& desc) {
     auto rectangle = desc.rectangle;
     auto height = desc.height;
 
@@ -2122,7 +2623,7 @@ std::uint32_t GeometryGraph::createExtrudeRectangleMesh3(const ExtrudeRectangleM
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createRevolveCircleMesh3(const RevolveCircleMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createRevolveCircleMesh3(const RevolveCircleMesh3Desc& desc) {
     auto circle = desc.circle;
     auto revolveDegrees = desc.revolveDegrees;
     auto circularSegments = desc.circularSegments;
@@ -2138,7 +2639,7 @@ std::uint32_t GeometryGraph::createRevolveCircleMesh3(const RevolveCircleMesh3De
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createTransformMesh3(const TransformMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createTransformMesh3(const TransformMesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto translation = desc.translation;
     auto rotationDegrees = desc.rotationDegrees;
@@ -2161,7 +2662,7 @@ std::uint32_t GeometryGraph::createTransformMesh3(const TransformMesh3Desc& desc
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createMirrorMesh3(const MirrorMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createMirrorMesh3(const MirrorMesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto normal = desc.normal;
 
@@ -2176,7 +2677,7 @@ std::uint32_t GeometryGraph::createMirrorMesh3(const MirrorMesh3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createTrimMesh3(const TrimMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createTrimMesh3(const TrimMesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto normal = desc.normal;
     auto originOffset = desc.originOffset;
@@ -2194,7 +2695,7 @@ std::uint32_t GeometryGraph::createTrimMesh3(const TrimMesh3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createHullMesh3(std::uint32_t meshNode) {
+std::uint32_t GeoArtDag::createHullMesh3(std::uint32_t meshNode) {
     requireInput(meshNode, AssetKind::Mesh3d);
     auto item = makeNode(GeometryNodeKind::HullMesh3);
     item.inputCount = 1;
@@ -2202,7 +2703,7 @@ std::uint32_t GeometryGraph::createHullMesh3(std::uint32_t meshNode) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createRefineMesh3(const RefineMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createRefineMesh3(const RefineMesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto maxEdgeLength = desc.maxEdgeLength;
 
@@ -2215,7 +2716,7 @@ std::uint32_t GeometryGraph::createRefineMesh3(const RefineMesh3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createRemesh3(const Remesh3Desc& desc) {
+std::uint32_t GeoArtDag::createRemesh3(const Remesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto targetEdgeLength = desc.targetEdgeLength;
     auto iterations = desc.iterations;
@@ -2231,7 +2732,7 @@ std::uint32_t GeometryGraph::createRemesh3(const Remesh3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createSmoothMesh3(const SmoothMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createSmoothMesh3(const SmoothMesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto timeStep = desc.timeStep;
     auto iterations = desc.iterations;
@@ -2247,7 +2748,7 @@ std::uint32_t GeometryGraph::createSmoothMesh3(const SmoothMesh3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createRepairMesh3(std::uint32_t meshNode) {
+std::uint32_t GeoArtDag::createRepairMesh3(std::uint32_t meshNode) {
     requireInput(meshNode, AssetKind::Mesh3d);
     auto item = makeNode(GeometryNodeKind::RepairMesh3);
     item.inputCount = 1;
@@ -2255,7 +2756,7 @@ std::uint32_t GeometryGraph::createRepairMesh3(std::uint32_t meshNode) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createTorusMesh3(const TorusMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createTorusMesh3(const TorusMesh3Desc& desc) {
     auto majorRadius = desc.majorRadius;
     auto minorRadius = desc.minorRadius;
     auto circularSegments = desc.circularSegments;
@@ -2265,14 +2766,16 @@ std::uint32_t GeometryGraph::createTorusMesh3(const TorusMesh3Desc& desc) {
     if (!(majorRadius > minorRadius))
         throw std::invalid_argument("mesh torus major radius must exceed minor radius");
     if (circularSegments < 0) throw std::invalid_argument("segments must be non-negative");
+    const auto axisParam = requireValidAxis3(desc.axis, "TorusMesh3");
     auto item = makeNode(GeometryNodeKind::TorusMesh3);
     item.scalar = majorRadius;
     item.scalar2 = minorRadius;
     item.integerParameter = static_cast<std::uint32_t>(circularSegments);
+    item.axisParameter = axisParam;
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createScrewMesh3(const ScrewMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createScrewMesh3(const ScrewMesh3Desc& desc) {
     auto length = desc.length;
     auto majorRadius = desc.majorRadius;
     auto minorRadius = desc.minorRadius;
@@ -2287,6 +2790,7 @@ std::uint32_t GeometryGraph::createScrewMesh3(const ScrewMesh3Desc& desc) {
     if (!(majorRadius > minorRadius))
         throw std::invalid_argument("mesh screw major radius must exceed minor radius");
     if (circularSegments < 0) throw std::invalid_argument("segments must be non-negative");
+    const auto axisParam = requireValidAxis3(desc.axis, "ScrewMesh3");
     auto item = makeNode(GeometryNodeKind::ScrewMesh3);
     item.scalar = length;
     item.scalar2 = majorRadius;
@@ -2294,10 +2798,11 @@ std::uint32_t GeometryGraph::createScrewMesh3(const ScrewMesh3Desc& desc) {
     item.point3.x = pitch;
     item.boxMaximum.x = centered ? 1.0 : 0.0;
     item.integerParameter = static_cast<std::uint32_t>(circularSegments);
+    item.axisParameter = axisParam;
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createSimplifyMesh3(const SimplifyMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createSimplifyMesh3(const SimplifyMesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto targetRatio = desc.targetRatio;
 
@@ -2312,7 +2817,7 @@ std::uint32_t GeometryGraph::createSimplifyMesh3(const SimplifyMesh3Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createSmoothRefineMesh3(const SmoothRefineMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createSmoothRefineMesh3(const SmoothRefineMesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto minSharpAngleDeg = desc.minSharpAngleDeg;
     auto minSmoothness = desc.minSmoothness;
@@ -2333,7 +2838,7 @@ std::uint32_t GeometryGraph::createSmoothRefineMesh3(const SmoothRefineMesh3Desc
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createFillHolesMesh3(std::uint32_t meshNode) {
+std::uint32_t GeoArtDag::createFillHolesMesh3(std::uint32_t meshNode) {
     requireInput(meshNode, AssetKind::Mesh3d);
     auto item = makeNode(GeometryNodeKind::FillHolesMesh3);
     item.inputCount = 1;
@@ -2341,7 +2846,7 @@ std::uint32_t GeometryGraph::createFillHolesMesh3(std::uint32_t meshNode) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createKeepLargestMesh3(std::uint32_t meshNode) {
+std::uint32_t GeoArtDag::createKeepLargestMesh3(std::uint32_t meshNode) {
     requireInput(meshNode, AssetKind::Mesh3d);
     auto item = makeNode(GeometryNodeKind::KeepLargestMesh3);
     item.inputCount = 1;
@@ -2349,7 +2854,7 @@ std::uint32_t GeometryGraph::createKeepLargestMesh3(std::uint32_t meshNode) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createMeasureMesh3(std::uint32_t meshNode) {
+std::uint32_t GeoArtDag::createMeasureMesh3(std::uint32_t meshNode) {
     requireInput(meshNode, AssetKind::Mesh3d);
     auto item = makeNode(GeometryNodeKind::MeasureMesh3);
     item.inputCount = 1;
@@ -2357,7 +2862,7 @@ std::uint32_t GeometryGraph::createMeasureMesh3(std::uint32_t meshNode) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createMeshBoolean3(const MeshBoolean3Desc& desc) {
+std::uint32_t GeoArtDag::createMeshBoolean3(const MeshBoolean3Desc& desc) {
     auto a = desc.a;
     auto b = desc.b;
     auto operation = desc.operation;
@@ -2375,7 +2880,7 @@ std::uint32_t GeometryGraph::createMeshBoolean3(const MeshBoolean3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createValidateMesh3(std::uint32_t meshNode) {
+std::uint32_t GeoArtDag::createValidateMesh3(std::uint32_t meshNode) {
     requireInput(meshNode, AssetKind::Mesh3d);
     auto item = makeNode(GeometryNodeKind::ValidateMesh3);
     item.inputCount = 1;
@@ -2383,7 +2888,7 @@ std::uint32_t GeometryGraph::createValidateMesh3(std::uint32_t meshNode) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPipePathBrep3(const PipePathBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createPipePathBrep3(const PipePathBrep3Desc& desc) {
     auto spinePoints = desc.spinePoints;
     auto radius = desc.radius;
 
@@ -2396,7 +2901,7 @@ std::uint32_t GeometryGraph::createPipePathBrep3(const PipePathBrep3Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createOffsetBrep3(const OffsetBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createOffsetBrep3(const OffsetBrep3Desc& desc) {
     auto brep = desc.brep;
     auto offset = desc.offset;
 
@@ -2409,7 +2914,7 @@ std::uint32_t GeometryGraph::createOffsetBrep3(const OffsetBrep3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createSliceBrepPlane3(const SliceBrepPlane3Desc& desc) {
+std::uint32_t GeoArtDag::createSliceBrepPlane3(const SliceBrepPlane3Desc& desc) {
     auto brep = desc.brep;
     auto planePoint = desc.planePoint;
     auto planeNormal = desc.planeNormal;
@@ -2428,7 +2933,7 @@ std::uint32_t GeometryGraph::createSliceBrepPlane3(const SliceBrepPlane3Desc& de
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createSubdivideLoopMesh3(const SubdivideLoopMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createSubdivideLoopMesh3(const SubdivideLoopMesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto iterations = desc.iterations;
 
@@ -2440,7 +2945,7 @@ std::uint32_t GeometryGraph::createSubdivideLoopMesh3(const SubdivideLoopMesh3De
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createExtrudePolygon2Mesh3(const ExtrudePolygon2Mesh3Desc& desc) {
+std::uint32_t GeoArtDag::createExtrudePolygon2Mesh3(const ExtrudePolygon2Mesh3Desc& desc) {
     auto polygon = desc.polygon;
     auto height = desc.height;
     auto centered = desc.centered;
@@ -2455,7 +2960,7 @@ std::uint32_t GeometryGraph::createExtrudePolygon2Mesh3(const ExtrudePolygon2Mes
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createMorphPolygon2Mesh3(const MorphPolygon2Mesh3Desc& desc) {
+std::uint32_t GeoArtDag::createMorphPolygon2Mesh3(const MorphPolygon2Mesh3Desc& desc) {
     auto polyA = desc.polyA;
     auto polyB = desc.polyB;
     auto t = desc.t;
@@ -2479,7 +2984,7 @@ std::uint32_t GeometryGraph::createMorphPolygon2Mesh3(const MorphPolygon2Mesh3De
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createMorphMesh3(const MorphMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createMorphMesh3(const MorphMesh3Desc& desc) {
     auto meshA = desc.meshA;
     auto meshB = desc.meshB;
     auto t = desc.t;
@@ -2490,7 +2995,7 @@ std::uint32_t GeometryGraph::createMorphMesh3(const MorphMesh3Desc& desc) {
     return createMorph3({.nodeA = meshA, .nodeB = meshB, .t = t, .voxelEdgeLength = voxelEdgeLength, .brepTolerance = 0.02});
 }
 
-std::uint32_t GeometryGraph::createMorphBrep3(const MorphBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createMorphBrep3(const MorphBrep3Desc& desc) {
     auto brepA = desc.brepA;
     auto brepB = desc.brepB;
     auto t = desc.t;
@@ -2502,7 +3007,7 @@ std::uint32_t GeometryGraph::createMorphBrep3(const MorphBrep3Desc& desc) {
     return createMorph3({.nodeA = brepA, .nodeB = brepB, .t = t, .voxelEdgeLength = voxelEdgeLength, .brepTolerance = brepTolerance});
 }
 
-std::uint32_t GeometryGraph::createMorph3(const Morph3Desc& desc) {
+std::uint32_t GeoArtDag::createMorph3(const Morph3Desc& desc) {
     auto nodeA = desc.nodeA;
     auto nodeB = desc.nodeB;
     auto t = desc.t;
@@ -2530,7 +3035,7 @@ std::uint32_t GeometryGraph::createMorph3(const Morph3Desc& desc) {
     return append(std::move(item));
 }
 
-void GeometryGraph::modifyMorphProgress(const ModifyMorphProgressDesc& desc) {
+void GeoArtDag::modifyMorphProgress(const ModifyMorphProgressDesc& desc) {
     auto morphNodeId = desc.morphNodeId;
     auto t = desc.t;
 
@@ -2545,7 +3050,7 @@ void GeometryGraph::modifyMorphProgress(const ModifyMorphProgressDesc& desc) {
     markDirty(morphNodeId);
 }
 
-std::uint32_t GeometryGraph::createScrewBrep3(const ScrewBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createScrewBrep3(const ScrewBrep3Desc& desc) {
     auto length = desc.length;
     auto majorRadius = desc.majorRadius;
     auto minorRadius = desc.minorRadius;
@@ -2564,7 +3069,7 @@ std::uint32_t GeometryGraph::createScrewBrep3(const ScrewBrep3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createExtrudePolygon2Brep3(const ExtrudePolygon2Brep3Desc& desc) {
+std::uint32_t GeoArtDag::createExtrudePolygon2Brep3(const ExtrudePolygon2Brep3Desc& desc) {
     auto polygon = desc.polygon;
     auto height = desc.height;
     auto centered = desc.centered;
@@ -2579,7 +3084,7 @@ std::uint32_t GeometryGraph::createExtrudePolygon2Brep3(const ExtrudePolygon2Bre
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createMorphPolygon2Brep3(const MorphPolygon2Brep3Desc& desc) {
+std::uint32_t GeoArtDag::createMorphPolygon2Brep3(const MorphPolygon2Brep3Desc& desc) {
     auto polyA = desc.polyA;
     auto polyB = desc.polyB;
     auto t = desc.t;
@@ -2604,7 +3109,7 @@ std::uint32_t GeometryGraph::createMorphPolygon2Brep3(const MorphPolygon2Brep3De
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createHullBrep3(std::uint32_t brep) {
+std::uint32_t GeoArtDag::createHullBrep3(std::uint32_t brep) {
     requireInput(brep, AssetKind::Brep3d);
     auto item = makeNode(GeometryNodeKind::HullBrep3);
     item.inputCount = 1;
@@ -2612,7 +3117,7 @@ std::uint32_t GeometryGraph::createHullBrep3(std::uint32_t brep) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createMeshToBrep3(const MeshToBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createMeshToBrep3(const MeshToBrep3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto tolerance = desc.tolerance;
 
@@ -2625,7 +3130,7 @@ std::uint32_t GeometryGraph::createMeshToBrep3(const MeshToBrep3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createConeMesh3(const ConeMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createConeMesh3(const ConeMesh3Desc& desc) {
     auto radiusLow = desc.radiusLow;
     auto radiusHigh = desc.radiusHigh;
     auto height = desc.height;
@@ -2637,15 +3142,17 @@ std::uint32_t GeometryGraph::createConeMesh3(const ConeMesh3Desc& desc) {
     if (radiusLow <= 0.0 && radiusHigh <= 0.0) throw std::invalid_argument("ConeMesh3 radii cannot both be zero");
     requirePositive(height, "ConeMesh3 height must be positive");
     if (circularSegments < 0) throw std::invalid_argument("circularSegments must be non-negative");
+    const auto axisParam = requireValidAxis3(desc.axis, "ConeMesh3");
     auto item = makeNode(GeometryNodeKind::ConeMesh3);
     item.scalar = height;
     item.scalar2 = radiusLow;
     item.scalar3 = radiusHigh;
     item.integerParameter = (static_cast<std::uint32_t>(circularSegments) << 1U) | (centered ? 1U : 0U);
+    item.axisParameter = axisParam;
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createWedgeMesh3(const WedgeMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createWedgeMesh3(const WedgeMesh3Desc& desc) {
     auto dx = desc.dx;
     auto dy = desc.dy;
     auto dz = desc.dz;
@@ -2661,7 +3168,7 @@ std::uint32_t GeometryGraph::createWedgeMesh3(const WedgeMesh3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createRevolveRectangleMesh3(const RevolveRectangleMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createRevolveRectangleMesh3(const RevolveRectangleMesh3Desc& desc) {
     auto rectangle = desc.rectangle;
     auto revolveDegrees = desc.revolveDegrees;
     auto circularSegments = desc.circularSegments;
@@ -2677,7 +3184,7 @@ std::uint32_t GeometryGraph::createRevolveRectangleMesh3(const RevolveRectangleM
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createLoftCirclesMesh3(const LoftCirclesMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createLoftCirclesMesh3(const LoftCirclesMesh3Desc& desc) {
     auto circle0 = desc.circle0;
     auto z0 = desc.z0;
     auto circle1 = desc.circle1;
@@ -2696,7 +3203,7 @@ std::uint32_t GeometryGraph::createLoftCirclesMesh3(const LoftCirclesMesh3Desc& 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createLoftRectanglesMesh3(const LoftRectanglesMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createLoftRectanglesMesh3(const LoftRectanglesMesh3Desc& desc) {
     auto rect0 = desc.rect0;
     auto z0 = desc.z0;
     auto rect1 = desc.rect1;
@@ -2715,7 +3222,7 @@ std::uint32_t GeometryGraph::createLoftRectanglesMesh3(const LoftRectanglesMesh3
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createSweepCircleMesh3(const SweepCircleMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createSweepCircleMesh3(const SweepCircleMesh3Desc& desc) {
     auto circle = desc.circle;
     auto start = desc.start;
     auto end = desc.end;
@@ -2731,7 +3238,7 @@ std::uint32_t GeometryGraph::createSweepCircleMesh3(const SweepCircleMesh3Desc& 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createPipePathMesh3(const PipePathMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createPipePathMesh3(const PipePathMesh3Desc& desc) {
     auto spinePoints = desc.spinePoints;
     auto radius = desc.radius;
 
@@ -2744,7 +3251,7 @@ std::uint32_t GeometryGraph::createPipePathMesh3(const PipePathMesh3Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createOffsetMesh3(const OffsetMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createOffsetMesh3(const OffsetMesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto offset = desc.offset;
     auto voxelEdgeLength = desc.voxelEdgeLength;
@@ -2760,7 +3267,7 @@ std::uint32_t GeometryGraph::createOffsetMesh3(const OffsetMesh3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createShellMesh3(const ShellMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createShellMesh3(const ShellMesh3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto thickness = desc.thickness;
     auto voxelEdgeLength = desc.voxelEdgeLength;
@@ -2776,7 +3283,7 @@ std::uint32_t GeometryGraph::createShellMesh3(const ShellMesh3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createSliceMeshPlane3(const SliceMeshPlane3Desc& desc) {
+std::uint32_t GeoArtDag::createSliceMeshPlane3(const SliceMeshPlane3Desc& desc) {
     auto meshNode = desc.meshNode;
     auto planePoint = desc.planePoint;
     auto planeNormal = desc.planeNormal;
@@ -2796,7 +3303,7 @@ std::uint32_t GeometryGraph::createSliceMeshPlane3(const SliceMeshPlane3Desc& de
     return append(std::move(item));
 }
 
-void GeometryGraph::modifyTransformMesh3(const ModifyTransformMesh3Desc& desc) {
+void GeoArtDag::modifyTransformMesh3(const ModifyTransformMesh3Desc& desc) {
     auto nodeId = desc.nodeId;
     auto translation = desc.translation;
     auto rotationDegrees = desc.rotationDegrees;
@@ -2818,38 +3325,1292 @@ void GeometryGraph::modifyTransformMesh3(const ModifyTransformMesh3Desc& desc) {
     markDirty(nodeId);
 }
 
-void GeometryGraph::modifyMaterial(std::uint32_t nodeId, std::uint32_t materialId) {
+// ============================================================================
+// Extended Blender-style Artistic Mesh3 create/modify DAG nodes (30 nodes)
+// ============================================================================
+
+std::uint32_t GeoArtDag::createSubdivideCatmullClarkMesh3(const SubdivideCatmullClarkMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    auto item = makeNode(GeometryNodeKind::SubdivideCatmullClarkMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.integerParameter = std::max(1U, desc.iterations);
+    return append(std::move(item));
+}
+void GeoArtDag::modifySubdivideCatmullClarkMesh3(const ModifySubdivideCatmullClarkMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SubdivideCatmullClarkMesh3) throw std::invalid_argument("node is not SubdivideCatmullClarkMesh3");
+    n.integerParameter = std::max(1U, desc.iterations);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSubdivideDooSabinMesh3(const SubdivideDooSabinMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    auto item = makeNode(GeometryNodeKind::SubdivideDooSabinMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.integerParameter = std::max(1U, desc.iterations);
+    return append(std::move(item));
+}
+void GeoArtDag::modifySubdivideDooSabinMesh3(const ModifySubdivideDooSabinMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SubdivideDooSabinMesh3) throw std::invalid_argument("node is not SubdivideDooSabinMesh3");
+    n.integerParameter = std::max(1U, desc.iterations);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSubdivideSqrt3Mesh3(const SubdivideSqrt3Mesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    auto item = makeNode(GeometryNodeKind::SubdivideSqrt3Mesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.integerParameter = std::max(1U, desc.iterations);
+    return append(std::move(item));
+}
+void GeoArtDag::modifySubdivideSqrt3Mesh3(const ModifySubdivideSqrt3Mesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SubdivideSqrt3Mesh3) throw std::invalid_argument("node is not SubdivideSqrt3Mesh3");
+    n.integerParameter = std::max(1U, desc.iterations);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createDualMesh3(const DualMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    auto item = makeNode(GeometryNodeKind::DualMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyDualMesh3(const ModifyDualMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::DualMesh3) throw std::invalid_argument("node is not DualMesh3");
+    static_cast<void>(requireNode(desc.meshNode));
+    n.inputs[0] = desc.meshNode;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createPokeFacesMesh3(const PokeFacesMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    if (!std::isfinite(desc.pokeOffsetMeters)) throw std::invalid_argument("poke offset must be finite");
+    auto item = makeNode(GeometryNodeKind::PokeFacesMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.pokeOffsetMeters;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyPokeFacesMesh3(const ModifyPokeFacesMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::PokeFacesMesh3) throw std::invalid_argument("node is not PokeFacesMesh3");
+    if (!std::isfinite(desc.pokeOffsetMeters)) throw std::invalid_argument("poke offset must be finite");
+    n.scalar = desc.pokeOffsetMeters;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createBendMesh3(const BendMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    if (!std::isfinite(desc.angleRadians)) throw std::invalid_argument("bend angle must be finite");
+    const auto axisParam = requireValidAxis3(desc.axis, "BendMesh3");
+    auto item = makeNode(GeometryNodeKind::BendMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.axisParameter = axisParam; item.scalar = desc.angleRadians;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyBendMesh3(const ModifyBendMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::BendMesh3) throw std::invalid_argument("node is not BendMesh3");
+    if (!std::isfinite(desc.angleRadians)) throw std::invalid_argument("bend angle must be finite");
+    n.axisParameter = requireValidAxis3(desc.axis, "ModifyBendMesh3"); n.scalar = desc.angleRadians;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createTwistMesh3(const TwistMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    if (!std::isfinite(desc.angleRadians)) throw std::invalid_argument("twist angle must be finite");
+    const auto axisParam = requireValidAxis3(desc.axis, "TwistMesh3");
+    auto item = makeNode(GeometryNodeKind::TwistMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.axisParameter = axisParam; item.scalar = desc.angleRadians;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyTwistMesh3(const ModifyTwistMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::TwistMesh3) throw std::invalid_argument("node is not TwistMesh3");
+    if (!std::isfinite(desc.angleRadians)) throw std::invalid_argument("twist angle must be finite");
+    n.axisParameter = requireValidAxis3(desc.axis, "ModifyTwistMesh3"); n.scalar = desc.angleRadians;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createTaperMesh3(const TaperMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    if (!std::isfinite(desc.factor)) throw std::invalid_argument("taper factor must be finite");
+    const auto axisParam = requireValidAxis3(desc.axis, "TaperMesh3");
+    auto item = makeNode(GeometryNodeKind::TaperMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.axisParameter = axisParam; item.scalar = desc.factor;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyTaperMesh3(const ModifyTaperMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::TaperMesh3) throw std::invalid_argument("node is not TaperMesh3");
+    if (!std::isfinite(desc.factor)) throw std::invalid_argument("taper factor must be finite");
+    n.axisParameter = requireValidAxis3(desc.axis, "ModifyTaperMesh3"); n.scalar = desc.factor;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createShearMesh3(const ShearMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    if (!std::isfinite(desc.factorX) || !std::isfinite(desc.factorY)) throw std::invalid_argument("shear factors must be finite");
+    const auto axisParam = requireValidAxis3(desc.axis, "ShearMesh3");
+    auto item = makeNode(GeometryNodeKind::ShearMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.axisParameter = axisParam; item.scalar = desc.factorX; item.scalar2 = desc.factorY;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyShearMesh3(const ModifyShearMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::ShearMesh3) throw std::invalid_argument("node is not ShearMesh3");
+    if (!std::isfinite(desc.factorX) || !std::isfinite(desc.factorY)) throw std::invalid_argument("shear factors must be finite");
+    n.axisParameter = requireValidAxis3(desc.axis, "ModifyShearMesh3"); n.scalar = desc.factorX; n.scalar2 = desc.factorY;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createWaveDeformMesh3(const WaveDeformMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requirePositive(desc.wavelengthMeters, "wave wavelength must be positive");
+    auto item = makeNode(GeometryNodeKind::WaveDeformMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.amplitudeMeters; item.scalar2 = desc.wavelengthMeters; item.scalar3 = desc.phaseRadians;
+    item.integerParameter = desc.radial ? 1U : 0U;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyWaveDeformMesh3(const ModifyWaveDeformMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::WaveDeformMesh3) throw std::invalid_argument("node is not WaveDeformMesh3");
+    requirePositive(desc.wavelengthMeters, "wave wavelength must be positive");
+    n.scalar = desc.amplitudeMeters; n.scalar2 = desc.wavelengthMeters; n.scalar3 = desc.phaseRadians;
+    n.integerParameter = desc.radial ? 1U : 0U;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createDisplaceNoiseMesh3(const DisplaceNoiseMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    auto item = makeNode(GeometryNodeKind::DisplaceNoiseMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.amplitudeMeters; item.scalar2 = desc.frequency;
+    item.integerParameter = std::max(1U, desc.octaves); item.integerParameter2 = desc.seed;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyDisplaceNoiseMesh3(const ModifyDisplaceNoiseMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::DisplaceNoiseMesh3) throw std::invalid_argument("node is not DisplaceNoiseMesh3");
+    n.scalar = desc.amplitudeMeters; n.scalar2 = desc.frequency;
+    n.integerParameter = std::max(1U, desc.octaves); n.integerParameter2 = desc.seed;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSpherifyMesh3(const SpherifyMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requirePositive(desc.radiusMeters, "spherify radius must be positive");
+    requireFinite(desc.centerMeters);
+    auto item = makeNode(GeometryNodeKind::SpherifyMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.radiusMeters; item.scalar2 = desc.factor; item.point3 = desc.centerMeters;
+    return append(std::move(item));
+}
+void GeoArtDag::modifySpherifyMesh3(const ModifySpherifyMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SpherifyMesh3) throw std::invalid_argument("node is not SpherifyMesh3");
+    requirePositive(desc.radiusMeters, "spherify radius must be positive");
+    requireFinite(desc.centerMeters);
+    n.scalar = desc.radiusMeters; n.scalar2 = desc.factor; n.point3 = desc.centerMeters;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createLatticeDeformMesh3(const LatticeDeformMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    auto item = makeNode(GeometryNodeKind::LatticeDeformMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.bulgeX; item.scalar2 = desc.bulgeY; item.scalar3 = desc.bulgeZ; item.scalar4 = desc.bendFactor;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyLatticeDeformMesh3(const ModifyLatticeDeformMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::LatticeDeformMesh3) throw std::invalid_argument("node is not LatticeDeformMesh3");
+    n.scalar = desc.bulgeX; n.scalar2 = desc.bulgeY; n.scalar3 = desc.bulgeZ; n.scalar4 = desc.bendFactor;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createArrayLinearMesh3(const ArrayLinearMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requireFinite(desc.offsetMeters);
+    requirePositive(desc.stepScale, "array stepScale must be positive");
+    auto item = makeNode(GeometryNodeKind::ArrayLinearMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.integerParameter = std::max(1U, desc.count); item.point3 = desc.offsetMeters; item.scalar = desc.stepScale;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyArrayLinearMesh3(const ModifyArrayLinearMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::ArrayLinearMesh3) throw std::invalid_argument("node is not ArrayLinearMesh3");
+    requireFinite(desc.offsetMeters);
+    requirePositive(desc.stepScale, "array stepScale must be positive");
+    n.integerParameter = std::max(1U, desc.count); n.point3 = desc.offsetMeters; n.scalar = desc.stepScale;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createArrayRadialMesh3(const ArrayRadialMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requireFinite(desc.centerMeters);
+    const auto axisParam = requireValidAxis3(desc.axis, "ArrayRadialMesh3");
+    auto item = makeNode(GeometryNodeKind::ArrayRadialMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.integerParameter = std::max(1U, desc.count); item.axisParameter = axisParam;
+    item.point3 = desc.centerMeters; item.scalar = desc.totalAngleRadians;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyArrayRadialMesh3(const ModifyArrayRadialMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::ArrayRadialMesh3) throw std::invalid_argument("node is not ArrayRadialMesh3");
+    requireFinite(desc.centerMeters);
+    n.integerParameter = std::max(1U, desc.count); n.axisParameter = requireValidAxis3(desc.axis, "ModifyArrayRadialMesh3");
+    n.point3 = desc.centerMeters; n.scalar = desc.totalAngleRadians;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createScatterOnMesh3(const ScatterOnMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.targetMeshNode));
+    static_cast<void>(requireNode(desc.instanceMeshNode));
+    requirePositive(desc.scaleMin, "scatter scaleMin must be positive");
+    if (desc.scaleMax < desc.scaleMin) throw std::invalid_argument("scatter scaleMax must be >= scaleMin");
+    auto item = makeNode(GeometryNodeKind::ScatterOnMesh3);
+    item.inputCount = 2; item.inputs[0] = desc.targetMeshNode; item.inputs[1] = desc.instanceMeshNode;
+    item.integerParameter = std::max(1U, desc.count); item.integerParameter2 = desc.seed;
+    item.scalar = desc.scaleMin; item.scalar2 = desc.scaleMax;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyScatterOnMesh3(const ModifyScatterOnMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::ScatterOnMesh3) throw std::invalid_argument("node is not ScatterOnMesh3");
+    requirePositive(desc.scaleMin, "scatter scaleMin must be positive");
+    if (desc.scaleMax < desc.scaleMin) throw std::invalid_argument("scatter scaleMax must be >= scaleMin");
+    n.integerParameter = std::max(1U, desc.count); n.integerParameter2 = desc.seed;
+    n.scalar = desc.scaleMin; n.scalar2 = desc.scaleMax;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createWireframeMesh3(const WireframeMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requirePositive(desc.thicknessMeters, "wireframe thickness must be positive");
+    auto item = makeNode(GeometryNodeKind::WireframeMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.thicknessMeters; item.integerParameter = std::max(4U, desc.radialSegments);
+    return append(std::move(item));
+}
+void GeoArtDag::modifyWireframeMesh3(const ModifyWireframeMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::WireframeMesh3) throw std::invalid_argument("node is not WireframeMesh3");
+    requirePositive(desc.thicknessMeters, "wireframe thickness must be positive");
+    n.scalar = desc.thicknessMeters; n.integerParameter = std::max(4U, desc.radialSegments);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createBevelEdgesMesh3(const BevelEdgesMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requirePositive(desc.widthMeters, "bevel width must be positive");
+    auto item = makeNode(GeometryNodeKind::BevelEdgesMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.widthMeters; item.scalar2 = desc.angleThresholdRadians;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyBevelEdgesMesh3(const ModifyBevelEdgesMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::BevelEdgesMesh3) throw std::invalid_argument("node is not BevelEdgesMesh3");
+    requirePositive(desc.widthMeters, "bevel width must be positive");
+    n.scalar = desc.widthMeters; n.scalar2 = desc.angleThresholdRadians;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createExtrudeFacesMesh3(const ExtrudeFacesMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requirePositive(desc.scaleFactor, "extrude scaleFactor must be positive");
+    auto item = makeNode(GeometryNodeKind::ExtrudeFacesMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.distanceMeters; item.scalar2 = desc.scaleFactor;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyExtrudeFacesMesh3(const ModifyExtrudeFacesMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::ExtrudeFacesMesh3) throw std::invalid_argument("node is not ExtrudeFacesMesh3");
+    requirePositive(desc.scaleFactor, "extrude scaleFactor must be positive");
+    n.scalar = desc.distanceMeters; n.scalar2 = desc.scaleFactor;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createInsetFacesMesh3(const InsetFacesMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    auto item = makeNode(GeometryNodeKind::InsetFacesMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.thicknessFactor; item.scalar2 = desc.depthMeters;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyInsetFacesMesh3(const ModifyInsetFacesMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::InsetFacesMesh3) throw std::invalid_argument("node is not InsetFacesMesh3");
+    n.scalar = desc.thicknessFactor; n.scalar2 = desc.depthMeters;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createShrinkwrapMesh3(const ShrinkwrapMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.sourceMeshNode));
+    static_cast<void>(requireNode(desc.targetMeshNode));
+    auto item = makeNode(GeometryNodeKind::ShrinkwrapMesh3);
+    item.inputCount = 2; item.inputs[0] = desc.sourceMeshNode; item.inputs[1] = desc.targetMeshNode;
+    item.scalar = desc.offsetMeters; item.scalar2 = desc.blendFactor;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyShrinkwrapMesh3(const ModifyShrinkwrapMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::ShrinkwrapMesh3) throw std::invalid_argument("node is not ShrinkwrapMesh3");
+    n.scalar = desc.offsetMeters; n.scalar2 = desc.blendFactor;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createFairMesh3(const FairMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requirePositive(desc.regionRadiusMeters, "fair region radius must be positive");
+    requireFinite(desc.centerMeters);
+    auto item = makeNode(GeometryNodeKind::FairMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.regionRadiusMeters; item.point3 = desc.centerMeters;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyFairMesh3(const ModifyFairMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::FairMesh3) throw std::invalid_argument("node is not FairMesh3");
+    requirePositive(desc.regionRadiusMeters, "fair region radius must be positive");
+    requireFinite(desc.centerMeters);
+    n.scalar = desc.regionRadiusMeters; n.point3 = desc.centerMeters;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createVoxelizeRemeshMesh3(const VoxelizeRemeshMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requirePositive(desc.voxelSizeMeters, "voxel size must be positive");
+    auto item = makeNode(GeometryNodeKind::VoxelizeRemeshMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.voxelSizeMeters;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyVoxelizeRemeshMesh3(const ModifyVoxelizeRemeshMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::VoxelizeRemeshMesh3) throw std::invalid_argument("node is not VoxelizeRemeshMesh3");
+    requirePositive(desc.voxelSizeMeters, "voxel size must be positive");
+    n.scalar = desc.voxelSizeMeters;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createFlipNormalsMesh3(const FlipNormalsMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    auto item = makeNode(GeometryNodeKind::FlipNormalsMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyFlipNormalsMesh3(const ModifyFlipNormalsMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::FlipNormalsMesh3) throw std::invalid_argument("node is not FlipNormalsMesh3");
+    static_cast<void>(requireNode(desc.meshNode));
+    n.inputs[0] = desc.meshNode;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createIcosphereMesh3(const IcosphereMesh3Desc& desc) {
+    requirePositive(desc.radiusMeters, "icosphere radius must be positive");
+    requireFinite(desc.centerMeters);
+    auto item = makeNode(GeometryNodeKind::IcosphereMesh3);
+    item.scalar = desc.radiusMeters; item.integerParameter = desc.subdivisions; item.point3 = desc.centerMeters;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyIcosphereMesh3(const ModifyIcosphereMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::IcosphereMesh3) throw std::invalid_argument("node is not IcosphereMesh3");
+    requirePositive(desc.radiusMeters, "icosphere radius must be positive");
+    requireFinite(desc.centerMeters);
+    n.scalar = desc.radiusMeters; n.integerParameter = desc.subdivisions; n.point3 = desc.centerMeters;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createGridMesh3(const GridMesh3Desc& desc) {
+    requirePositive(desc.sizeUMeters, "grid sizeU must be positive");
+    requirePositive(desc.sizeVMeters, "grid sizeV must be positive");
+    const auto axisParam = requireValidAxis3(desc.normalAxis, "GridMesh3");
+    auto item = makeNode(GeometryNodeKind::GridMesh3);
+    item.scalar = desc.sizeUMeters; item.scalar2 = desc.sizeVMeters;
+    item.integerParameter = std::max(1U, desc.subdivisionsU);
+    item.integerParameter2 = std::max(1U, desc.subdivisionsV);
+    item.axisParameter = axisParam;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyGridMesh3(const ModifyGridMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::GridMesh3) throw std::invalid_argument("node is not GridMesh3");
+    requirePositive(desc.sizeUMeters, "grid sizeU must be positive");
+    requirePositive(desc.sizeVMeters, "grid sizeV must be positive");
+    n.scalar = desc.sizeUMeters; n.scalar2 = desc.sizeVMeters;
+    n.integerParameter = std::max(1U, desc.subdivisionsU);
+    n.integerParameter2 = std::max(1U, desc.subdivisionsV);
+    n.axisParameter = requireValidAxis3(desc.normalAxis, "ModifyGridMesh3");
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createGearMesh3(const GearMesh3Desc& desc) {
+    if (desc.teethCount < 4) throw std::invalid_argument("gear teethCount must be >= 4");
+    requirePositive(desc.outerRadiusMeters, "gear outerRadius must be positive");
+    requirePositive(desc.innerRadiusMeters, "gear innerRadius must be positive");
+    requirePositive(desc.thicknessMeters, "gear thickness must be positive");
+    const auto axisParam = requireValidAxis3(desc.axis, "GearMesh3");
+    auto item = makeNode(GeometryNodeKind::GearMesh3);
+    item.integerParameter = desc.teethCount;
+    item.scalar = desc.outerRadiusMeters; item.scalar2 = desc.innerRadiusMeters;
+    item.scalar3 = desc.thicknessMeters; item.scalar4 = desc.boreRadiusMeters;
+    item.axisParameter = axisParam;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyGearMesh3(const ModifyGearMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::GearMesh3) throw std::invalid_argument("node is not GearMesh3");
+    if (desc.teethCount < 4) throw std::invalid_argument("gear teethCount must be >= 4");
+    n.integerParameter = desc.teethCount;
+    n.scalar = desc.outerRadiusMeters; n.scalar2 = desc.innerRadiusMeters;
+    n.scalar3 = desc.thicknessMeters; n.scalar4 = desc.boreRadiusMeters;
+    n.axisParameter = requireValidAxis3(desc.axis, "ModifyGearMesh3");
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSuperellipsoidMesh3(const SuperellipsoidMesh3Desc& desc) {
+    requirePositive(desc.radiusXMeters, "superellipsoid radiusX must be positive");
+    requirePositive(desc.radiusYMeters, "superellipsoid radiusY must be positive");
+    requirePositive(desc.radiusZMeters, "superellipsoid radiusZ must be positive");
+    requirePositive(desc.e1, "superellipsoid e1 must be positive");
+    requirePositive(desc.e2, "superellipsoid e2 must be positive");
+    auto item = makeNode(GeometryNodeKind::SuperellipsoidMesh3);
+    item.point3 = {desc.radiusXMeters, desc.radiusYMeters, desc.radiusZMeters};
+    item.scalar = desc.e1; item.scalar2 = desc.e2; item.integerParameter = std::max(8U, desc.segments);
+    return append(std::move(item));
+}
+void GeoArtDag::modifySuperellipsoidMesh3(const ModifySuperellipsoidMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SuperellipsoidMesh3) throw std::invalid_argument("node is not SuperellipsoidMesh3");
+    n.point3 = {desc.radiusXMeters, desc.radiusYMeters, desc.radiusZMeters};
+    n.scalar = desc.e1; n.scalar2 = desc.e2; n.integerParameter = std::max(8U, desc.segments);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createMobiusStripMesh3(const MobiusStripMesh3Desc& desc) {
+    requirePositive(desc.radiusMeters, "mobius radius must be positive");
+    requirePositive(desc.widthMeters, "mobius width must be positive");
+    auto item = makeNode(GeometryNodeKind::MobiusStripMesh3);
+    item.scalar = desc.radiusMeters; item.scalar2 = desc.widthMeters; item.scalar3 = desc.thicknessMeters;
+    item.axisParameter = static_cast<std::uint8_t>(std::max(1U, desc.twists));
+    item.integerParameter = std::max(16U, desc.segmentsU);
+    item.integerParameter2 = std::max(2U, desc.segmentsV);
+    return append(std::move(item));
+}
+void GeoArtDag::modifyMobiusStripMesh3(const ModifyMobiusStripMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::MobiusStripMesh3) throw std::invalid_argument("node is not MobiusStripMesh3");
+    n.scalar = desc.radiusMeters; n.scalar2 = desc.widthMeters; n.scalar3 = desc.thicknessMeters;
+    n.axisParameter = static_cast<std::uint8_t>(std::max(1U, desc.twists));
+    n.integerParameter = std::max(16U, desc.segmentsU);
+    n.integerParameter2 = std::max(2U, desc.segmentsV);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createMergeMeshes3(const MergeMeshes3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshA));
+    static_cast<void>(requireNode(desc.meshB));
+    auto item = makeNode(GeometryNodeKind::MergeMeshes3);
+    item.inputCount = 2; item.inputs[0] = desc.meshA; item.inputs[1] = desc.meshB;
+    item.integerParameter = desc.manifoldUnion ? 1U : 0U;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyMergeMeshes3(const ModifyMergeMeshes3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::MergeMeshes3) throw std::invalid_argument("node is not MergeMeshes3");
+    n.integerParameter = desc.manifoldUnion ? 1U : 0U;
+    markDirty(desc.nodeId);
+}
+
+// Category F-I: Extended 16 Blender-style Mesh3 Nodes
+std::uint32_t GeoArtDag::createInflateMesh3(const InflateMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requireFinite(desc.distanceMeters, "inflate distance must be finite");
+    auto item = makeNode(GeometryNodeKind::InflateMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.distanceMeters;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyInflateMesh3(const ModifyInflateMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::InflateMesh3) throw std::invalid_argument("node is not InflateMesh3");
+    requireFinite(desc.distanceMeters, "inflate distance must be finite");
+    n.scalar = desc.distanceMeters;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSculptGrabMesh3(const SculptGrabMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requireFinite(desc.centerMeters);
+    requirePositive(desc.radiusMeters, "sculpt grab radius must be positive");
+    requireFinite(desc.deltaMeters);
+    auto item = makeNode(GeometryNodeKind::SculptGrabMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.point3 = desc.centerMeters; item.boxMaximum = desc.deltaMeters; item.scalar = desc.radiusMeters;
+    return append(std::move(item));
+}
+void GeoArtDag::modifySculptGrabMesh3(const ModifySculptGrabMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SculptGrabMesh3) throw std::invalid_argument("node is not SculptGrabMesh3");
+    requireFinite(desc.centerMeters);
+    requirePositive(desc.radiusMeters, "sculpt grab radius must be positive");
+    requireFinite(desc.deltaMeters);
+    n.point3 = desc.centerMeters; n.boxMaximum = desc.deltaMeters; n.scalar = desc.radiusMeters;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSculptPinchMesh3(const SculptPinchMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requireFinite(desc.centerMeters);
+    requirePositive(desc.radiusMeters, "sculpt pinch radius must be positive");
+    requireFinite(desc.strength, "sculpt pinch strength must be finite");
+    auto item = makeNode(GeometryNodeKind::SculptPinchMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.point3 = desc.centerMeters; item.scalar = desc.radiusMeters; item.scalar2 = desc.strength;
+    return append(std::move(item));
+}
+void GeoArtDag::modifySculptPinchMesh3(const ModifySculptPinchMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SculptPinchMesh3) throw std::invalid_argument("node is not SculptPinchMesh3");
+    requireFinite(desc.centerMeters);
+    requirePositive(desc.radiusMeters, "sculpt pinch radius must be positive");
+    requireFinite(desc.strength, "sculpt pinch strength must be finite");
+    n.point3 = desc.centerMeters; n.scalar = desc.radiusMeters; n.scalar2 = desc.strength;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createFlattenRegionMesh3(const FlattenRegionMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requireFinite(desc.centerMeters);
+    requireFinite(desc.planeNormal);
+    requirePositive(desc.radiusMeters, "flatten radius must be positive");
+    requireFinite(desc.strength, "flatten strength must be finite");
+    const double nl = std::sqrt(desc.planeNormal.x * desc.planeNormal.x +
+                                desc.planeNormal.y * desc.planeNormal.y +
+                                desc.planeNormal.z * desc.planeNormal.z);
+    if (nl <= 1e-12) throw std::invalid_argument("FlattenRegionMesh3 planeNormal must be non-zero");
+    auto item = makeNode(GeometryNodeKind::FlattenRegionMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.point3 = desc.centerMeters; item.boxMaximum = desc.planeNormal;
+    item.scalar = desc.radiusMeters; item.scalar2 = desc.strength;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyFlattenRegionMesh3(const ModifyFlattenRegionMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::FlattenRegionMesh3) throw std::invalid_argument("node is not FlattenRegionMesh3");
+    requireFinite(desc.centerMeters);
+    requireFinite(desc.planeNormal);
+    requirePositive(desc.radiusMeters, "flatten radius must be positive");
+    requireFinite(desc.strength, "flatten strength must be finite");
+    const double nl = std::sqrt(desc.planeNormal.x * desc.planeNormal.x +
+                                desc.planeNormal.y * desc.planeNormal.y +
+                                desc.planeNormal.z * desc.planeNormal.z);
+    if (nl <= 1e-12) throw std::invalid_argument("FlattenRegionMesh3 planeNormal must be non-zero");
+    n.point3 = desc.centerMeters; n.boxMaximum = desc.planeNormal;
+    n.scalar = desc.radiusMeters; n.scalar2 = desc.strength;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSolidifyMesh3(const SolidifyMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requireFinite(desc.thicknessMeters, "solidify thickness must be finite");
+    if (std::abs(desc.thicknessMeters) <= 1e-9) throw std::invalid_argument("solidify thickness must be non-zero");
+    requireFinite(desc.offsetFactor, "solidify offsetFactor must be finite");
+    auto item = makeNode(GeometryNodeKind::SolidifyMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.thicknessMeters; item.scalar2 = desc.offsetFactor;
+    return append(std::move(item));
+}
+void GeoArtDag::modifySolidifyMesh3(const ModifySolidifyMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SolidifyMesh3) throw std::invalid_argument("node is not SolidifyMesh3");
+    requireFinite(desc.thicknessMeters, "solidify thickness must be finite");
+    if (std::abs(desc.thicknessMeters) <= 1e-9) throw std::invalid_argument("solidify thickness must be non-zero");
+    requireFinite(desc.offsetFactor, "solidify offsetFactor must be finite");
+    n.scalar = desc.thicknessMeters; n.scalar2 = desc.offsetFactor;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createWeldVerticesMesh3(const WeldVerticesMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requirePositive(desc.mergeDistanceMeters, "weld mergeDistance must be positive");
+    auto item = makeNode(GeometryNodeKind::WeldVerticesMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.mergeDistanceMeters;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyWeldVerticesMesh3(const ModifyWeldVerticesMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::WeldVerticesMesh3) throw std::invalid_argument("node is not WeldVerticesMesh3");
+    requirePositive(desc.mergeDistanceMeters, "weld mergeDistance must be positive");
+    n.scalar = desc.mergeDistanceMeters;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSymmetrizeMesh3(const SymmetrizeMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    const auto axisParam = requireValidAxis3(desc.axis, "SymmetrizeMesh3");
+    auto item = makeNode(GeometryNodeKind::SymmetrizeMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.axisParameter = axisParam; item.integerParameter = desc.positiveToNegative ? 1U : 0U;
+    return append(std::move(item));
+}
+void GeoArtDag::modifySymmetrizeMesh3(const ModifySymmetrizeMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SymmetrizeMesh3) throw std::invalid_argument("node is not SymmetrizeMesh3");
+    n.axisParameter = requireValidAxis3(desc.axis, "ModifySymmetrizeMesh3");
+    n.integerParameter = desc.positiveToNegative ? 1U : 0U;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSplitEdgesMesh3(const SplitEdgesMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    auto item = makeNode(GeometryNodeKind::SplitEdgesMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    return append(std::move(item));
+}
+void GeoArtDag::modifySplitEdgesMesh3(const ModifySplitEdgesMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SplitEdgesMesh3) throw std::invalid_argument("node is not SplitEdgesMesh3");
+    static_cast<void>(requireNode(desc.meshNode));
+    if (desc.meshNode >= desc.nodeId) throw std::invalid_argument("parent ID must be < nodeId");
+    n.inputs[0] = desc.meshNode;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createTriangulateSpikeMesh3(const TriangulateSpikeMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requireFinite(desc.spikeHeightMeters, "spikeHeight must be finite");
+    auto item = makeNode(GeometryNodeKind::TriangulateSpikeMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.scalar = desc.spikeHeightMeters; item.integerParameter = desc.seed;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyTriangulateSpikeMesh3(const ModifyTriangulateSpikeMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::TriangulateSpikeMesh3) throw std::invalid_argument("node is not TriangulateSpikeMesh3");
+    requireFinite(desc.spikeHeightMeters, "spikeHeight must be finite");
+    n.scalar = desc.spikeHeightMeters; n.integerParameter = desc.seed;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createArrayCurveSpiralMesh3(const ArrayCurveSpiralMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requirePositive(desc.scaleDecay, "spiral array scaleDecay must be positive");
+    auto item = makeNode(GeometryNodeKind::ArrayCurveSpiralMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.integerParameter = std::max(1U, desc.count);
+    item.scalar = desc.radiusMeters; item.scalar2 = desc.heightMeters;
+    item.scalar3 = desc.turns; item.scalar4 = desc.scaleDecay;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyArrayCurveSpiralMesh3(const ModifyArrayCurveSpiralMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::ArrayCurveSpiralMesh3) throw std::invalid_argument("node is not ArrayCurveSpiralMesh3");
+    requirePositive(desc.scaleDecay, "spiral array scaleDecay must be positive");
+    n.integerParameter = std::max(1U, desc.count);
+    n.scalar = desc.radiusMeters; n.scalar2 = desc.heightMeters;
+    n.scalar3 = desc.turns; n.scalar4 = desc.scaleDecay;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createWarpTwistRadialMesh3(const WarpTwistRadialMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    const auto axisParam = requireValidAxis3(desc.axis, "WarpTwistRadialMesh3");
+    requireFinite(desc.centerMeters);
+    requirePositive(desc.radiusMeters, "warp twist radius must be positive");
+    requireFinite(desc.angleRadians, "warp twist angle must be finite");
+    auto item = makeNode(GeometryNodeKind::WarpTwistRadialMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.axisParameter = axisParam; item.point3 = desc.centerMeters;
+    item.scalar = desc.radiusMeters; item.scalar2 = desc.angleRadians;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyWarpTwistRadialMesh3(const ModifyWarpTwistRadialMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::WarpTwistRadialMesh3) throw std::invalid_argument("node is not WarpTwistRadialMesh3");
+    n.axisParameter = requireValidAxis3(desc.axis, "ModifyWarpTwistRadialMesh3");
+    requireFinite(desc.centerMeters);
+    requirePositive(desc.radiusMeters, "warp twist radius must be positive");
+    requireFinite(desc.angleRadians, "warp twist angle must be finite");
+    n.point3 = desc.centerMeters; n.scalar = desc.radiusMeters; n.scalar2 = desc.angleRadians;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createDisplaceSinusoidalMesh3(const DisplaceSinusoidalMesh3Desc& desc) {
+    static_cast<void>(requireNode(desc.meshNode));
+    requireFinite(desc.amplitudeMeters, "sinusoidal displace amplitude must be finite");
+    auto item = makeNode(GeometryNodeKind::DisplaceSinusoidalMesh3);
+    item.inputCount = 1; item.inputs[0] = desc.meshNode;
+    item.point3 = {desc.freqX, desc.freqY, desc.freqZ};
+    item.scalar = desc.amplitudeMeters;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyDisplaceSinusoidalMesh3(const ModifyDisplaceSinusoidalMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::DisplaceSinusoidalMesh3) throw std::invalid_argument("node is not DisplaceSinusoidalMesh3");
+    requireFinite(desc.amplitudeMeters, "sinusoidal displace amplitude must be finite");
+    n.point3 = {desc.freqX, desc.freqY, desc.freqZ};
+    n.scalar = desc.amplitudeMeters;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createCapsuleMesh3(const CapsuleMesh3Desc& desc) {
+    requirePositive(desc.radiusMeters, "capsule radius must be positive");
+    requireNonNegative(desc.heightMeters, "capsule height must be non-negative");
+    const auto axisParam = requireValidAxis3(desc.axis, "CapsuleMesh3");
+    auto item = makeNode(GeometryNodeKind::CapsuleMesh3);
+    item.scalar = desc.radiusMeters; item.scalar2 = desc.heightMeters;
+    item.integerParameter = std::max(8U, desc.circularSegments);
+    item.axisParameter = axisParam;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyCapsuleMesh3(const ModifyCapsuleMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::CapsuleMesh3) throw std::invalid_argument("node is not CapsuleMesh3");
+    requirePositive(desc.radiusMeters, "capsule radius must be positive");
+    requireNonNegative(desc.heightMeters, "capsule height must be non-negative");
+    n.axisParameter = requireValidAxis3(desc.axis, "ModifyCapsuleMesh3");
+    n.scalar = desc.radiusMeters; n.scalar2 = desc.heightMeters;
+    n.integerParameter = std::max(8U, desc.circularSegments);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createTorusKnotMesh3(const TorusKnotMesh3Desc& desc) {
+    if (desc.p == 0 || desc.q == 0) throw std::invalid_argument("torus knot p and q must be positive");
+    requirePositive(desc.majorRadiusMeters, "torus knot majorRadius must be positive");
+    requirePositive(desc.minorRadiusMeters, "torus knot minorRadius must be positive");
+    requirePositive(desc.tubeRadiusMeters, "torus knot tubeRadius must be positive");
+    auto item = makeNode(GeometryNodeKind::TorusKnotMesh3);
+    item.integerParameter = std::max(1U, desc.p);
+    item.integerParameter2 = std::max(1U, desc.q);
+    item.scalar = desc.majorRadiusMeters; item.scalar2 = desc.minorRadiusMeters; item.scalar3 = desc.tubeRadiusMeters;
+    item.point3 = {static_cast<double>(std::max(24U, desc.segmentsU)), static_cast<double>(std::max(6U, desc.segmentsV)), 0.0};
+    return append(std::move(item));
+}
+void GeoArtDag::modifyTorusKnotMesh3(const ModifyTorusKnotMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::TorusKnotMesh3) throw std::invalid_argument("node is not TorusKnotMesh3");
+    if (desc.p == 0 || desc.q == 0) throw std::invalid_argument("torus knot p and q must be positive");
+    n.integerParameter = std::max(1U, desc.p);
+    n.integerParameter2 = std::max(1U, desc.q);
+    n.scalar = desc.majorRadiusMeters; n.scalar2 = desc.minorRadiusMeters; n.scalar3 = desc.tubeRadiusMeters;
+    n.point3 = {static_cast<double>(std::max(24U, desc.segmentsU)), static_cast<double>(std::max(6U, desc.segmentsV)), 0.0};
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createHelixTubeMesh3(const HelixTubeMesh3Desc& desc) {
+    requirePositive(desc.radiusMeters, "helix radius must be positive");
+    requirePositive(desc.pitchMeters, "helix pitch must be positive");
+    requirePositive(desc.turns, "helix turns must be positive");
+    requirePositive(desc.tubeRadiusMeters, "helix tubeRadius must be positive");
+    const auto axisParam = requireValidAxis3(desc.axis, "HelixTubeMesh3");
+    auto item = makeNode(GeometryNodeKind::HelixTubeMesh3);
+    item.scalar = desc.radiusMeters; item.scalar2 = desc.pitchMeters;
+    item.scalar3 = desc.turns; item.scalar4 = desc.tubeRadiusMeters;
+    item.integerParameter = std::max(8U, desc.segmentsPerTurn);
+    item.integerParameter2 = std::max(6U, desc.radialSegments);
+    item.axisParameter = axisParam;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyHelixTubeMesh3(const ModifyHelixTubeMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::HelixTubeMesh3) throw std::invalid_argument("node is not HelixTubeMesh3");
+    requirePositive(desc.radiusMeters, "helix radius must be positive");
+    requirePositive(desc.pitchMeters, "helix pitch must be positive");
+    requirePositive(desc.turns, "helix turns must be positive");
+    requirePositive(desc.tubeRadiusMeters, "helix tubeRadius must be positive");
+    n.axisParameter = requireValidAxis3(desc.axis, "ModifyHelixTubeMesh3");
+    n.scalar = desc.radiusMeters; n.scalar2 = desc.pitchMeters;
+    n.scalar3 = desc.turns; n.scalar4 = desc.tubeRadiusMeters;
+    n.integerParameter = std::max(8U, desc.segmentsPerTurn);
+    n.integerParameter2 = std::max(6U, desc.radialSegments);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createStarPrismMesh3(const StarPrismMesh3Desc& desc) {
+    if (desc.pointsCount < 3) throw std::invalid_argument("star prism pointsCount must be >= 3");
+    requirePositive(desc.outerRadiusMeters, "star prism outerRadius must be positive");
+    requirePositive(desc.innerRadiusMeters, "star prism innerRadius must be positive");
+    requirePositive(desc.heightMeters, "star prism height must be positive");
+    const auto axisParam = requireValidAxis3(desc.axis, "StarPrismMesh3");
+    auto item = makeNode(GeometryNodeKind::StarPrismMesh3);
+    item.integerParameter = desc.pointsCount;
+    item.scalar = desc.outerRadiusMeters; item.scalar2 = desc.innerRadiusMeters; item.scalar3 = desc.heightMeters;
+    item.axisParameter = axisParam;
+    return append(std::move(item));
+}
+void GeoArtDag::modifyStarPrismMesh3(const ModifyStarPrismMesh3Desc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::StarPrismMesh3) throw std::invalid_argument("node is not StarPrismMesh3");
+    if (desc.pointsCount < 3) throw std::invalid_argument("star prism pointsCount must be >= 3");
+    n.axisParameter = requireValidAxis3(desc.axis, "ModifyStarPrismMesh3");
+    n.integerParameter = desc.pointsCount;
+    n.scalar = desc.outerRadiusMeters; n.scalar2 = desc.innerRadiusMeters; n.scalar3 = desc.heightMeters;
+    markDirty(desc.nodeId);
+}
+
+void GeoArtDag::modifyMaterial(std::uint32_t nodeId, std::uint32_t materialId) {
     auto& n = mutableNode(nodeId);
+    auto decRef = [this](std::uint32_t id) {
+        if (id == 0U) return;
+        if (auto it = artRefCount_.find(id); it != artRefCount_.end() && it->second > 0U) {
+            if (--it->second == 0U) artRefCount_.erase(it);
+        }
+    };
+    decRef(n.artMaterialId);
+    decRef(n.vectorArtId);
+    decRef(n.customShaderArtId);
     n.artMaterialId = materialId;
     n.vectorArtId = 0;
     n.customShaderArtId = 0;
+    if (materialId != 0U) ++artRefCount_[materialId];
 }
 
-void GeometryGraph::modifyVectorArt(std::uint32_t nodeId, std::uint32_t vectorArtId) {
+void GeoArtDag::modifyVectorArt(std::uint32_t nodeId, std::uint32_t vectorArtId) {
     auto& n = mutableNode(nodeId);
+    auto decRef = [this](std::uint32_t id) {
+        if (id == 0U) return;
+        if (auto it = artRefCount_.find(id); it != artRefCount_.end() && it->second > 0U) {
+            if (--it->second == 0U) artRefCount_.erase(it);
+        }
+    };
+    decRef(n.artMaterialId);
+    decRef(n.vectorArtId);
+    decRef(n.customShaderArtId);
     n.vectorArtId = vectorArtId;
     n.artMaterialId = 0;
     n.customShaderArtId = 0;
+    if (vectorArtId != 0U) ++artRefCount_[vectorArtId];
 }
 
-void GeometryGraph::modifyCustomShaderArt(std::uint32_t nodeId, std::uint32_t customShaderArtId) {
+void GeoArtDag::modifyCustomShaderArt(std::uint32_t nodeId, std::uint32_t customShaderArtId) {
     auto& n = mutableNode(nodeId);
+    auto decRef = [this](std::uint32_t id) {
+        if (id == 0U) return;
+        if (auto it = artRefCount_.find(id); it != artRefCount_.end() && it->second > 0U) {
+            if (--it->second == 0U) artRefCount_.erase(it);
+        }
+    };
+    decRef(n.artMaterialId);
+    decRef(n.vectorArtId);
+    decRef(n.customShaderArtId);
     n.customShaderArtId = customShaderArtId;
     n.artMaterialId = 0;
     n.vectorArtId = 0;
+    if (customShaderArtId != 0U) ++artRefCount_[customShaderArtId];
 }
 
-void GeometryGraph::modifyArt(std::uint32_t nodeId, std::uint32_t artId) {
-    if ((artId & 0x80000000U) != 0U) {
+void GeoArtDag::modifyArt(std::uint32_t nodeId, std::uint32_t artId) {
+    if (art_.findVectorArt(artId) != nullptr) {
         modifyVectorArt(nodeId, artId);
-    } else if ((artId & 0x40000000U) != 0U) {
+    } else if (art_.findCustomShaderArt(artId) != nullptr) {
         modifyCustomShaderArt(nodeId, artId);
     } else {
         modifyMaterial(nodeId, artId);
     }
 }
 
-std::uint32_t GeometryGraph::createDiscretizeCurve3(const DiscretizeCurve3Desc& desc) {
+std::uint32_t GeoArtDag::createArt(stucanvas::art::ArtPayload payload) {
+    return art_.addArt(std::move(payload));
+}
+
+std::uint32_t GeoArtDag::createLight(stucanvas::art::LightNode light) {
+    return art_.addLight(std::move(light));
+}
+
+void GeoArtDag::setEnvironment(stucanvas::art::EnvironmentNode env) noexcept {
+    art_.setEnvironment(std::move(env));
+}
+
+void GeoArtDag::modifyArt(std::uint32_t nodeId, stucanvas::art::ArtPayload payload) {
+    const std::uint32_t artId = art_.addArt(std::move(payload));
+    modifyArt(nodeId, artId);
+}
+
+void GeoArtDag::modifyNodeArt(std::uint32_t nodeId,
+                              const std::function<void(stucanvas::art::ArtPayload&)>& mutator) {
+    if (!mutator) {
+        throw std::invalid_argument("GeoArtDag::modifyNodeArt: mutator must not be empty");
+    }
+    auto& n = mutableNode(nodeId);
+    enum class MountedKind { Material, Vector, CustomShader };
+    MountedKind mk = MountedKind::Material;
+    std::uint32_t curArtId = 0U;
+    if (n.customShaderArtId != 0U) {
+        mk = MountedKind::CustomShader;
+        curArtId = n.customShaderArtId;
+    } else if (n.vectorArtId != 0U) {
+        mk = MountedKind::Vector;
+        curArtId = n.vectorArtId;
+    } else if (n.artMaterialId != 0U) {
+        mk = MountedKind::Material;
+        curArtId = n.artMaterialId;
+    } else {
+        throw std::invalid_argument("GeoArtDag::modifyNodeArt: node has no mounted Art");
+    }
+
+    const auto refIt = artRefCount_.find(curArtId);
+    const std::uint32_t mountedCount = (refIt != artRefCount_.end()) ? refIt->second : 1U;
+    const bool sharedWithOtherNode = (art_.prototypeOf(curArtId) == 0U) || (mountedCount > 1U);
+
+    if (sharedWithOtherNode) {
+        const std::uint32_t oldArtId = curArtId;
+        curArtId = art_.cowFork(curArtId);
+        if (auto it = artRefCount_.find(oldArtId); it != artRefCount_.end() && it->second > 0U) {
+            if (--it->second == 0U) artRefCount_.erase(it);
+        }
+        ++artRefCount_[curArtId];
+        if (mk == MountedKind::CustomShader) {
+            n.customShaderArtId = curArtId;
+        } else if (mk == MountedKind::Vector) {
+            n.vectorArtId = curArtId;
+        } else {
+            n.artMaterialId = curArtId;
+        }
+    }
+    art_.cowMutate(curArtId, mutator);
+}
+
+std::uint32_t GeoArtDag::createSvgX(stucanvas::svgx::SvgXDocument doc) {
+    GeometryNode item = makeNode(GeometryNodeKind::SvgX2d);
+    item.svgxDoc = StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument>(std::move(doc));
+    return append(std::move(item));
+}
+
+std::uint32_t GeoArtDag::createSvgXFromSvg(std::string_view svgXml) {
+    return createSvgX(stucanvas::svgx::parseSvgX(svgXml));
+}
+
+void GeoArtDag::modifySvgX(std::uint32_t nodeId, stucanvas::svgx::SvgXDocument doc) {
+    auto& n = mutableNode(nodeId);
+    if (n.kind != GeometryNodeKind::SvgX2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgX: target node is not SvgX2d");
+    }
+    n.svgxDoc = StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument>(std::move(doc));
+    markDirty(nodeId);
+}
+
+void GeoArtDag::modifySvgX(std::uint32_t nodeId, const std::function<void(stucanvas::svgx::SvgXDocument&)>& mutator) {
+    auto& n = mutableNode(nodeId);
+    if (n.kind != GeometryNodeKind::SvgX2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgX: target node is not SvgX2d");
+    }
+    if (mutator) {
+        mutator(n.svgxDoc.write());
+    }
+    markDirty(nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXWrite(const SvgXWrite2dDesc& desc) {
+    requireInput(desc.svgxNodeId, AssetKind::SvgX2d);
+    requireFinite(desc.progress, "SvgXWrite2d progress must be finite");
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXWrite2d);
+    item.inputCount = 1;
+    item.inputs[0] = desc.svgxNodeId;
+    item.scalar = std::clamp(desc.progress, 0.0, 1.0);
+    item.svgxWriteConfig = desc.config;
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXWrite(const ModifySvgXWriteDesc& desc) {
+    requireFinite(desc.progress, "SvgXWrite2d progress must be finite");
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXWrite2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXWrite: target node is not SvgXWrite2d");
+    }
+    n.scalar = std::clamp(desc.progress, 0.0, 1.0);
+    if (desc.config.has_value()) {
+        n.svgxWriteConfig = *desc.config;
+    }
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXWarp(const SvgXWarp2dDesc& desc) {
+    requireInput(desc.svgxNodeId, AssetKind::SvgX2d);
+    requireFinite(desc.config.progress, "SvgXWarp2d progress must be finite");
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXWarp2d);
+    item.inputCount = 1;
+    item.inputs[0] = desc.svgxNodeId;
+    item.svgxWarpConfig = desc.config;
+    item.svgxWarpConfig.subdivisions = std::max<std::uint32_t>(1U, item.svgxWarpConfig.subdivisions);
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXWarp(const ModifySvgXWarpDesc& desc) {
+    requireFinite(desc.progress, "SvgXWarp2d progress must be finite");
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXWarp2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXWarp: target node is not SvgXWarp2d");
+    }
+    if (desc.config.has_value()) n.svgxWarpConfig = *desc.config;
+    n.svgxWarpConfig.progress = desc.progress;
+    if (desc.phase.has_value()) n.svgxWarpConfig.phase = *desc.phase;
+    if (desc.amplitude.has_value()) n.svgxWarpConfig.amplitude = *desc.amplitude;
+    if (desc.subdivisions.has_value()) {
+        n.svgxWarpConfig.subdivisions = std::max<std::uint32_t>(1U, *desc.subdivisions);
+    }
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXLocalWarp(const SvgXLocalWarp2dDesc& desc) {
+    requireInput(desc.svgxNodeId, AssetKind::SvgX2d);
+    requireFinite(desc.config.progress, "SvgXLocalWarp2d progress must be finite");
+    requirePositive(desc.config.radius, "SvgXLocalWarp2d radius must be positive");
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXLocalWarp2d);
+    item.inputCount = 1;
+    item.inputs[0] = desc.svgxNodeId;
+    item.svgxLocalWarpConfig = desc.config;
+    item.svgxLocalWarpConfig.subdivisions = std::max<std::uint32_t>(1U, item.svgxLocalWarpConfig.subdivisions);
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXLocalWarp(const ModifySvgXLocalWarpDesc& desc) {
+    requireFinite(desc.progress, "SvgXLocalWarp2d progress must be finite");
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXLocalWarp2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXLocalWarp: target node is not SvgXLocalWarp2d");
+    }
+    if (desc.config.has_value()) n.svgxLocalWarpConfig = *desc.config;
+    n.svgxLocalWarpConfig.progress = desc.progress;
+    if (desc.centerX.has_value()) n.svgxLocalWarpConfig.centerX = *desc.centerX;
+    if (desc.centerY.has_value()) n.svgxLocalWarpConfig.centerY = *desc.centerY;
+    if (desc.radius.has_value()) {
+        requirePositive(*desc.radius, "SvgXLocalWarp2d radius must be positive");
+        n.svgxLocalWarpConfig.radius = *desc.radius;
+    }
+    if (desc.strength.has_value()) n.svgxLocalWarpConfig.strength = *desc.strength;
+    if (desc.subdivisions.has_value()) {
+        n.svgxLocalWarpConfig.subdivisions = std::max<std::uint32_t>(1U, *desc.subdivisions);
+    }
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXBoolean(const SvgXBoolean2dDesc& desc) {
+    requireInput(desc.svgxNodeA, AssetKind::SvgX2d);
+    requireInput(desc.svgxNodeB, AssetKind::SvgX2d);
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXBoolean2d);
+    item.inputCount = 2;
+    item.inputs[0] = desc.svgxNodeA;
+    item.inputs[1] = desc.svgxNodeB;
+    item.svgxBooleanOp = desc.operation;
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXBoolean(const ModifySvgXBooleanDesc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXBoolean2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXBoolean: target node is not SvgXBoolean2d");
+    }
+    n.svgxBooleanOp = desc.operation;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXCut(const SvgXCut2dDesc& desc) {
+    requireInput(desc.svgxNodeId, AssetKind::SvgX2d);
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXCut2d);
+    if (desc.cutterSvgXNodeId != 0U) {
+        requireInput(desc.cutterSvgXNodeId, AssetKind::SvgX2d);
+        item.inputCount = 2;
+        item.inputs[0] = desc.svgxNodeId;
+        item.inputs[1] = desc.cutterSvgXNodeId;
+    } else {
+        item.inputCount = 1;
+        item.inputs[0] = desc.svgxNodeId;
+    }
+    item.svgxCutConfig = desc.config;
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXCut(const ModifySvgXCutDesc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXCut2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXCut: target node is not SvgXCut2d");
+    }
+    if (desc.config.has_value()) n.svgxCutConfig = *desc.config;
+    if (desc.side.has_value()) n.svgxCutConfig.side = *desc.side;
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXMorph(const SvgXMorph2dDesc& desc) {
+    requireInput(desc.sourceSvgXNodeId, AssetKind::SvgX2d);
+    requireInput(desc.targetSvgXNodeId, AssetKind::SvgX2d);
+    requireFinite(desc.config.progress, "SvgXMorph2d progress must be finite");
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXMorph2d);
+    item.inputCount = 2;
+    item.inputs[0] = desc.sourceSvgXNodeId;
+    item.inputs[1] = desc.targetSvgXNodeId;
+    item.svgxMorphConfig = desc.config;
+    item.svgxMorphConfig.progress = std::clamp(item.svgxMorphConfig.progress, 0.0, 1.0);
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXMorph(const ModifySvgXMorphDesc& desc) {
+    requireFinite(desc.progress, "SvgXMorph2d progress must be finite");
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXMorph2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXMorph: target node is not SvgXMorph2d");
+    }
+    if (desc.config.has_value()) n.svgxMorphConfig = *desc.config;
+    n.svgxMorphConfig.progress = std::clamp(desc.progress, 0.0, 1.0);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXFeatureMorph(const SvgXFeatureMorph2dDesc& desc) {
+    requireInput(desc.sourceSvgXNodeId, AssetKind::SvgX2d);
+    requireInput(desc.targetSvgXNodeId, AssetKind::SvgX2d);
+    requireFinite(desc.config.progress, "SvgXFeatureMorph2d progress must be finite");
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXFeatureMorph2d);
+    item.inputCount = 2;
+    item.inputs[0] = desc.sourceSvgXNodeId;
+    item.inputs[1] = desc.targetSvgXNodeId;
+    item.svgxFeatureMorphConfig = desc.config;
+    item.svgxFeatureMorphConfig.progress = std::clamp(item.svgxFeatureMorphConfig.progress, 0.0, 1.0);
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXFeatureMorph(const ModifySvgXFeatureMorphDesc& desc) {
+    requireFinite(desc.progress, "SvgXFeatureMorph2d progress must be finite");
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXFeatureMorph2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXFeatureMorph: target node is not SvgXFeatureMorph2d");
+    }
+    if (desc.config.has_value()) n.svgxFeatureMorphConfig = *desc.config;
+    n.svgxFeatureMorphConfig.progress = std::clamp(desc.progress, 0.0, 1.0);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXToLineSegments2d(const SvgXToLineSegments2dDesc& desc) {
+    requireInput(desc.svgxNodeId, AssetKind::SvgX2d);
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXToLineSegments2d);
+    item.inputCount = 1;
+    item.inputs[0] = desc.svgxNodeId;
+    item.integerParameter = std::max<std::uint32_t>(1U, desc.curveSubdivisions);
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXToLineSegments2d(const ModifySvgXToLineSegments2dDesc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXToLineSegments2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXToLineSegments2d: target node mismatch");
+    }
+    n.integerParameter = std::max<std::uint32_t>(1U, desc.curveSubdivisions);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXToPointCloud2d(const SvgXToPointCloud2dDesc& desc) {
+    requireInput(desc.svgxNodeId, AssetKind::SvgX2d);
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXToPointCloud2d);
+    item.inputCount = 1;
+    item.inputs[0] = desc.svgxNodeId;
+    item.integerParameter = std::max<std::uint32_t>(1U, desc.curveSubdivisions);
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXToPointCloud2d(const ModifySvgXToPointCloud2dDesc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXToPointCloud2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXToPointCloud2d: target node mismatch");
+    }
+    n.integerParameter = std::max<std::uint32_t>(1U, desc.curveSubdivisions);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXToMesh2d(const SvgXToMesh2dDesc& desc) {
+    requireInput(desc.svgxNodeId, AssetKind::SvgX2d);
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXToMesh2d);
+    item.inputCount = 1;
+    item.inputs[0] = desc.svgxNodeId;
+    item.integerParameter = std::max<std::uint32_t>(1U, desc.curveSubdivisions);
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXToMesh2d(const ModifySvgXToMesh2dDesc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXToMesh2d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXToMesh2d: target node mismatch");
+    }
+    n.integerParameter = std::max<std::uint32_t>(1U, desc.curveSubdivisions);
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createSvgXToMesh3d(const SvgXToMesh3dDesc& desc) {
+    requireInput(desc.svgxNodeId, AssetKind::SvgX2d);
+    requirePositive(desc.height, "SvgXToMesh3d height must be positive");
+    GeometryNode item = makeNode(GeometryNodeKind::SvgXToMesh3d);
+    item.inputCount = 1;
+    item.inputs[0] = desc.svgxNodeId;
+    item.scalar = desc.height;
+    item.integerParameter = std::max<std::uint32_t>(1U, desc.curveSubdivisions);
+    item.plotDomain.uSamples = std::max<std::uint32_t>(1U, desc.extrudeDivisions);
+    item.plotDomain.vSamples = desc.centered ? 1U : 0U;
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifySvgXToMesh3d(const ModifySvgXToMesh3dDesc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::SvgXToMesh3d) {
+        throw std::invalid_argument("GeoArtDag::modifySvgXToMesh3d: target node mismatch");
+    }
+    if (desc.height.has_value()) {
+        requirePositive(*desc.height, "SvgXToMesh3d height must be positive");
+        n.scalar = *desc.height;
+    }
+    if (desc.curveSubdivisions.has_value()) {
+        n.integerParameter = std::max<std::uint32_t>(1U, *desc.curveSubdivisions);
+    }
+    if (desc.extrudeDivisions.has_value()) {
+        n.plotDomain.uSamples = std::max<std::uint32_t>(1U, *desc.extrudeDivisions);
+    }
+    if (desc.centered.has_value()) {
+        n.plotDomain.vSamples = *desc.centered ? 1U : 0U;
+    }
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createGeometry2dToSvgX(const Geometry2dToSvgXDesc& desc) {
+    const auto k = outputKind(requireNode(desc.geometryNodeId).kind);
+    if (k != AssetKind::PointCloud2d && k != AssetKind::LineSegments2d && k != AssetKind::Mesh2d &&
+        k != AssetKind::Circle2d && k != AssetKind::Rectangle2d && k != AssetKind::Segment2d &&
+        k != AssetKind::Triangle2d && k != AssetKind::Arc2d) {
+        throwGeometryTypeError("GeoArtDag::createGeometry2dToSvgX", "2D Geometry", k, desc.geometryNodeId);
+    }
+    GeometryNode item = makeNode(GeometryNodeKind::Geometry2dToSvgX);
+    item.inputCount = 1;
+    item.inputs[0] = desc.geometryNodeId;
+    item.scalar = desc.canvasWidth;
+    item.scalar2 = desc.canvasHeight;
+    item.integerParameter = std::max<std::uint32_t>(4U, desc.arcSubdivisions);
+    return append(std::move(item));
+}
+
+void GeoArtDag::modifyGeometry2dToSvgX(const ModifyGeometry2dToSvgXDesc& desc) {
+    auto& n = mutableNode(desc.nodeId);
+    if (n.kind != GeometryNodeKind::Geometry2dToSvgX) {
+        throw std::invalid_argument("GeoArtDag::modifyGeometry2dToSvgX: target node mismatch");
+    }
+    if (desc.canvasWidth.has_value()) n.scalar = *desc.canvasWidth;
+    if (desc.canvasHeight.has_value()) n.scalar2 = *desc.canvasHeight;
+    if (desc.arcSubdivisions.has_value()) {
+        n.integerParameter = std::max<std::uint32_t>(4U, *desc.arcSubdivisions);
+    }
+    markDirty(desc.nodeId);
+}
+
+std::uint32_t GeoArtDag::createDiscretizeCurve3(const DiscretizeCurve3Desc& desc) {
     auto curveNodeId = desc.curveNodeId;
     auto segments = desc.segments;
     auto extent = desc.extent;
@@ -2871,7 +4632,7 @@ std::uint32_t GeometryGraph::createDiscretizeCurve3(const DiscretizeCurve3Desc& 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createDiscretizeSurface3(const DiscretizeSurface3Desc& desc) {
+std::uint32_t GeoArtDag::createDiscretizeSurface3(const DiscretizeSurface3Desc& desc) {
     auto surfaceNodeId = desc.surfaceNodeId;
     auto tolerance = desc.tolerance;
     auto gridSubdiv = desc.gridSubdiv;
@@ -2890,13 +4651,10 @@ std::uint32_t GeometryGraph::createDiscretizeSurface3(const DiscretizeSurface3De
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createVolumeGrid3(const VolumeGrid3Desc& desc) {
-    if (desc.width == 0 || desc.height == 0 || desc.depth == 0) {
-        throw std::invalid_argument("VolumeGrid3 dimensions must be positive");
-    }
+std::uint32_t GeoArtDag::createVolumeGrid3(const VolumeGrid3Desc& desc) {
+    const std::size_t expected = checkedVolumeVoxelCount(desc.width, desc.height, desc.depth);
     requireFinite(desc.boundsMin);
     requireFinite(desc.boundsMax);
-    const std::size_t expected = static_cast<std::size_t>(desc.width) * desc.height * desc.depth;
     if (!desc.density.empty() && desc.density.size() != expected) {
         throw std::invalid_argument("VolumeGrid3 density size mismatch");
     }
@@ -2917,17 +4675,14 @@ std::uint32_t GeometryGraph::createVolumeGrid3(const VolumeGrid3Desc& desc) {
     return append(std::move(item));
 }
 
-void GeometryGraph::modifyVolumeGrid3(const ModifyVolumeGrid3Desc& desc) {
+void GeoArtDag::modifyVolumeGrid3(const ModifyVolumeGrid3Desc& desc) {
     auto& target = mutableNode(desc.volumeNodeId);
     if (target.kind != GeometryNodeKind::VolumeGrid3) {
         throw std::invalid_argument("modifyVolumeGrid3: target node is not VolumeGrid3");
     }
-    if (desc.width == 0 || desc.height == 0 || desc.depth == 0) {
-        throw std::invalid_argument("modifyVolumeGrid3 dimensions must be positive");
-    }
+    const std::size_t expected = checkedVolumeVoxelCount(desc.width, desc.height, desc.depth);
     requireFinite(desc.boundsMin);
     requireFinite(desc.boundsMax);
-    const std::size_t expected = static_cast<std::size_t>(desc.width) * desc.height * desc.depth;
     if (!desc.density.empty() && desc.density.size() != expected) {
         throw std::invalid_argument("modifyVolumeGrid3 density size mismatch");
     }
@@ -2947,7 +4702,7 @@ void GeometryGraph::modifyVolumeGrid3(const ModifyVolumeGrid3Desc& desc) {
     markDirty(desc.volumeNodeId);
 }
 
-std::uint32_t GeometryGraph::createVolumeSphere3(const VolumeSphere3Desc& desc) {
+std::uint32_t GeoArtDag::createVolumeSphere3(const VolumeSphere3Desc& desc) {
     requireFinite(desc.center);
     requirePositive(desc.radius, "VolumeSphere3 radius must be positive");
     requirePositive(desc.voxelSize, "VolumeSphere3 voxelSize must be positive");
@@ -2960,7 +4715,7 @@ std::uint32_t GeometryGraph::createVolumeSphere3(const VolumeSphere3Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createVolumeBox3(const VolumeBox3Desc& desc) {
+std::uint32_t GeoArtDag::createVolumeBox3(const VolumeBox3Desc& desc) {
     requireFinite(desc.boundsMin);
     requireFinite(desc.boundsMax);
     requirePositive(desc.voxelSize, "VolumeBox3 voxelSize must be positive");
@@ -2973,7 +4728,7 @@ std::uint32_t GeometryGraph::createVolumeBox3(const VolumeBox3Desc& desc) {
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createVolumeBoolean3(const VolumeBoolean3Desc& desc) {
+std::uint32_t GeoArtDag::createVolumeBoolean3(const VolumeBoolean3Desc& desc) {
     requireInput(desc.volumeA, AssetKind::Volume3d);
     requireInput(desc.volumeB, AssetKind::Volume3d);
     auto item = makeNode(GeometryNodeKind::VolumeBoolean3);
@@ -2984,7 +4739,7 @@ std::uint32_t GeometryGraph::createVolumeBoolean3(const VolumeBoolean3Desc& desc
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createVolumeOffset3(const VolumeOffset3Desc& desc) {
+std::uint32_t GeoArtDag::createVolumeOffset3(const VolumeOffset3Desc& desc) {
     requireInput(desc.volumeNode, AssetKind::Volume3d);
     requireFinite(desc.offset, "VolumeOffset3 offset must be finite");
     auto item = makeNode(GeometryNodeKind::VolumeOffset3);
@@ -2994,7 +4749,7 @@ std::uint32_t GeometryGraph::createVolumeOffset3(const VolumeOffset3Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createVolumeSmooth3(const VolumeSmooth3Desc& desc) {
+std::uint32_t GeoArtDag::createVolumeSmooth3(const VolumeSmooth3Desc& desc) {
     requireInput(desc.volumeNode, AssetKind::Volume3d);
     auto item = makeNode(GeometryNodeKind::VolumeSmooth3);
     item.inputCount = 1;
@@ -3004,7 +4759,7 @@ std::uint32_t GeometryGraph::createVolumeSmooth3(const VolumeSmooth3Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createVolumeResample3(const VolumeResample3Desc& desc) {
+std::uint32_t GeoArtDag::createVolumeResample3(const VolumeResample3Desc& desc) {
     requireInput(desc.volumeNode, AssetKind::Volume3d);
     requirePositive(desc.voxelSize, "VolumeResample3 voxelSize must be positive");
     auto item = makeNode(GeometryNodeKind::VolumeResample3);
@@ -3014,7 +4769,7 @@ std::uint32_t GeometryGraph::createVolumeResample3(const VolumeResample3Desc& de
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createVolumeSdfToFog3(const VolumeSdfToFog3Desc& desc) {
+std::uint32_t GeoArtDag::createVolumeSdfToFog3(const VolumeSdfToFog3Desc& desc) {
     requireInput(desc.volumeNode, AssetKind::Volume3d);
     requireNonNegative(desc.cutoffDistance, "VolumeSdfToFog3 cutoffDistance must be non-negative");
     auto item = makeNode(GeometryNodeKind::VolumeSdfToFog3);
@@ -3024,7 +4779,7 @@ std::uint32_t GeometryGraph::createVolumeSdfToFog3(const VolumeSdfToFog3Desc& de
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createMeshToVolume3(const MeshToVolume3Desc& desc) {
+std::uint32_t GeoArtDag::createMeshToVolume3(const MeshToVolume3Desc& desc) {
     requireInput(desc.meshNode, AssetKind::Mesh3d);
     requirePositive(desc.voxelSize, "MeshToVolume3 voxelSize must be positive");
     auto item = makeNode(GeometryNodeKind::MeshToVolume3);
@@ -3037,7 +4792,7 @@ std::uint32_t GeometryGraph::createMeshToVolume3(const MeshToVolume3Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createVolumeToMesh3(const VolumeToMesh3Desc& desc) {
+std::uint32_t GeoArtDag::createVolumeToMesh3(const VolumeToMesh3Desc& desc) {
     requireInput(desc.volumeNode, AssetKind::Volume3d);
     requireFinite(desc.isovalue, "VolumeToMesh3 isovalue must be finite");
     requireNonNegative(desc.adaptivity, "VolumeToMesh3 adaptivity must be non-negative");
@@ -3049,7 +4804,7 @@ std::uint32_t GeometryGraph::createVolumeToMesh3(const VolumeToMesh3Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createBrepToVolume3(const BrepToVolume3Desc& desc) {
+std::uint32_t GeoArtDag::createBrepToVolume3(const BrepToVolume3Desc& desc) {
     requireInput(desc.brepNode, AssetKind::Brep3d);
     requirePositive(desc.voxelSize, "BrepToVolume3 voxelSize must be positive");
     requirePositive(desc.tessellationTolerance, "BrepToVolume3 tessellationTolerance must be positive");
@@ -3062,7 +4817,7 @@ std::uint32_t GeometryGraph::createBrepToVolume3(const BrepToVolume3Desc& desc) 
     return append(std::move(item));
 }
 
-std::uint32_t GeometryGraph::createVolumeToBrep3(const VolumeToBrep3Desc& desc) {
+std::uint32_t GeoArtDag::createVolumeToBrep3(const VolumeToBrep3Desc& desc) {
     requireInput(desc.volumeNode, AssetKind::Volume3d);
     requireFinite(desc.isovalue, "VolumeToBrep3 isovalue must be finite");
     requireNonNegative(desc.adaptivity, "VolumeToBrep3 adaptivity must be non-negative");
@@ -3076,15 +4831,15 @@ std::uint32_t GeometryGraph::createVolumeToBrep3(const VolumeToBrep3Desc& desc) 
     return append(std::move(item));
 }
 
-void GeometryGraph::modifyParents(std::uint32_t nodeId, std::vector<std::uint32_t> newParents) {
+void GeoArtDag::modifyParents(std::uint32_t nodeId, std::vector<std::uint32_t> newParents) {
     auto& target = mutableNode(nodeId);
     if (newParents.size() != target.inputCount) {
-        throw std::invalid_argument("GeometryGraph::modifyParents: parent count mismatch");
+        throw std::invalid_argument("GeoArtDag::modifyParents: parent count mismatch");
     }
     for (std::size_t k = 0; k < newParents.size(); ++k) {
         const std::uint32_t pId = newParents[k];
         if (pId == 0 || pId >= nodeId) {
-            throw std::invalid_argument("GeometryGraph::modifyParents: parent ID must be < nodeId to preserve topological DAG invariant");
+            throw std::invalid_argument("GeoArtDag::modifyParents: parent ID must be < nodeId to preserve topological DAG invariant");
         }
         const auto expectedKind = outputKind(requireNode(target.inputs[k]).kind);
         requireInput(pId, expectedKind);
@@ -3095,7 +4850,289 @@ void GeometryGraph::modifyParents(std::uint32_t nodeId, std::vector<std::uint32_
     markDirty(nodeId);
 }
 
-void GeometryGraph::markDirty(std::uint32_t nodeId) {
+void GeoArtDag::modifyName(std::uint32_t nodeId, std::optional<std::string_view> name) {
+    auto& n = mutableNode(nodeId);
+    if (name.has_value()) {
+        n.name = std::string(*name);
+    } else {
+        n.name.reset();
+    }
+    // Intentionally do NOT call markDirty(nodeId): renaming metadata does not invalidate geometry/art.
+}
+
+void GeoArtDag::modifyName(std::uint32_t nodeId, std::nullptr_t) {
+    modifyName(nodeId, std::optional<std::string_view>{std::nullopt});
+}
+
+void NodeQuery::applyName(std::string_view name) {
+    if (exactName_.has_value() && *exactName_ != name) {
+        impossible_ = true;
+        return;
+    }
+    exactName_ = std::string(name);
+}
+
+void NodeQuery::applyNamePrefix(std::string_view prefix) {
+    if (namePrefix_.has_value()) {
+        const auto& existing = *namePrefix_;
+        if (prefix.size() >= existing.size()) {
+            if (!prefix.starts_with(existing)) {
+                impossible_ = true;
+                return;
+            }
+            namePrefix_ = std::string(prefix);
+        } else if (!existing.starts_with(prefix)) {
+            impossible_ = true;
+        }
+        return;
+    }
+    namePrefix_ = std::string(prefix);
+}
+
+void NodeQuery::applyNameContains(std::string_view substr) {
+    if (nameContains_.has_value() && *nameContains_ != substr) {
+        std::string needle(substr);
+        predicates_.push_back([needle = std::move(needle)](const GeometryNode& n) {
+            return n.name.has_value() && n.name->find(needle) != std::string::npos;
+        });
+        return;
+    }
+    nameContains_ = std::string(substr);
+}
+
+void NodeQuery::applyNamed(bool hasName) {
+    if (hasName_.has_value() && *hasName_ != hasName) {
+        impossible_ = true;
+        return;
+    }
+    hasName_ = hasName;
+}
+
+void NodeQuery::applyKind(GeometryNodeKind kind) {
+    if (kind_.has_value() && *kind_ != kind) {
+        impossible_ = true;
+        return;
+    }
+    kind_ = kind;
+}
+
+void NodeQuery::applyOutputKind(AssetKind outputKind) {
+    if (outputKind_.has_value() && *outputKind_ != outputKind) {
+        impossible_ = true;
+        return;
+    }
+    outputKind_ = outputKind;
+}
+
+void NodeQuery::applyDirty(bool dirty) {
+    if (dirty_.has_value() && *dirty_ != dirty) {
+        impossible_ = true;
+        return;
+    }
+    dirty_ = dirty;
+}
+
+void NodeQuery::applyHasArt(bool mounted) {
+    if (hasArt_.has_value() && *hasArt_ != mounted) {
+        impossible_ = true;
+        return;
+    }
+    hasArt_ = mounted;
+}
+
+void NodeQuery::applyMaterialId(std::uint32_t materialId) {
+    if (materialId_.has_value() && *materialId_ != materialId) {
+        impossible_ = true;
+        return;
+    }
+    materialId_ = materialId;
+}
+
+void NodeQuery::applyVectorArtId(std::uint32_t vectorArtId) {
+    if (vectorArtId_.has_value() && *vectorArtId_ != vectorArtId) {
+        impossible_ = true;
+        return;
+    }
+    vectorArtId_ = vectorArtId;
+}
+
+void NodeQuery::applyCustomShaderArtId(std::uint32_t customShaderArtId) {
+    if (customShaderArtId_.has_value() && *customShaderArtId_ != customShaderArtId) {
+        impossible_ = true;
+        return;
+    }
+    customShaderArtId_ = customShaderArtId;
+}
+
+void NodeQuery::applyArtId(std::uint32_t artId) {
+    if (artId_.has_value() && *artId_ != artId) {
+        impossible_ = true;
+        return;
+    }
+    artId_ = artId;
+}
+
+void NodeQuery::applyParent(std::uint32_t parentId) {
+    parentIds_.push_back(parentId);
+}
+
+void NodeQuery::applyChild(std::uint32_t childId) {
+    childIds_.push_back(childId);
+}
+
+void NodeQuery::applyWhere(std::function<bool(const GeometryNode&)> predicate) {
+    if (predicate) {
+        predicates_.push_back(std::move(predicate));
+    }
+}
+
+#define STUCANVAS_NODE_QUERY_CHAIN(Method, ParamDecl, ApplyCall) \
+    NodeQuery NodeQuery::Method(ParamDecl) const & {             \
+        NodeQuery copy(*this);                                   \
+        copy.ApplyCall;                                          \
+        return copy;                                             \
+    }                                                            \
+    NodeQuery NodeQuery::Method(ParamDecl) && {                  \
+        ApplyCall;                                               \
+        return std::move(*this);                                 \
+    }
+
+STUCANVAS_NODE_QUERY_CHAIN(byName, std::string_view name, applyName(name))
+STUCANVAS_NODE_QUERY_CHAIN(byNamePrefix, std::string_view prefix, applyNamePrefix(prefix))
+STUCANVAS_NODE_QUERY_CHAIN(byNameContains, std::string_view substr, applyNameContains(substr))
+STUCANVAS_NODE_QUERY_CHAIN(named, bool hasName, applyNamed(hasName))
+STUCANVAS_NODE_QUERY_CHAIN(byKind, GeometryNodeKind kind, applyKind(kind))
+STUCANVAS_NODE_QUERY_CHAIN(byOutputKind, AssetKind outputKind, applyOutputKind(outputKind))
+STUCANVAS_NODE_QUERY_CHAIN(byDirty, bool dirty, applyDirty(dirty))
+STUCANVAS_NODE_QUERY_CHAIN(hasArt, bool mounted, applyHasArt(mounted))
+STUCANVAS_NODE_QUERY_CHAIN(byMaterialId, std::uint32_t materialId, applyMaterialId(materialId))
+STUCANVAS_NODE_QUERY_CHAIN(byVectorArtId, std::uint32_t vectorArtId, applyVectorArtId(vectorArtId))
+STUCANVAS_NODE_QUERY_CHAIN(byCustomShaderArtId, std::uint32_t customShaderArtId, applyCustomShaderArtId(customShaderArtId))
+STUCANVAS_NODE_QUERY_CHAIN(byArtId, std::uint32_t artId, applyArtId(artId))
+STUCANVAS_NODE_QUERY_CHAIN(byParent, std::uint32_t parentId, applyParent(parentId))
+STUCANVAS_NODE_QUERY_CHAIN(byChild, std::uint32_t childId, applyChild(childId))
+STUCANVAS_NODE_QUERY_CHAIN(where, std::function<bool(const GeometryNode&)> predicate, applyWhere(std::move(predicate)))
+
+#undef STUCANVAS_NODE_QUERY_CHAIN
+
+bool NodeQuery::matches(const GeometryNode& n) const {
+    if (hasName_.has_value() && n.name.has_value() != *hasName_) return false;
+    if (exactName_.has_value() && (!n.name.has_value() || *n.name != *exactName_)) return false;
+    if (namePrefix_.has_value() && (!n.name.has_value() || !n.name->starts_with(*namePrefix_))) return false;
+    if (nameContains_.has_value() && (!n.name.has_value() || n.name->find(*nameContains_) == std::string::npos)) {
+        return false;
+    }
+    if (kind_.has_value() && n.kind != *kind_) return false;
+    if (outputKind_.has_value() && n.outputTag != *outputKind_) return false;
+    if (dirty_.has_value() && n.dirty != *dirty_) return false;
+
+    if (hasArt_.has_value()) {
+        const bool mounted = (n.artMaterialId != 0U || n.vectorArtId != 0U || n.customShaderArtId != 0U);
+        if (mounted != *hasArt_) return false;
+    }
+    if (materialId_.has_value() && n.artMaterialId != *materialId_) return false;
+    if (vectorArtId_.has_value() && n.vectorArtId != *vectorArtId_) return false;
+    if (customShaderArtId_.has_value() && n.customShaderArtId != *customShaderArtId_) return false;
+    if (artId_.has_value() && n.artMaterialId != *artId_ && n.vectorArtId != *artId_ &&
+        n.customShaderArtId != *artId_) {
+        return false;
+    }
+
+    for (const std::uint32_t pid : parentIds_) {
+        bool foundParent = false;
+        for (std::size_t k = 0; k < n.inputCount; ++k) {
+            if (n.inputs[k] == pid) {
+                foundParent = true;
+                break;
+            }
+        }
+        if (!foundParent) return false;
+    }
+
+    for (const std::uint32_t cid : childIds_) {
+        if (cid == 0U || cid >= dag_->nodes_.size()) return false;
+        const auto& child = dag_->nodes_[cid];
+        bool foundInChild = false;
+        for (std::size_t k = 0; k < child.inputCount; ++k) {
+            if (child.inputs[k] == n.id) {
+                foundInChild = true;
+                break;
+            }
+        }
+        if (!foundInChild) return false;
+    }
+
+    for (const auto& pred : predicates_) {
+        if (!pred(n)) return false;
+    }
+    return true;
+}
+
+std::vector<std::uint32_t> NodeQuery::all() const {
+    std::vector<std::uint32_t> out;
+    if (dag_ == nullptr || impossible_) return out;
+    for (std::size_t i = 1; i < dag_->nodes_.size(); ++i) {
+        const auto& n = dag_->nodes_[i];
+        if (matches(n)) {
+            out.push_back(n.id);
+        }
+    }
+    return out;
+}
+
+std::optional<std::uint32_t> NodeQuery::first() const {
+    if (dag_ == nullptr || impossible_) return std::nullopt;
+    for (std::size_t i = 1; i < dag_->nodes_.size(); ++i) {
+        const auto& n = dag_->nodes_[i];
+        if (matches(n)) {
+            return n.id;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint32_t> NodeQuery::last() const {
+    if (dag_ == nullptr || impossible_) return std::nullopt;
+    for (std::size_t i = dag_->nodes_.size(); i > 1; --i) {
+        const auto& n = dag_->nodes_[i - 1];
+        if (matches(n)) {
+            return n.id;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint32_t> NodeQuery::single() const {
+    if (dag_ == nullptr || impossible_) return std::nullopt;
+    std::optional<std::uint32_t> found;
+    for (std::size_t i = 1; i < dag_->nodes_.size(); ++i) {
+        const auto& n = dag_->nodes_[i];
+        if (matches(n)) {
+            if (found.has_value()) {
+                return std::nullopt;
+            }
+            found = n.id;
+        }
+    }
+    return found;
+}
+
+std::size_t NodeQuery::count() const {
+    if (dag_ == nullptr || impossible_) return 0U;
+    std::size_t total = 0U;
+    for (std::size_t i = 1; i < dag_->nodes_.size(); ++i) {
+        if (matches(dag_->nodes_[i])) {
+            ++total;
+        }
+    }
+    return total;
+}
+
+bool NodeQuery::exists() const {
+    return first().has_value();
+}
+
+void GeoArtDag::markDirty(std::uint32_t nodeId) {
     static_cast<void>(requireNode(nodeId));
     std::vector<bool> dirtySet(nodes_.size(), false);
     dirtySet[nodeId] = true;
@@ -3112,7 +5149,7 @@ void GeometryGraph::markDirty(std::uint32_t nodeId) {
     }
 }
 
-void GeometryGraph::evaluateNode(std::uint32_t id) const {
+void GeoArtDag::evaluateNode(std::uint32_t id) const {
     auto& current = mutableNode(id);
     if (!current.dirty) return;
     for (std::size_t i = 0; i < current.inputCount; ++i) evaluateNode(current.inputs[i]);
@@ -3158,14 +5195,25 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             const auto p0 = assets_.point2(outputOf(current.inputs[0]));
             const auto p1 = assets_.point2(outputOf(current.inputs[1]));
             const auto p2 = assets_.point2(outputOf(current.inputs[2]));
-            const double d = 2.0 * (p0.x * (p1.y - p2.y) + p1.x * (p2.y - p0.y) + p2.x * (p0.y - p1.y));
-            if (std::abs(d) <= 1e-12) throw std::invalid_argument("3 points are collinear; cannot form Circle2");
-            const double a2 = p0.x * p0.x + p0.y * p0.y;
-            const double b2 = p1.x * p1.x + p1.y * p1.y;
-            const double c2 = p2.x * p2.x + p2.y * p2.y;
-            const double ux = (a2 * (p1.y - p2.y) + b2 * (p2.y - p0.y) + c2 * (p0.y - p1.y)) / d;
-            const double uy = (a2 * (p2.x - p1.x) + b2 * (p0.x - p2.x) + c2 * (p1.x - p0.x)) / d;
-            const double r = std::hypot(p0.x - ux, p0.y - uy);
+            const double dx1 = p1.x - p0.x;
+            const double dy1 = p1.y - p0.y;
+            const double dx2 = p2.x - p0.x;
+            const double dy2 = p2.y - p0.y;
+            const double dx12 = p2.x - p1.x;
+            const double dy12 = p2.y - p1.y;
+            const double l1 = dx1 * dx1 + dy1 * dy1;
+            const double l2 = dx2 * dx2 + dy2 * dy2;
+            const double l12 = dx12 * dx12 + dy12 * dy12;
+            const double maxL2 = std::max({l1, l2, l12});
+            const double d = 2.0 * (dx1 * dy2 - dx2 * dy1);
+            if (!(maxL2 > 0.0) || std::abs(d) <= 1e-12 * maxL2) {
+                throw std::invalid_argument("3 points are collinear; cannot form Circle2");
+            }
+            const double uxRel = (l1 * dy2 - l2 * dy1) / d;
+            const double uyRel = (dx1 * l2 - dx2 * l1) / d;
+            const double ux = p0.x + uxRel;
+            const double uy = p0.y + uyRel;
+            const double r = std::hypot(uxRel, uyRel);
             current.output = assets_.addCircle2(Circle2d{{ux, uy}, r}, current.id);
         } else {
             const auto c = assets_.point2(outputOf(current.inputs[0]));
@@ -3220,14 +5268,25 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             const auto a = assets_.point2(outputOf(current.inputs[0]));
             const auto b = assets_.point2(outputOf(current.inputs[1]));
             const auto c = assets_.point2(outputOf(current.inputs[2]));
-            const double d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
-            if (std::abs(d) <= 1e-12) throw std::invalid_argument("3 points are collinear; cannot form Arc2");
-            const double a2 = a.x * a.x + a.y * a.y;
-            const double b2 = b.x * b.x + b.y * b.y;
-            const double c2 = c.x * c.x + c.y * c.y;
-            const double ux = (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d;
-            const double uy = (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d;
-            const double r = std::hypot(a.x - ux, a.y - uy);
+            const double dx1 = b.x - a.x;
+            const double dy1 = b.y - a.y;
+            const double dx2 = c.x - a.x;
+            const double dy2 = c.y - a.y;
+            const double dx12 = c.x - b.x;
+            const double dy12 = c.y - b.y;
+            const double l1 = dx1 * dx1 + dy1 * dy1;
+            const double l2 = dx2 * dx2 + dy2 * dy2;
+            const double l12 = dx12 * dx12 + dy12 * dy12;
+            const double maxL2 = std::max({l1, l2, l12});
+            const double d = 2.0 * (dx1 * dy2 - dx2 * dy1);
+            if (!(maxL2 > 0.0) || std::abs(d) <= 1e-12 * maxL2) {
+                throw std::invalid_argument("3 points are collinear; cannot form Arc2");
+            }
+            const double uxRel = (l1 * dy2 - l2 * dy1) / d;
+            const double uyRel = (dx1 * l2 - dx2 * l1) / d;
+            const double ux = a.x + uxRel;
+            const double uy = a.y + uyRel;
+            const double r = std::hypot(uxRel, uyRel);
             const double angA = std::atan2(a.y - uy, a.x - ux);
             const double angB = std::atan2(b.y - uy, b.x - ux);
             const double angC = std::atan2(c.y - uy, c.x - ux);
@@ -3582,7 +5641,7 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
                         const std::array<Point2d, 2> cands{
                             Point2d{mid.x + perp.x * h, mid.y + perp.y * h},
                             Point2d{mid.x - perp.x * h, mid.y - perp.y * h}};
-                        for (int i = 0; i < (h <= 1e-12 ? 1 : 2); ++i) {
+                        for (std::size_t i = 0; i < (h <= 1e-12 ? 1U : 2U); ++i) {
                             const Point2d p = cands[i];
                             const bool ok1 = !isArc1 || angleOnArc(arc1, std::atan2(p.y - c1.center.y, p.x - c1.center.x));
                             const bool ok2 = !isArc2 || angleOnArc(arc2, std::atan2(p.y - c2.center.y, p.x - c2.center.x));
@@ -4313,6 +6372,7 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
     }
     case GeometryNodeKind::ImplicitContour2: {
         ScPointListBuffer buf{};
+        ManifoldPointsGuard guard{&buf};
         auto evalFn = [](double x, double y, void* user) -> double {
             return (*static_cast<const ScalarImplicit2DFunc*>(user))(x, y);
         };
@@ -4322,7 +6382,6 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             current.plotDomain.yMin, current.plotDomain.yMax,
             current.scalar, current.plotDomain.isoLevel, &buf);
         if (st != 0) {
-            sc_manifold_ops_release_points(&buf);
             throw std::runtime_error("Manifold ImplicitContour2 evaluation failed");
         }
         std::vector<Segment2d> segs;
@@ -4333,12 +6392,12 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
                 Point2d{buf.coords[i * 4 + 2], buf.coords[i * 4 + 3]},
             });
         }
-        sc_manifold_ops_release_points(&buf);
         current.output = assets_.addLineSegments2(segs.data(), segs.size(), current.id);
         break;
     }
     case GeometryNodeKind::ImplicitSurfaceMesh3: {
         ScMeshBuffer mb{};
+        ManifoldBufferGuard guard{&mb};
         auto evalFn = [](double x, double y, double z, void* user) -> double {
             return (*static_cast<const ScalarImplicit3DFunc*>(user))(x, y, z);
         };
@@ -4349,15 +6408,14 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             current.plotDomain.zMin, current.plotDomain.zMax,
             current.scalar, current.plotDomain.isoLevel, current.scalar2, &mb);
         if (st != 0) {
-            sc_manifold_ops_release_mesh(&mb);
             throw std::runtime_error("Manifold ImplicitSurfaceMesh3 evaluation failed");
         }
         current.output = assets_.addMesh3(mb.positions_xyz, mb.vertex_count, mb.triangle_indices, mb.triangle_count, current.id);
-        sc_manifold_ops_release_mesh(&mb);
         break;
     }
     case GeometryNodeKind::ParametricCurve2: {
         ScPointListBuffer buf{};
+        OcctPointsGuard guard{&buf};
         struct PairFn { const ScalarParametric2DFunc* fx; const ScalarParametric2DFunc* fy; };
         PairFn pair{&current.scalarParam2XFunc, &current.scalarParam2YFunc};
         auto evalX = [](double t, void* user) -> double { return (*static_cast<const PairFn*>(user)->fx)(t); };
@@ -4367,7 +6425,6 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             current.plotDomain.uMin, current.plotDomain.uMax,
             current.plotDomain.uSamples, current.scalar, &buf);
         if (st != 0) {
-            sc_occt_release_points(&buf);
             throw std::runtime_error("OCCT ParametricCurve2 evaluation failed");
         }
         std::vector<Point3d> pts;
@@ -4375,12 +6432,12 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
         for (std::uint64_t i = 0; i < buf.count; ++i) {
             pts.push_back(Point3d{buf.coords[i * 3 + 0], buf.coords[i * 3 + 1], buf.coords[i * 3 + 2]});
         }
-        sc_occt_release_points(&buf);
         current.output = assets_.addPolyline3(pts.data(), pts.size(), current.id);
         break;
     }
     case GeometryNodeKind::ParametricSurfaceMesh3: {
         ScOcctMeshBuffer mb{};
+        OcctBufferGuard guard{&mb};
         struct TriFn {
             const ScalarParametric3DFunc* fx;
             const ScalarParametric3DFunc* fy;
@@ -4397,11 +6454,9 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             current.plotDomain.uSamples, current.plotDomain.vSamples,
             current.scalar, &mb);
         if (st != 0) {
-            sc_occt_release_mesh(&mb);
             throw std::runtime_error("OCCT ParametricSurfaceMesh3 evaluation failed");
         }
         current.output = assets_.addMesh3(mb.positions_xyz, mb.vertex_count, mb.triangle_indices, mb.triangle_count, current.id);
-        sc_occt_release_mesh(&mb);
         break;
     }
     case GeometryNodeKind::SphereBrep3: {
@@ -4625,6 +6680,22 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             static_cast<std::int32_t>(current.integerParameter),
             static_cast<std::uint8_t>(current.boxMaximum.x != 0.0), &buffer);
         if (status != 0) throw std::runtime_error("Manifold cylinder primitive failed");
+        reorientZAxisBuffer(buffer, current.axisParameter);
+        publishManifoldMesh(assets_, current, buffer);
+        break;
+    }
+    case GeometryNodeKind::StrutMesh3: {
+        const double dx = current.boxMaximum.x - current.point3.x;
+        const double dy = current.boxMaximum.y - current.point3.y;
+        const double dz = current.boxMaximum.z - current.point3.z;
+        const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+        ScMeshBuffer buffer{};
+        const auto status = sc_manifold_primitive_cylinder(
+            len, current.scalar, current.scalar2,
+            static_cast<std::int32_t>(current.integerParameter),
+            0U, &buffer);
+        if (status != 0) throw std::runtime_error("Manifold strut primitive failed");
+        orientStrutBuffer(buffer, current.point3, current.boxMaximum);
         publishManifoldMesh(assets_, current, buffer);
         break;
     }
@@ -4634,6 +6705,7 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             current.scalar, current.scalar2,
             static_cast<std::int32_t>(current.integerParameter), &buffer);
         if (status != 0) throw std::runtime_error("Manifold torus primitive failed");
+        reorientZAxisBuffer(buffer, current.axisParameter);
         publishManifoldMesh(assets_, current, buffer);
         break;
     }
@@ -4644,6 +6716,7 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             current.point3.x, static_cast<std::int32_t>(current.integerParameter),
             static_cast<std::uint8_t>(current.boxMaximum.x != 0.0), &buffer);
         if (status != 0) throw std::runtime_error("Manifold screw primitive failed");
+        reorientZAxisBuffer(buffer, current.axisParameter);
         publishManifoldMesh(assets_, current, buffer);
         break;
     }
@@ -5017,6 +7090,7 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             static_cast<std::int32_t>(current.integerParameter >> 1U),
             static_cast<std::uint8_t>(current.integerParameter & 1U), &buffer);
         if (status != 0) throw std::runtime_error("Manifold cone primitive failed");
+        reorientZAxisBuffer(buffer, current.axisParameter);
         publishManifoldMesh(assets_, current, buffer);
         break;
     }
@@ -5155,6 +7229,150 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
         publishCgalMesh(assets_, current, buffer);
         break;
     }
+    case GeometryNodeKind::SubdivideCatmullClarkMesh3:
+    case GeometryNodeKind::SubdivideDooSabinMesh3:
+    case GeometryNodeKind::SubdivideSqrt3Mesh3:
+    case GeometryNodeKind::DualMesh3:
+    case GeometryNodeKind::PokeFacesMesh3:
+    case GeometryNodeKind::BendMesh3:
+    case GeometryNodeKind::TwistMesh3:
+    case GeometryNodeKind::TaperMesh3:
+    case GeometryNodeKind::ShearMesh3:
+    case GeometryNodeKind::WaveDeformMesh3:
+    case GeometryNodeKind::DisplaceNoiseMesh3:
+    case GeometryNodeKind::SpherifyMesh3:
+    case GeometryNodeKind::LatticeDeformMesh3:
+    case GeometryNodeKind::ArrayLinearMesh3:
+    case GeometryNodeKind::ArrayRadialMesh3:
+    case GeometryNodeKind::WireframeMesh3:
+    case GeometryNodeKind::BevelEdgesMesh3:
+    case GeometryNodeKind::ExtrudeFacesMesh3:
+    case GeometryNodeKind::InsetFacesMesh3:
+    case GeometryNodeKind::FairMesh3:
+    case GeometryNodeKind::VoxelizeRemeshMesh3:
+    case GeometryNodeKind::FlipNormalsMesh3: {
+        const auto& mesh = assets_.mesh3(outputOf(current.inputs[0]));
+        const double* p = assets_.mesh3Positions(mesh);
+        const std::uint32_t* idx = assets_.mesh3Indices(mesh);
+        ScMeshBuffer buffer{};
+        int status = 1;
+        switch (current.kind) {
+        case GeometryNodeKind::SubdivideCatmullClarkMesh3:
+            status = sc_art_subdivide_catmull_clark_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.integerParameter, &buffer); break;
+        case GeometryNodeKind::SubdivideDooSabinMesh3:
+            status = sc_art_subdivide_doo_sabin_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.integerParameter, &buffer); break;
+        case GeometryNodeKind::SubdivideSqrt3Mesh3:
+            status = sc_art_subdivide_sqrt3_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.integerParameter, &buffer); break;
+        case GeometryNodeKind::DualMesh3:
+            status = sc_art_dual_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, &buffer); break;
+        case GeometryNodeKind::PokeFacesMesh3:
+            status = sc_art_poke_faces_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, &buffer); break;
+        case GeometryNodeKind::BendMesh3:
+            status = sc_art_bend_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.axisParameter, current.scalar, &buffer); break;
+        case GeometryNodeKind::TwistMesh3:
+            status = sc_art_twist_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.axisParameter, current.scalar, &buffer); break;
+        case GeometryNodeKind::TaperMesh3:
+            status = sc_art_taper_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.axisParameter, current.scalar, &buffer); break;
+        case GeometryNodeKind::ShearMesh3:
+            status = sc_art_shear_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.axisParameter, current.scalar, current.scalar2, &buffer); break;
+        case GeometryNodeKind::WaveDeformMesh3:
+            status = sc_art_wave_deform_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, current.scalar3, static_cast<std::uint8_t>(current.integerParameter & 1U), &buffer); break;
+        case GeometryNodeKind::DisplaceNoiseMesh3:
+            status = sc_art_displace_noise_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, current.integerParameter, current.integerParameter2, &buffer); break;
+        case GeometryNodeKind::SpherifyMesh3:
+            status = sc_art_spherify_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, current.point3.x, current.point3.y, current.point3.z, &buffer); break;
+        case GeometryNodeKind::LatticeDeformMesh3:
+            status = sc_art_lattice_deform_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, current.scalar3, current.scalar4, &buffer); break;
+        case GeometryNodeKind::ArrayLinearMesh3:
+            status = sc_art_array_linear_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.integerParameter, current.point3.x, current.point3.y, current.point3.z, current.scalar, &buffer); break;
+        case GeometryNodeKind::ArrayRadialMesh3:
+            status = sc_art_array_radial_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.integerParameter, current.axisParameter, current.point3.x, current.point3.y, current.point3.z, current.scalar, &buffer); break;
+        case GeometryNodeKind::WireframeMesh3:
+            status = sc_art_wireframe_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.integerParameter, &buffer); break;
+        case GeometryNodeKind::BevelEdgesMesh3:
+            status = sc_art_bevel_edges_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, &buffer); break;
+        case GeometryNodeKind::ExtrudeFacesMesh3:
+            status = sc_art_extrude_faces_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, &buffer); break;
+        case GeometryNodeKind::InsetFacesMesh3:
+            status = sc_art_inset_faces_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.scalar2, &buffer); break;
+        case GeometryNodeKind::FairMesh3:
+            status = sc_art_fair_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, current.point3.x, current.point3.y, current.point3.z, &buffer); break;
+        case GeometryNodeKind::VoxelizeRemeshMesh3:
+            status = sc_art_voxelize_remesh_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, current.scalar, &buffer); break;
+        case GeometryNodeKind::FlipNormalsMesh3:
+            status = sc_art_flip_normals_mesh3(p, mesh.positionCount, idx, mesh.triangleCount, &buffer); break;
+        default: break;
+        }
+        if (status != 0) throwGeometryError(
+            "Artistic mesh operation failed",
+            "艺术网格算子求值失败",
+            status,
+            "Ensure input mesh and parameters are valid.",
+            "请确认输入网格与参数有效。");
+        publishCgalMesh(assets_, current, buffer);
+        break;
+    }
+    case GeometryNodeKind::ScatterOnMesh3:
+    case GeometryNodeKind::ShrinkwrapMesh3:
+    case GeometryNodeKind::MergeMeshes3: {
+        const auto& meshA = assets_.mesh3(outputOf(current.inputs[0]));
+        const auto& meshB = assets_.mesh3(outputOf(current.inputs[1]));
+        ScMeshBuffer buffer{};
+        int status = 1;
+        if (current.kind == GeometryNodeKind::ScatterOnMesh3) {
+            status = sc_art_scatter_on_mesh3(
+                assets_.mesh3Positions(meshA), meshA.positionCount, assets_.mesh3Indices(meshA), meshA.triangleCount,
+                assets_.mesh3Positions(meshB), meshB.positionCount, assets_.mesh3Indices(meshB), meshB.triangleCount,
+                current.integerParameter, current.scalar, current.scalar2, current.integerParameter2, &buffer);
+        } else if (current.kind == GeometryNodeKind::ShrinkwrapMesh3) {
+            status = sc_art_shrinkwrap_mesh3(
+                assets_.mesh3Positions(meshA), meshA.positionCount, assets_.mesh3Indices(meshA), meshA.triangleCount,
+                assets_.mesh3Positions(meshB), meshB.positionCount, assets_.mesh3Indices(meshB), meshB.triangleCount,
+                current.scalar, current.scalar2, &buffer);
+        } else {
+            status = sc_art_merge_meshes3(
+                assets_.mesh3Positions(meshA), meshA.positionCount, assets_.mesh3Indices(meshA), meshA.triangleCount,
+                assets_.mesh3Positions(meshB), meshB.positionCount, assets_.mesh3Indices(meshB), meshB.triangleCount,
+                static_cast<std::uint8_t>(current.integerParameter & 1U), &buffer);
+        }
+        if (status != 0) throwGeometryError(
+            "Binary artistic mesh operation failed",
+            "双输入艺术网格算子求值失败",
+            status,
+            "Ensure both input meshes and parameters are valid.",
+            "请确认两个输入网格与参数有效。");
+        publishCgalMesh(assets_, current, buffer);
+        break;
+    }
+    case GeometryNodeKind::IcosphereMesh3:
+    case GeometryNodeKind::GridMesh3:
+    case GeometryNodeKind::GearMesh3:
+    case GeometryNodeKind::SuperellipsoidMesh3:
+    case GeometryNodeKind::MobiusStripMesh3: {
+        ScMeshBuffer buffer{};
+        int status = 1;
+        if (current.kind == GeometryNodeKind::IcosphereMesh3) {
+            status = sc_art_icosphere_mesh3(current.scalar, current.integerParameter, current.point3.x, current.point3.y, current.point3.z, &buffer);
+        } else if (current.kind == GeometryNodeKind::GridMesh3) {
+            status = sc_art_grid_mesh3(current.scalar, current.scalar2, current.integerParameter, current.integerParameter2, &buffer);
+            if (status == 0) reorientYNormalBuffer(buffer, current.axisParameter);
+        } else if (current.kind == GeometryNodeKind::GearMesh3) {
+            status = sc_art_gear_mesh3(current.integerParameter, current.scalar, current.scalar2, current.scalar3, current.scalar4, &buffer);
+            if (status == 0) reorientZAxisBuffer(buffer, current.axisParameter);
+        } else if (current.kind == GeometryNodeKind::SuperellipsoidMesh3) {
+            status = sc_art_superellipsoid_mesh3(current.point3.x, current.point3.y, current.point3.z, current.scalar, current.scalar2, current.integerParameter, &buffer);
+        } else {
+            status = sc_art_mobius_strip_mesh3(current.scalar, current.scalar2, current.scalar3, current.axisParameter, current.integerParameter, current.integerParameter2, &buffer);
+        }
+        if (status != 0) throwGeometryError(
+            "Artistic mesh generator failed",
+            "艺术网格生成器求值失败",
+            status,
+            "Ensure generator parameters are valid.",
+            "请确认生成器参数有效。");
+        publishCgalMesh(assets_, current, buffer);
+        break;
+    }
     case GeometryNodeKind::ExtrudePolygon2Mesh3: {
         std::vector<double> xy;
         xy.reserve(current.polygonA.size() * 2U);
@@ -5208,11 +7426,11 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
         OcctBufferGuard guardA{&occtA};
         OcctBufferGuard guardB{&occtB};
 
-        auto resolveMeshData = [&](std::uint32_t nodeId, AssetId id, ScOcctMeshBuffer& tmpBuf,
+        auto resolveMeshData = [&](std::uint32_t nodeId, AssetId assetId, ScOcctMeshBuffer& tmpBuf,
                                    const double*& outPos, std::uint64_t& outV,
                                    const std::uint32_t*& outIdx, std::uint64_t& outT) {
             if (outputKind(requireNode(nodeId).kind) == AssetKind::Brep3d) {
-                const auto& brep = assets_.brep3(id);
+                const auto& brep = assets_.brep3(assetId);
                 const int st = sc_occt_tessellate(brep.backendShape, brepTol, 0.5, &tmpBuf);
                 if (st != 0) throwGeometryError(
                     "OCCT B-Rep tessellation for Morph3 failed",
@@ -5223,7 +7441,7 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
                 outIdx = tmpBuf.triangle_indices;
                 outT = tmpBuf.triangle_count;
             } else {
-                const auto& m = assets_.mesh3(id);
+                const auto& m = assets_.mesh3(assetId);
                 outPos = assets_.mesh3Positions(m);
                 outV = m.positionCount;
                 outIdx = assets_.mesh3Indices(m);
@@ -5252,6 +7470,94 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             status,
             "Ensure inputs contain valid non-degenerate triangles; try adjusting voxelEdgeLength.",
             "请确保输入包含有效非退化三角形；可尝试调整 voxelEdgeLength 体素步长。");
+        publishCgalMesh(assets_, current, buffer);
+        break;
+    }
+    case GeometryNodeKind::InflateMesh3:
+    case GeometryNodeKind::SculptGrabMesh3:
+    case GeometryNodeKind::SculptPinchMesh3:
+    case GeometryNodeKind::FlattenRegionMesh3:
+    case GeometryNodeKind::SolidifyMesh3:
+    case GeometryNodeKind::WeldVerticesMesh3:
+    case GeometryNodeKind::SymmetrizeMesh3:
+    case GeometryNodeKind::SplitEdgesMesh3:
+    case GeometryNodeKind::TriangulateSpikeMesh3:
+    case GeometryNodeKind::ArrayCurveSpiralMesh3:
+    case GeometryNodeKind::WarpTwistRadialMesh3:
+    case GeometryNodeKind::DisplaceSinusoidalMesh3: {
+        const auto inMesh = assets_.mesh3(outputOf(current.inputs[0]));
+        const double* xyz = assets_.mesh3Positions(inMesh);
+        const std::uint32_t* idx = assets_.mesh3Indices(inMesh);
+        ScMeshBuffer buffer{};
+        int status = 1;
+        if (current.kind == GeometryNodeKind::InflateMesh3) {
+            status = sc_art_inflate_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount, current.scalar, &buffer);
+        } else if (current.kind == GeometryNodeKind::SculptGrabMesh3) {
+            status = sc_art_sculpt_grab_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount,
+                current.point3.x, current.point3.y, current.point3.z, current.scalar,
+                current.boxMaximum.x, current.boxMaximum.y, current.boxMaximum.z, &buffer);
+        } else if (current.kind == GeometryNodeKind::SculptPinchMesh3) {
+            status = sc_art_sculpt_pinch_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount,
+                current.point3.x, current.point3.y, current.point3.z, current.scalar, current.scalar2, &buffer);
+        } else if (current.kind == GeometryNodeKind::FlattenRegionMesh3) {
+            status = sc_art_flatten_region_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount,
+                current.point3.x, current.point3.y, current.point3.z,
+                current.boxMaximum.x, current.boxMaximum.y, current.boxMaximum.z,
+                current.scalar, current.scalar2, &buffer);
+        } else if (current.kind == GeometryNodeKind::SolidifyMesh3) {
+            status = sc_art_solidify_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount, current.scalar, current.scalar2, &buffer);
+        } else if (current.kind == GeometryNodeKind::WeldVerticesMesh3) {
+            status = sc_art_weld_vertices_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount, current.scalar, &buffer);
+        } else if (current.kind == GeometryNodeKind::SymmetrizeMesh3) {
+            status = sc_art_symmetrize_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount,
+                current.axisParameter, static_cast<std::uint8_t>(current.integerParameter != 0), &buffer);
+        } else if (current.kind == GeometryNodeKind::SplitEdgesMesh3) {
+            status = sc_art_split_edges_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount, &buffer);
+        } else if (current.kind == GeometryNodeKind::TriangulateSpikeMesh3) {
+            status = sc_art_triangulate_spike_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount, current.scalar, current.integerParameter, &buffer);
+        } else if (current.kind == GeometryNodeKind::ArrayCurveSpiralMesh3) {
+            status = sc_art_array_curve_spiral_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount,
+                current.integerParameter, current.scalar, current.scalar2, current.scalar3, current.scalar4, &buffer);
+        } else if (current.kind == GeometryNodeKind::WarpTwistRadialMesh3) {
+            status = sc_art_warp_twist_radial_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount,
+                current.axisParameter, current.point3.x, current.point3.y, current.point3.z, current.scalar, current.scalar2, &buffer);
+        } else {
+            status = sc_art_displace_sinusoidal_mesh3(xyz, inMesh.positionCount, idx, inMesh.triangleCount,
+                current.point3.x, current.point3.y, current.point3.z, current.scalar, &buffer);
+        }
+        if (status != 0) throwGeometryError(
+            "Artistic mesh modifier failed",
+            "艺术网格修改器求值失败",
+            status,
+            "Ensure input mesh and modifier parameters are valid.",
+            "请确认输入网格和修改器参数有效。");
+        publishCgalMesh(assets_, current, buffer);
+        break;
+    }
+    case GeometryNodeKind::CapsuleMesh3:
+    case GeometryNodeKind::TorusKnotMesh3:
+    case GeometryNodeKind::HelixTubeMesh3:
+    case GeometryNodeKind::StarPrismMesh3: {
+        ScMeshBuffer buffer{};
+        int status = 1;
+        if (current.kind == GeometryNodeKind::CapsuleMesh3) {
+            status = sc_art_capsule_mesh3(current.scalar, current.scalar2, current.integerParameter, current.axisParameter, &buffer);
+        } else if (current.kind == GeometryNodeKind::TorusKnotMesh3) {
+            status = sc_art_torus_knot_mesh3(current.integerParameter, current.integerParameter2,
+                current.scalar, current.scalar2, current.scalar3,
+                static_cast<std::uint32_t>(current.point3.x), static_cast<std::uint32_t>(current.point3.y), &buffer);
+        } else if (current.kind == GeometryNodeKind::HelixTubeMesh3) {
+            status = sc_art_helix_tube_mesh3(current.scalar, current.scalar2, current.scalar3, current.scalar4,
+                current.integerParameter, current.integerParameter2, current.axisParameter, &buffer);
+        } else {
+            status = sc_art_star_prism_mesh3(current.integerParameter, current.scalar, current.scalar2, current.scalar3, current.axisParameter, &buffer);
+        }
+        if (status != 0) throwGeometryError(
+            "Artistic mesh primitive failed",
+            "艺术网格原语生成失败",
+            status,
+            "Ensure primitive parameters are valid.",
+            "请确认原语参数有效。");
         publishCgalMesh(assets_, current, buffer);
         break;
     }
@@ -5464,30 +7770,98 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             dv.density.assign(dPtr, dPtr + rec.voxelCount);
             return dv;
         };
-        auto publishVdb = [&](const detail::VdbDenseVolume& vdb) {
+        const auto& recA = assets_.volume3(outputOf(current.inputs[0]));
+        const auto dvA = toVdbDense(recA);
+        auto resampleAuxChannel = [&](const float* srcData, const detail::VdbDenseVolume& outVol) -> std::vector<float> {
+            if (srcData == nullptr || outVol.width == 0 || outVol.height == 0 || outVol.depth == 0) return {};
+            const std::size_t outCount =
+                static_cast<std::size_t>(outVol.width) * outVol.height * outVol.depth;
+            std::vector<float> dst(outCount, 0.0f);
+            if (outVol.width == recA.width && outVol.height == recA.height && outVol.depth == recA.depth &&
+                outVol.boundsMin[0] == recA.boundsMin.x && outVol.boundsMin[1] == recA.boundsMin.y &&
+                outVol.boundsMin[2] == recA.boundsMin.z && outVol.boundsMax[0] == recA.boundsMax.x &&
+                outVol.boundsMax[1] == recA.boundsMax.y && outVol.boundsMax[2] == recA.boundsMax.z) {
+                dst.assign(srcData, srcData + outCount);
+                return dst;
+            }
+            const double srcDx = (recA.boundsMax.x - recA.boundsMin.x) / static_cast<double>(std::max<std::uint32_t>(1, recA.width));
+            const double srcDy = (recA.boundsMax.y - recA.boundsMin.y) / static_cast<double>(std::max<std::uint32_t>(1, recA.height));
+            const double srcDz = (recA.boundsMax.z - recA.boundsMin.z) / static_cast<double>(std::max<std::uint32_t>(1, recA.depth));
+            const double dstDx = (outVol.boundsMax[0] - outVol.boundsMin[0]) / static_cast<double>(outVol.width);
+            const double dstDy = (outVol.boundsMax[1] - outVol.boundsMin[1]) / static_cast<double>(outVol.height);
+            const double dstDz = (outVol.boundsMax[2] - outVol.boundsMin[2]) / static_cast<double>(outVol.depth);
+            auto sampleSrc = [&](int ix, int iy, int iz) -> float {
+                if (ix < 0 || iy < 0 || iz < 0 ||
+                    ix >= static_cast<int>(recA.width) ||
+                    iy >= static_cast<int>(recA.height) ||
+                    iz >= static_cast<int>(recA.depth)) {
+                    return 0.0f;
+                }
+                const std::size_t idx =
+                    (static_cast<std::size_t>(iz) * recA.height + static_cast<std::size_t>(iy)) * recA.width +
+                    static_cast<std::size_t>(ix);
+                return srcData[idx];
+            };
+            for (std::uint32_t z = 0; z < outVol.depth; ++z) {
+                const double wz = outVol.boundsMin[2] + (static_cast<double>(z) + 0.5) * dstDz;
+                const double fz = (srcDz > 1e-12) ? ((wz - recA.boundsMin.z) / srcDz - 0.5) : 0.0;
+                const int z0 = static_cast<int>(std::floor(fz));
+                const float tz = static_cast<float>(fz - z0);
+                for (std::uint32_t y = 0; y < outVol.height; ++y) {
+                    const double wy = outVol.boundsMin[1] + (static_cast<double>(y) + 0.5) * dstDy;
+                    const double fy = (srcDy > 1e-12) ? ((wy - recA.boundsMin.y) / srcDy - 0.5) : 0.0;
+                    const int y0 = static_cast<int>(std::floor(fy));
+                    const float ty = static_cast<float>(fy - y0);
+                    for (std::uint32_t x = 0; x < outVol.width; ++x) {
+                        const double wx = outVol.boundsMin[0] + (static_cast<double>(x) + 0.5) * dstDx;
+                        const double fx = (srcDx > 1e-12) ? ((wx - recA.boundsMin.x) / srcDx - 0.5) : 0.0;
+                        const int x0 = static_cast<int>(std::floor(fx));
+                        const float tx = static_cast<float>(fx - x0);
+                        const float c00 = sampleSrc(x0, y0, z0) * (1.0f - tx) + sampleSrc(x0 + 1, y0, z0) * tx;
+                        const float c10 = sampleSrc(x0, y0 + 1, z0) * (1.0f - tx) + sampleSrc(x0 + 1, y0 + 1, z0) * tx;
+                        const float c01 = sampleSrc(x0, y0, z0 + 1) * (1.0f - tx) + sampleSrc(x0 + 1, y0, z0 + 1) * tx;
+                        const float c11 = sampleSrc(x0, y0 + 1, z0 + 1) * (1.0f - tx) + sampleSrc(x0 + 1, y0 + 1, z0 + 1) * tx;
+                        const float c0 = c00 * (1.0f - ty) + c10 * ty;
+                        const float c1 = c01 * (1.0f - ty) + c11 * ty;
+                        const std::size_t outIdx =
+                            (static_cast<std::size_t>(z) * outVol.height + y) * outVol.width + x;
+                        dst[outIdx] = c0 * (1.0f - tz) + c1 * tz;
+                    }
+                }
+            }
+            return dst;
+        };
+        auto publishVdb = [&](const detail::VdbDenseVolume& vdb, bool preserveAuxChannels = false) {
+            std::vector<float> tempOut;
+            std::vector<float> flameOut;
+            if (preserveAuxChannels) {
+                tempOut = resampleAuxChannel(assets_.volume3Temperature(recA), vdb);
+                flameOut = resampleAuxChannel(assets_.volume3Flame(recA), vdb);
+            }
             current.output = assets_.addVolume3(
                 vdb.width, vdb.height, vdb.depth,
                 {vdb.boundsMin[0], vdb.boundsMin[1], vdb.boundsMin[2]},
                 {vdb.boundsMax[0], vdb.boundsMax[1], vdb.boundsMax[2]},
                 vdb.voxelSize,
                 vdb.kind == detail::VdbFieldKind::LevelSet ? VolumeFieldKind::LevelSet : VolumeFieldKind::Fog,
-                vdb.density.data(), nullptr, nullptr, current.id);
+                vdb.density.data(),
+                tempOut.empty() ? nullptr : tempOut.data(),
+                flameOut.empty() ? nullptr : flameOut.data(),
+                current.id);
         };
-        const auto& recA = assets_.volume3(outputOf(current.inputs[0]));
-        const auto dvA = toVdbDense(recA);
         if (current.kind == GeometryNodeKind::VolumeBoolean3) {
             const auto& recB = assets_.volume3(outputOf(current.inputs[1]));
             const int op = (current.booleanOperation == BooleanOperation::Difference) ? 1
                 : ((current.booleanOperation == BooleanOperation::Intersection) ? 2 : 0);
-            publishVdb(detail::booleanVolumeVdb(dvA, toVdbDense(recB), op));
+            publishVdb(detail::booleanVolumeVdb(dvA, toVdbDense(recB), op), false);
         } else if (current.kind == GeometryNodeKind::VolumeOffset3) {
-            publishVdb(detail::offsetVolumeVdb(dvA, current.scalar));
+            publishVdb(detail::offsetVolumeVdb(dvA, current.scalar), true);
         } else if (current.kind == GeometryNodeKind::VolumeSmooth3) {
-            publishVdb(detail::smoothVolumeVdb(dvA, static_cast<int>(current.integerParameter), static_cast<int>(current.volumeDims[0])));
+            publishVdb(detail::smoothVolumeVdb(dvA, static_cast<int>(current.integerParameter), static_cast<int>(current.volumeDims[0])), true);
         } else if (current.kind == GeometryNodeKind::VolumeResample3) {
-            publishVdb(detail::resampleVolumeVdb(dvA, current.scalar));
+            publishVdb(detail::resampleVolumeVdb(dvA, current.scalar), true);
         } else if (current.kind == GeometryNodeKind::VolumeSdfToFog3) {
-            publishVdb(detail::sdfToFogVolumeVdb(dvA, current.scalar));
+            publishVdb(detail::sdfToFogVolumeVdb(dvA, current.scalar), true);
         } else if (current.kind == GeometryNodeKind::VolumeToMesh3) {
             std::vector<double> xyz;
             std::vector<std::uint32_t> idx;
@@ -5542,34 +7916,339 @@ void GeometryGraph::evaluateNode(std::uint32_t id) const {
             vdb.density.data(), nullptr, nullptr, current.id);
         break;
     }
+    case GeometryNodeKind::SvgX2d: {
+        current.output = assets_.addSvgX(current.svgxDoc, current.id);
+        break;
+    }
+    case GeometryNodeKind::SvgXWrite2d: {
+        const auto& srcDoc = assets_.svgx(outputOf(current.inputs[0]));
+        current.output = assets_.addSvgX(
+            stucanvas::svgx::applySvgXWriteAnimation(srcDoc, current.scalar, current.svgxWriteConfig),
+            current.id);
+        break;
+    }
+    case GeometryNodeKind::SvgXWarp2d: {
+        const auto& srcDoc = assets_.svgx(outputOf(current.inputs[0]));
+        current.output = assets_.addSvgX(
+            stucanvas::svgx::applySvgXWarp(srcDoc, current.svgxWarpConfig),
+            current.id);
+        break;
+    }
+    case GeometryNodeKind::SvgXLocalWarp2d: {
+        const auto& srcDoc = assets_.svgx(outputOf(current.inputs[0]));
+        current.output = assets_.addSvgX(
+            stucanvas::svgx::applySvgXLocalWarp(srcDoc, current.svgxLocalWarpConfig),
+            current.id);
+        break;
+    }
+    case GeometryNodeKind::SvgXBoolean2d: {
+        const auto& docA = assets_.svgx(outputOf(current.inputs[0]));
+        const auto& docB = assets_.svgx(outputOf(current.inputs[1]));
+        current.output = assets_.addSvgX(
+            stucanvas::svgx::applySvgXBoolean(docA, docB, current.svgxBooleanOp),
+            current.id);
+        break;
+    }
+    case GeometryNodeKind::SvgXCut2d: {
+        const auto& srcDoc = assets_.svgx(outputOf(current.inputs[0]));
+        if (current.inputCount == 2) {
+            const auto& cutterDoc = assets_.svgx(outputOf(current.inputs[1]));
+            current.output = assets_.addSvgX(
+                stucanvas::svgx::applySvgXCutByDocument(srcDoc, cutterDoc, current.svgxCutConfig.side),
+                current.id);
+        } else {
+            current.output = assets_.addSvgX(
+                stucanvas::svgx::applySvgXCut(srcDoc, current.svgxCutConfig),
+                current.id);
+        }
+        break;
+    }
+    case GeometryNodeKind::SvgXMorph2d: {
+        const auto& docA = assets_.svgx(outputOf(current.inputs[0]));
+        const auto& docB = assets_.svgx(outputOf(current.inputs[1]));
+        current.output = assets_.addSvgX(
+            stucanvas::svgx::applySvgXMorph(docA, docB, current.svgxMorphConfig),
+            current.id);
+        break;
+    }
+    case GeometryNodeKind::SvgXFeatureMorph2d: {
+        const auto& docA = assets_.svgx(outputOf(current.inputs[0]));
+        const auto& docB = assets_.svgx(outputOf(current.inputs[1]));
+        current.output = assets_.addSvgX(
+            stucanvas::svgx::applySvgXFeatureMorph(docA, docB, current.svgxFeatureMorphConfig),
+            current.id);
+        break;
+    }
+    case GeometryNodeKind::SvgXToLineSegments2d: {
+        const auto& srcDoc = assets_.svgx(outputOf(current.inputs[0]));
+        const auto flat = stucanvas::svgx::extractSvgXContours(srcDoc, current.integerParameter);
+        std::vector<Segment2d> segs;
+        for (std::size_t r = 0; r < flat.contours.size(); ++r) {
+            const auto& ring = flat.contours[r];
+            const bool isClosed = (r < flat.closed.size()) ? flat.closed[r] : false;
+            for (std::size_t i = 0; i + 1U < ring.size(); ++i) {
+                segs.push_back(Segment2d{{ring[i][0], ring[i][1]}, {ring[i + 1U][0], ring[i + 1U][1]}});
+            }
+            if (isClosed && ring.size() >= 2U) {
+                segs.push_back(Segment2d{{ring.back()[0], ring.back()[1]}, {ring.front()[0], ring.front()[1]}});
+            }
+        }
+        current.output = assets_.addLineSegments2(segs.data(), segs.size(), current.id);
+        break;
+    }
+    case GeometryNodeKind::SvgXToPointCloud2d: {
+        const auto& srcDoc = assets_.svgx(outputOf(current.inputs[0]));
+        const auto flat = stucanvas::svgx::extractSvgXContours(srcDoc, current.integerParameter);
+        std::vector<Point2d> pts;
+        for (const auto& ring : flat.contours) {
+            for (const auto& p : ring) {
+                pts.push_back(Point2d{p[0], p[1]});
+            }
+        }
+        current.output = assets_.addPointCloud2(pts.data(), pts.size(), current.id);
+        break;
+    }
+    case GeometryNodeKind::SvgXToMesh2d: {
+        const auto& srcDoc = assets_.svgx(outputOf(current.inputs[0]));
+        const auto flat = stucanvas::svgx::extractSvgXContours(srcDoc, current.integerParameter, true);
+        std::vector<double> xy;
+        std::vector<std::uint32_t> ringCounts;
+        std::vector<std::uint32_t> pathRingCounts;
+        std::vector<std::uint8_t> pathFillRules;
+        std::size_t ringCursor = 0;
+        for (std::size_t pIdx = 0; pIdx < flat.pathRingCounts.size(); ++pIdx) {
+            const std::uint32_t rawRCount = flat.pathRingCounts[pIdx];
+            std::uint32_t validRCount = 0;
+            for (std::uint32_t r = 0; r < rawRCount && ringCursor < flat.contours.size(); ++r, ++ringCursor) {
+                const auto& ring = flat.contours[ringCursor];
+                if (ring.size() < 3U) continue;
+                ringCounts.push_back(static_cast<std::uint32_t>(ring.size()));
+                for (const auto& p : ring) {
+                    xy.push_back(p[0]);
+                    xy.push_back(p[1]);
+                }
+                ++validRCount;
+            }
+            if (validRCount > 0U) {
+                pathRingCounts.push_back(validRCount);
+                pathFillRules.push_back(pIdx < flat.pathFillRules.size() ? flat.pathFillRules[pIdx] : 0U);
+            }
+        }
+        if (pathRingCounts.empty()) {
+            current.output = assets_.addMesh2(nullptr, 0U, nullptr, 0U, current.id);
+            break;
+        }
+        ScMeshBuffer buf{};
+        ManifoldBufferGuard guard{&buf};
+        if (sc_manifold_triangulate_svgx_paths2(
+                xy.data(), ringCounts.data(), pathRingCounts.data(), pathFillRules.data(),
+                static_cast<std::uint32_t>(pathRingCounts.size()), &buf) != 0) {
+            throw std::runtime_error("SvgXToMesh2d: Manifold triangulation failed");
+        }
+        std::vector<Point2d> pos2(buf.vertex_count);
+        for (std::uint64_t i = 0; i < buf.vertex_count; ++i) {
+            pos2[i] = Point2d{buf.positions_xyz[i * 3U + 0U], buf.positions_xyz[i * 3U + 1U]};
+        }
+        current.output = assets_.addMesh2(pos2.data(), buf.vertex_count,
+                                          buf.triangle_indices, buf.triangle_count, current.id);
+        break;
+    }
+    case GeometryNodeKind::SvgXToMesh3d: {
+        const auto& srcDoc = assets_.svgx(outputOf(current.inputs[0]));
+        const auto flat = stucanvas::svgx::extractSvgXContours(srcDoc, current.integerParameter, true);
+        std::vector<double> xy;
+        std::vector<std::uint32_t> ringCounts;
+        std::vector<std::uint32_t> pathRingCounts;
+        std::vector<std::uint8_t> pathFillRules;
+        std::size_t ringCursor = 0;
+        for (std::size_t pIdx = 0; pIdx < flat.pathRingCounts.size(); ++pIdx) {
+            const std::uint32_t rawRCount = flat.pathRingCounts[pIdx];
+            std::uint32_t validRCount = 0;
+            for (std::uint32_t r = 0; r < rawRCount && ringCursor < flat.contours.size(); ++r, ++ringCursor) {
+                const auto& ring = flat.contours[ringCursor];
+                if (ring.size() < 3U) continue;
+                ringCounts.push_back(static_cast<std::uint32_t>(ring.size()));
+                for (const auto& p : ring) {
+                    xy.push_back(p[0]);
+                    xy.push_back(p[1]);
+                }
+                ++validRCount;
+            }
+            if (validRCount > 0U) {
+                pathRingCounts.push_back(validRCount);
+                pathFillRules.push_back(pIdx < flat.pathFillRules.size() ? flat.pathFillRules[pIdx] : 0U);
+            }
+        }
+        if (pathRingCounts.empty()) {
+            throw std::runtime_error("SvgXToMesh3d: no closed polygon contours with >= 3 vertices");
+        }
+        ScMeshBuffer buf{};
+        if (sc_manifold_extrude_svgx_paths2(
+                xy.data(), ringCounts.data(), pathRingCounts.data(), pathFillRules.data(),
+                static_cast<std::uint32_t>(pathRingCounts.size()),
+                current.scalar, std::max<std::uint32_t>(1U, current.plotDomain.uSamples),
+                static_cast<std::uint8_t>(current.plotDomain.vSamples != 0U ? 1U : 0U), &buf) != 0) {
+            throw std::runtime_error("SvgXToMesh3d: Manifold extrusion failed");
+        }
+        current.output = assets_.addMesh3(buf.positions_xyz, buf.vertex_count,
+                                          buf.triangle_indices, buf.triangle_count, current.id);
+        sc_manifold_ops_release_mesh(&buf);
+        break;
+    }
+    case GeometryNodeKind::Geometry2dToSvgX: {
+        const AssetId srcId = outputOf(current.inputs[0]);
+        const AssetKind srcKind = assets_.record(srcId).kind;
+        stucanvas::svgx::SvgXFlattenedContours flat;
+        double maxX = 0.0, maxY = 0.0;
+        auto trackPt = [&](Point2d p) {
+            maxX = std::max(maxX, p.x);
+            maxY = std::max(maxY, p.y);
+        };
+        if (srcKind == AssetKind::PointCloud2d) {
+            const auto& pc = assets_.pointCloud2(srcId);
+            const Point2d* pts = assets_.pointCloud2Points(pc);
+            double minX = 0.0, minY = 0.0;
+            if (pc.count > 0 && pts != nullptr) {
+                minX = maxX = pts[0].x;
+                minY = maxY = pts[0].y;
+                for (std::uint32_t i = 1; i < pc.count; ++i) {
+                    minX = std::min(minX, pts[i].x);
+                    minY = std::min(minY, pts[i].y);
+                    maxX = std::max(maxX, pts[i].x);
+                    maxY = std::max(maxY, pts[i].y);
+                }
+            }
+            const double span = std::max(maxX - minX, maxY - minY);
+            const double dotR = (span > 1e-9) ? (0.0045 * span) : 0.02;
+            constexpr double kSqrt2_2 = 0.7071067811865476;
+
+            stucanvas::svgx::SvgXDocument pcDoc{};
+            pcDoc.width = (current.scalar > 0.0) ? current.scalar : std::max(1.0, maxX + dotR);
+            pcDoc.height = (current.scalar2 > 0.0) ? current.scalar2 : std::max(1.0, maxY + dotR);
+            stucanvas::svgx::SvgXGroup rootGrp{};
+            rootGrp.children.reserve(pc.count);
+            for (std::uint32_t i = 0; i < pc.count; ++i) {
+                const double cx = pts[i].x;
+                const double cy = pts[i].y;
+                stucanvas::svgx::SvgXPath dot{};
+                dot.visible = true;
+                dot.fill.present = true;
+                dot.fill.paint.kind = stucanvas::svgx::SvgXPaintKind::Color;
+                dot.fill.paint.color = stucanvas::svgx::SvgXColor{20, 20, 20, 255};
+                dot.stroke.present = false;
+                dot.segments = {
+                    {stucanvas::svgx::SvgXPathVerb::MoveTo, cx + dotR, cy},
+                    {stucanvas::svgx::SvgXPathVerb::ConicTo, cx + dotR, cy + dotR, cx, cy + dotR, 0.0, 0.0, kSqrt2_2},
+                    {stucanvas::svgx::SvgXPathVerb::ConicTo, cx - dotR, cy + dotR, cx - dotR, cy, 0.0, 0.0, kSqrt2_2},
+                    {stucanvas::svgx::SvgXPathVerb::ConicTo, cx - dotR, cy - dotR, cx, cy - dotR, 0.0, 0.0, kSqrt2_2},
+                    {stucanvas::svgx::SvgXPathVerb::ConicTo, cx + dotR, cy - dotR, cx + dotR, cy, 0.0, 0.0, kSqrt2_2},
+                    {stucanvas::svgx::SvgXPathVerb::Close},
+                };
+                stucanvas::svgx::SvgXNode dn{};
+                dn.payload = std::move(dot);
+                rootGrp.children.push_back(std::move(dn));
+            }
+            pcDoc.root.payload = std::move(rootGrp);
+            current.output = assets_.addSvgX(std::move(pcDoc), current.id);
+            break;
+        } else if (srcKind == AssetKind::LineSegments2d) {
+            const auto& ls = assets_.lineSegments2(srcId);
+            const Segment2d* segs = assets_.lineSegments2Data(ls);
+            for (std::uint32_t i = 0; i < ls.count; ++i) {
+                trackPt(segs[i].a);
+                trackPt(segs[i].b);
+                flat.contours.push_back({{segs[i].a.x, segs[i].a.y}, {segs[i].b.x, segs[i].b.y}});
+                flat.closed.push_back(false);
+            }
+        } else if (srcKind == AssetKind::Mesh2d) {
+            const auto& m2 = assets_.mesh2(srcId);
+            const Point2d* pos = assets_.mesh2Positions(m2);
+            const std::uint32_t* idx = assets_.mesh2Indices(m2);
+            for (std::uint32_t tIdx = 0; tIdx < m2.triangleCount; ++tIdx) {
+                const Point2d a = pos[idx[tIdx * 3U + 0U]];
+                const Point2d b = pos[idx[tIdx * 3U + 1U]];
+                const Point2d c = pos[idx[tIdx * 3U + 2U]];
+                trackPt(a); trackPt(b); trackPt(c);
+                flat.contours.push_back({{a.x, a.y}, {b.x, b.y}, {c.x, c.y}});
+                flat.closed.push_back(true);
+            }
+        } else if (srcKind == AssetKind::Segment2d) {
+            const auto& s = assets_.segment2(srcId);
+            trackPt(s.a); trackPt(s.b);
+            flat.contours.push_back({{s.a.x, s.a.y}, {s.b.x, s.b.y}});
+            flat.closed.push_back(false);
+        } else if (srcKind == AssetKind::Triangle2d) {
+            const auto& tri = assets_.triangle2(srcId);
+            trackPt(tri.a); trackPt(tri.b); trackPt(tri.c);
+            flat.contours.push_back({{tri.a.x, tri.a.y}, {tri.b.x, tri.b.y}, {tri.c.x, tri.c.y}});
+            flat.closed.push_back(true);
+        } else if (srcKind == AssetKind::Rectangle2d) {
+            const auto& r = assets_.rectangle2(srcId);
+            trackPt(r.minimum); trackPt(r.maximum);
+            flat.contours.push_back({{r.minimum.x, r.minimum.y}, {r.maximum.x, r.minimum.y},
+                                     {r.maximum.x, r.maximum.y}, {r.minimum.x, r.maximum.y}});
+            flat.closed.push_back(true);
+        } else if (srcKind == AssetKind::Circle2d) {
+            const auto& c = assets_.circle2(srcId);
+            const std::uint32_t n = std::max<std::uint32_t>(8U, current.integerParameter);
+            std::vector<std::array<double, 2>> ring;
+            ring.reserve(n);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const double ang = 2.0 * 3.14159265358979323846 * static_cast<double>(i) / static_cast<double>(n);
+                const Point2d p{c.center.x + c.radius * std::cos(ang), c.center.y + c.radius * std::sin(ang)};
+                trackPt(p);
+                ring.push_back({p.x, p.y});
+            }
+            flat.contours.push_back(std::move(ring));
+            flat.closed.push_back(true);
+        } else if (srcKind == AssetKind::Arc2d) {
+            const auto& a = assets_.arc2(srcId);
+            const std::uint32_t n = std::max<std::uint32_t>(4U, current.integerParameter);
+            std::vector<std::array<double, 2>> ring;
+            ring.reserve(n + 1U);
+            for (std::uint32_t i = 0; i <= n; ++i) {
+                const double u = static_cast<double>(i) / static_cast<double>(n);
+                const double ang = a.startAngleRad + u * (a.endAngleRad - a.startAngleRad);
+                const Point2d p{a.center.x + a.radius * std::cos(ang), a.center.y + a.radius * std::sin(ang)};
+                trackPt(p);
+                ring.push_back({p.x, p.y});
+            }
+            flat.contours.push_back(std::move(ring));
+            flat.closed.push_back(false);
+        }
+        flat.width = current.scalar > 0.0 ? current.scalar : std::max(100.0, maxX + 10.0);
+        flat.height = current.scalar2 > 0.0 ? current.scalar2 : std::max(100.0, maxY + 10.0);
+        current.output = assets_.addSvgX(stucanvas::svgx::createSvgXFromContours(flat), current.id);
+        break;
+    }
     }
     if (current.outputTag != AssetKind::Empty && current.output.slot != 0) {
         const auto actualTag = assets_.record(current.output).kind;
         if (actualTag != current.outputTag) {
-            throwGeometryTypeError("GeometryGraph::evaluateNode", assetKindName(current.outputTag), actualTag, current.id);
+            throwGeometryTypeError("GeoArtDag::evaluateNode", assetKindName(current.outputTag), actualTag, current.id);
         }
     }
     current.dirty = false;
 }
 
-void GeometryGraph::requireFinite(double value, const char* message) {
+void GeoArtDag::requireFinite(double value, const char* message) {
     if (!std::isfinite(value)) throw std::invalid_argument(message);
 }
-void GeometryGraph::requirePositive(double value, const char* message) {
+void GeoArtDag::requirePositive(double value, const char* message) {
     if (!std::isfinite(value) || value <= 0.0) throw std::invalid_argument(message);
 }
-void GeometryGraph::requireNonNegative(double value, const char* message) {
+void GeoArtDag::requireNonNegative(double value, const char* message) {
     if (!std::isfinite(value) || value < 0.0) throw std::invalid_argument(message);
 }
-void GeometryGraph::requireFinite(Point2d p) {
+void GeoArtDag::requireFinite(Point2d p) {
     if (!std::isfinite(p.x) || !std::isfinite(p.y))
         throw std::invalid_argument("coordinates must be finite");
 }
-void GeometryGraph::requireFinite(Point3d p) {
+void GeoArtDag::requireFinite(Point3d p) {
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
         throw std::invalid_argument("coordinates must be finite");
 }
-void GeometryGraph::validateMeshInput(const double* xyz, std::uint64_t vertices,
+void GeoArtDag::validateMeshInput(const double* xyz, std::uint64_t vertices,
                                       const std::uint32_t* indices, std::uint64_t triangles) {
     if (vertices > UINT32_MAX || triangles > UINT32_MAX / 3)
         throw std::length_error("mesh exceeds supported index range");
@@ -5579,36 +8258,36 @@ void GeometryGraph::validateMeshInput(const double* xyz, std::uint64_t vertices,
     for (std::uint64_t i = 0; i < triangles * 3; ++i)
         if (indices[i] >= vertices) throw std::out_of_range("mesh index out of range");
 }
-void GeometryGraph::publishBrep(GeometryNode& current, std::uint32_t shape, double tolerance) const {
+void GeoArtDag::publishBrep(GeometryNode& current, std::uint32_t shape, double tolerance) const {
     ShapeGuard guard{shape};
     current.output = assets_.addBrep3(shape, current.id, tolerance);
     guard.value = 0;
 }
 
-GeometryNode GeometryGraph::makeNode(GeometryNodeKind kind) const {
+GeometryNode GeoArtDag::makeNode(GeometryNodeKind kind) const {
     GeometryNode item;
     item.kind = kind;
     item.outputTag = outputKind(kind);
     return item;
 }
-std::uint32_t GeometryGraph::append(GeometryNode item) {
+std::uint32_t GeoArtDag::append(GeometryNode item) {
     if (nodes_.size() > UINT32_MAX) throw std::length_error("geometry node id overflow");
     item.id = static_cast<std::uint32_t>(nodes_.size());
     nodes_.push_back(std::move(item));
     return nodes_.back().id;
 }
-std::uint32_t GeometryGraph::createBinary(GeometryNodeKind kind, std::uint32_t a, std::uint32_t b) {
+std::uint32_t GeoArtDag::createBinary(GeometryNodeKind kind, std::uint32_t a, std::uint32_t b) {
     auto item = makeNode(kind); item.inputCount = 2; item.inputs = {a, b, 0}; return append(std::move(item));
 }
-std::uint32_t GeometryGraph::createTernary(GeometryNodeKind kind, std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+std::uint32_t GeoArtDag::createTernary(GeometryNodeKind kind, std::uint32_t a, std::uint32_t b, std::uint32_t c) {
     auto item = makeNode(kind); item.inputCount = 3; item.inputs = {a, b, c}; return append(std::move(item));
 }
-GeometryNode& GeometryGraph::mutableNode(std::uint32_t id) const {
+GeometryNode& GeoArtDag::mutableNode(std::uint32_t id) const {
     if (id == 0 || id >= nodes_.size()) throw std::out_of_range("unknown geometry node");
     return nodes_[id];
 }
 
-void GeometryGraph::evaluate() const {
+void GeoArtDag::evaluate() const {
     const std::size_t n = nodes_.size();
     if (n <= 1) return;
     std::vector<std::uint32_t> allTargets;
@@ -5619,15 +8298,12 @@ void GeometryGraph::evaluate() const {
         }
     }
     if (!allTargets.empty()) {
-        evaluate(allTargets);
+        evaluateTargets(allTargets);
     }
 }
 
-void GeometryGraph::evaluate(std::uint32_t targetId) const {
-    evaluate(std::vector<std::uint32_t>{targetId});
-}
-
-void GeometryGraph::evaluate(const std::vector<std::uint32_t>& targets) const {
+void GeoArtDag::evaluateTargets(const std::vector<std::uint32_t>& targets) const {
+    std::lock_guard<std::mutex> evalLock(evalMutex_);
     const std::size_t n = nodes_.size();
     if (n <= 1 || targets.empty()) return;
 
@@ -5758,6 +8434,7 @@ void GeometryGraph::evaluate(const std::vector<std::uint32_t>& targets) const {
                     s.status = sc_manifold_primitive_cylinder(cur.scalar, cur.scalar2, cur.scalar3,
                                                               static_cast<std::int32_t>(cur.integerParameter),
                                                               static_cast<std::uint8_t>(cur.boxMaximum.x != 0.0), &s.meshBuf);
+                    if (s.status == 0) reorientZAxisBuffer(s.meshBuf, cur.axisParameter);
                     s.hasMesh = true;
                     break;
                 case GeometryNodeKind::SphereMesh3:
@@ -5944,16 +8621,16 @@ void GeometryGraph::evaluate(const std::vector<std::uint32_t>& targets) const {
         wavefront.swap(nextWavefront);
     }
 }
-const GeometryNode& GeometryGraph::requireNode(std::uint32_t id) const {
+const GeometryNode& GeoArtDag::requireNode(std::uint32_t id) const {
     if (id == 0 || id >= nodes_.size()) throw std::out_of_range("unknown geometry node");
     return nodes_[id];
 }
-AssetId GeometryGraph::outputOf(std::uint32_t id) const {
+AssetId GeoArtDag::outputOf(std::uint32_t id) const {
     const auto& item = requireNode(id);
     if (item.dirty || item.output.slot == 0) throw std::logic_error("geometry input is not evaluated");
     return item.output;
 }
-AssetKind GeometryGraph::outputKind(GeometryNodeKind kind) const noexcept {
+AssetKind GeoArtDag::outputKind(GeometryNodeKind kind) const noexcept {
     switch (kind) {
     case GeometryNodeKind::Scalar:
     case GeometryNodeKind::DistanceScalar: return AssetKind::Scalar;
@@ -6029,6 +8706,7 @@ AssetKind GeometryGraph::outputKind(GeometryNodeKind kind) const noexcept {
     case GeometryNodeKind::BoxMesh3:
     case GeometryNodeKind::SphereMesh3:
     case GeometryNodeKind::CylinderMesh3:
+    case GeometryNodeKind::StrutMesh3:
     case GeometryNodeKind::ConeMesh3:
     case GeometryNodeKind::TorusMesh3:
     case GeometryNodeKind::WedgeMesh3:
@@ -6058,6 +8736,52 @@ AssetKind GeometryGraph::outputKind(GeometryNodeKind kind) const noexcept {
     case GeometryNodeKind::MorphPolygon2Mesh3:
     case GeometryNodeKind::MorphMesh3:
     case GeometryNodeKind::BooleanMesh3:
+    case GeometryNodeKind::SubdivideCatmullClarkMesh3:
+    case GeometryNodeKind::SubdivideDooSabinMesh3:
+    case GeometryNodeKind::SubdivideSqrt3Mesh3:
+    case GeometryNodeKind::DualMesh3:
+    case GeometryNodeKind::PokeFacesMesh3:
+    case GeometryNodeKind::BendMesh3:
+    case GeometryNodeKind::TwistMesh3:
+    case GeometryNodeKind::TaperMesh3:
+    case GeometryNodeKind::ShearMesh3:
+    case GeometryNodeKind::WaveDeformMesh3:
+    case GeometryNodeKind::DisplaceNoiseMesh3:
+    case GeometryNodeKind::SpherifyMesh3:
+    case GeometryNodeKind::LatticeDeformMesh3:
+    case GeometryNodeKind::ArrayLinearMesh3:
+    case GeometryNodeKind::ArrayRadialMesh3:
+    case GeometryNodeKind::ScatterOnMesh3:
+    case GeometryNodeKind::WireframeMesh3:
+    case GeometryNodeKind::BevelEdgesMesh3:
+    case GeometryNodeKind::ExtrudeFacesMesh3:
+    case GeometryNodeKind::InsetFacesMesh3:
+    case GeometryNodeKind::ShrinkwrapMesh3:
+    case GeometryNodeKind::FairMesh3:
+    case GeometryNodeKind::VoxelizeRemeshMesh3:
+    case GeometryNodeKind::FlipNormalsMesh3:
+    case GeometryNodeKind::IcosphereMesh3:
+    case GeometryNodeKind::GridMesh3:
+    case GeometryNodeKind::GearMesh3:
+    case GeometryNodeKind::SuperellipsoidMesh3:
+    case GeometryNodeKind::MobiusStripMesh3:
+    case GeometryNodeKind::MergeMeshes3:
+    case GeometryNodeKind::InflateMesh3:
+    case GeometryNodeKind::SculptGrabMesh3:
+    case GeometryNodeKind::SculptPinchMesh3:
+    case GeometryNodeKind::FlattenRegionMesh3:
+    case GeometryNodeKind::SolidifyMesh3:
+    case GeometryNodeKind::WeldVerticesMesh3:
+    case GeometryNodeKind::SymmetrizeMesh3:
+    case GeometryNodeKind::SplitEdgesMesh3:
+    case GeometryNodeKind::TriangulateSpikeMesh3:
+    case GeometryNodeKind::ArrayCurveSpiralMesh3:
+    case GeometryNodeKind::WarpTwistRadialMesh3:
+    case GeometryNodeKind::DisplaceSinusoidalMesh3:
+    case GeometryNodeKind::CapsuleMesh3:
+    case GeometryNodeKind::TorusKnotMesh3:
+    case GeometryNodeKind::HelixTubeMesh3:
+    case GeometryNodeKind::StarPrismMesh3:
     case GeometryNodeKind::DiscretizeSurface3:
     case GeometryNodeKind::VolumeToMesh3: return AssetKind::Mesh3d;
     case GeometryNodeKind::VolumeGrid3:
@@ -6072,24 +8796,37 @@ AssetKind GeometryGraph::outputKind(GeometryNodeKind kind) const noexcept {
     case GeometryNodeKind::BrepToVolume3: return AssetKind::Volume3d;
     case GeometryNodeKind::VolumeToBrep3: return AssetKind::Brep3d;
     case GeometryNodeKind::DiscretizeCurve3: return AssetKind::Polyline3d;
+    case GeometryNodeKind::SvgX2d:
+    case GeometryNodeKind::SvgXWrite2d:
+    case GeometryNodeKind::SvgXWarp2d:
+    case GeometryNodeKind::SvgXLocalWarp2d:
+    case GeometryNodeKind::SvgXBoolean2d:
+    case GeometryNodeKind::SvgXCut2d:
+    case GeometryNodeKind::SvgXMorph2d:
+    case GeometryNodeKind::SvgXFeatureMorph2d:
+    case GeometryNodeKind::Geometry2dToSvgX: return AssetKind::SvgX2d;
+    case GeometryNodeKind::SvgXToLineSegments2d: return AssetKind::LineSegments2d;
+    case GeometryNodeKind::SvgXToPointCloud2d: return AssetKind::PointCloud2d;
+    case GeometryNodeKind::SvgXToMesh2d: return AssetKind::Mesh2d;
+    case GeometryNodeKind::SvgXToMesh3d: return AssetKind::Mesh3d;
     case GeometryNodeKind::ValidateMesh3: return AssetKind::MeshValidation3d;
     case GeometryNodeKind::MeasureBrep3:
     case GeometryNodeKind::MeasureMesh3: return AssetKind::GeometryMetrics3d;
     }
     return AssetKind::Empty;
 }
-void GeometryGraph::requireInput(std::uint32_t id, AssetKind expected) const {
+void GeoArtDag::requireInput(std::uint32_t id, AssetKind expected) const {
     const auto actual = outputKind(requireNode(id).kind);
     if (actual != expected) {
-        throwGeometryTypeError("GeometryGraph::requireInput", assetKindName(expected), actual, id);
+        throwGeometryTypeError("GeoArtDag::requireInput", assetKindName(expected), actual, id);
     }
 }
 
-void exportGeometryAsset(const GeometryGraph& graph, std::uint32_t nodeId,
+void exportGeometryAsset(const GeoArtDag& graph, std::uint32_t nodeId,
                          std::string_view filePath, GeometryExportFormat format) {
     if (filePath.empty() || filePath.find('\0') != std::string_view::npos)
         throw std::invalid_argument("invalid export file path");
-    graph.evaluate(nodeId);
+    graph.evaluate();
     const auto& n = graph.node(nodeId);
     if (n.dirty || n.output.slot == 0)
         throw std::logic_error("geometry node is not evaluated");

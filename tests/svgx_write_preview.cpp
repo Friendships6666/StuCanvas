@@ -110,7 +110,8 @@ $
   integral_(-infinity)^(infinity) e^(-x^2) dif x = sqrt(pi)
 $
 )";
-    SvgXDocument typstDoc = createSVGXFromTypstString(typstSrc);
+    SvgXDocument typstDoc = createSVGXFromTypstString(
+        typstSrc, SvgXRect{0.0, 0.0, w * 0.78, h * 0.25});
 
     SvgXDocument doc = buildConicEmblemDoc(w, h);
     if (typstDoc.width > 1.0 && typstDoc.height > 1.0) {
@@ -207,6 +208,21 @@ int main(int argc, char** argv) {
     auto prevTick = std::chrono::steady_clock::now();
     int smokeTicks = 0;
 
+    stucanvas::geometry::GeoArtDag dag;
+    const std::uint32_t bgNode = dag.createSvgX(darkBgDoc);
+    const std::uint32_t formulaSrcNode = dag.createSvgX(formulaScene);
+    const std::uint32_t conicSrcNode = dag.createSvgX(conicScene);
+    const std::uint32_t writeFormulaNode = dag.createSvgXWrite({
+        .svgxNodeId = formulaSrcNode,
+        .progress = static_cast<double>(progress),
+        .config = cfg,
+    });
+    const std::uint32_t writeConicNode = dag.createSvgXWrite({
+        .svgxNodeId = conicSrcNode,
+        .progress = static_cast<double>(progress),
+        .config = cfg,
+    });
+
     while (hub.presentWindowAlive(win)) {
         const auto events = hub.pollWindowEvents();
         for (const auto& ev : events) {
@@ -241,12 +257,20 @@ int main(int argc, char** argv) {
         cfg.synthesizedStrokeWidth = static_cast<double>(synthWidthF);
         cfg.strokeGlowSigma = static_cast<double>(glowSigmaF);
 
-        const SvgXDocument& src = (sceneIdx == 0) ? formulaScene : conicScene;
-        const SvgXDocument animDoc = applySvgXWriteAnimation(src, std::clamp(progress, 0.0f, 1.0f), cfg);
+        const std::uint32_t activeWriteNode = (sceneIdx == 0) ? writeFormulaNode : writeConicNode;
+        dag.modifySvgXWrite({
+            .nodeId = activeWriteNode,
+            .progress = static_cast<double>(std::clamp(progress, 0.0f, 1.0f)),
+            .config = cfg,
+        });
 
-        const GpuImageHandle darkBg = hub.drawSvgX(winW, winH, darkBgDoc);
-        const GpuImageHandle animLayer = hub.drawSvgX(winW, winH, animDoc);
-        const GpuImageHandle ui = hub.drawImGui(win, winW, winH, [&]() {
+        const GpuImageHandle composite = hub.cmdDraw(DrawRequest{
+            .width = winW,
+            .height = winH,
+            .dag = &dag,
+            .items = {{.nodeId = bgNode}, {.nodeId = activeWriteNode}},
+        });
+        const GpuImageHandle ui = hub.cmdDraw(DrawRequest{.width = winW, .height = winH, .imguiWindow = win, .imguiCallback = [&]() {
             ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize(ImVec2(360.0f, 470.0f), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowBgAlpha(0.85f);
@@ -283,18 +307,16 @@ int main(int argc, char** argv) {
                 ImGui::Checkbox("Reverse (Unwrite)", &cfg.reverse);
             }
             ImGui::End();
-        });
+        }});
 
-        BlendLayer svgOverlay{};
-        svgOverlay.image = animLayer;
         BlendLayer uiLayer{};
         uiLayer.image = ui;
-        const GpuImageHandle finalImg = hub.blendImages(darkBg, {svgOverlay, uiLayer});
+        const GpuImageHandle finalImg = hub.cmdBlendImages(composite, {uiLayer});
         if (smokePreview && smokeTicks == 1) {
             hub.exportPng(finalImg, "export/svgx_write_smoke.png");
         }
-        hub.presentImage(win, finalImg);
-        static_cast<void>(hub.submitAndReclaim());
+        hub.cmdPresentImage(win, finalImg);
+        hub.submitAndReclaim();
 
         if (smokePreview && ++smokeTicks >= 2) {
             break;

@@ -442,7 +442,7 @@ namespace StuCanvas::utils
             if ( !p ) [[unlikely]]
                 throw std::bad_alloc ();
             // 0xFF 对应 size_t 的最大值 (INVALID_OFFSET)
-            std::memset ( p->slots, 0xFF, sizeof ( Page ) );
+            std::memset ( static_cast< void* > ( p->slots ), 0xFF, sizeof ( p->slots ) );
             return p;
         }
 
@@ -482,7 +482,8 @@ namespace StuCanvas::utils
                         {
                             auto* old_oh = reinterpret_cast< ObjectHeader* > ( m_buffer + curr_oh_offset );
                             ::new ( static_cast< void* > ( new_buf + curr_oh_offset ) ) ObjectHeader ( *old_oh );
-                            old_oh->ops->relocator ( new_buf + old_oh->object_offset, m_buffer + old_oh->object_offset );
+                            if ( old_oh->ops != nullptr )
+                                old_oh->ops->relocator ( new_buf + old_oh->object_offset, m_buffer + old_oh->object_offset );
                             curr_oh_offset = old_oh->next_oh_offset;
                         }
                     }
@@ -542,10 +543,9 @@ namespace StuCanvas::utils
         {
             if ( this != &other )
             {
-                this->~FlexVector ();
-                m_buffer = other.m_buffer;
-                m_resource = other.m_resource;
-                other.m_buffer = nullptr;
+                FlexVector previous ( std::move ( other ) );
+                std::swap ( m_buffer, previous.m_buffer );
+                std::swap ( m_resource, previous.m_resource );
             }
             return *this;
         }
@@ -591,7 +591,26 @@ namespace StuCanvas::utils
             {
                 auto* existing_obj = reinterpret_cast< T* > ( m_buffer + existing_offset );
                 existing_obj->~T ();
-                return *construct_at ( existing_obj, std::forward< Args > ( args )... );
+                try
+                {
+                    return *construct_at ( existing_obj, std::forward< Args > ( args )... );
+                }
+                catch ( ... )
+                {
+                    // Remove the dead object from lookup and from lifetime operations.
+                    page->slots[ slot_idx ].offset = INVALID_OFFSET;
+                    for ( size_t offset = 0; offset != INVALID_OFFSET; )
+                    {
+                        auto* oh = reinterpret_cast< ObjectHeader* > ( m_buffer + offset );
+                        if ( oh->object_offset == existing_offset )
+                        {
+                            oh->ops = nullptr;
+                            break;
+                        }
+                        offset = oh->next_oh_offset;
+                    }
+                    throw;
+                }
             }
 
             const size_t cursor = h->buffer_size;
@@ -611,6 +630,7 @@ namespace StuCanvas::utils
                 page = reinterpret_cast< Page* > ( h->page_table[ page_idx ] );
             }
 
+            T* obj = construct_at ( m_buffer + t_offset, std::forward< Args > ( args )... );
             if constexpr ( !std::is_trivially_copyable_v< T > )
             {
                 h->all_trivially_relocatable = false;
@@ -627,8 +647,6 @@ namespace StuCanvas::utils
                 last_oh->next_oh_offset = oh_offset;
             }
             h->last_oh_offset = oh_offset;
-
-            T* obj = construct_at ( m_buffer + t_offset, std::forward< Args > ( args )... );
 
             page->slots[ slot_idx ].offset = t_offset;
             h->buffer_size = required_bytes;
@@ -747,7 +765,8 @@ namespace StuCanvas::utils
             {
                 auto* oh = reinterpret_cast< ObjectHeader* > ( m_buffer + curr_oh );
                 size_t next = oh->next_oh_offset;
-                oh->ops->deleter ( m_buffer + oh->object_offset );
+                if ( oh->ops != nullptr )
+                    oh->ops->deleter ( m_buffer + oh->object_offset );
                 curr_oh = next;
             }
 
@@ -756,7 +775,7 @@ namespace StuCanvas::utils
                 if ( h->page_table[ i ] )
                 {
                     auto* page = reinterpret_cast< Page* > ( h->page_table[ i ] );
-                    std::memset ( page->slots, 0xFF, sizeof ( Page ) );
+                    std::memset ( static_cast< void* > ( page->slots ), 0xFF, sizeof ( page->slots ) );
                 }
             }
 

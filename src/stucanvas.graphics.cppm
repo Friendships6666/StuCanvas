@@ -4,6 +4,7 @@ module;
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -23,8 +24,9 @@ struct GraphicsHubConfig {
     bool enableWindowPresentation{false};
     std::uint32_t vulkanApiVersion{0}; // 0 -> auto up to VK_API_VERSION_1_4
     std::string cyclesWorkerPath{};
-    std::string luisaBridgePath{};
     std::string cacheDirectory{};
+    std::uint32_t cyclesReplyTimeoutMs{120000U}; // 0 = wait without timeout
+    std::uint32_t maxFramesInFlight{8}; // TBB bounded producer-consumer pipeline depth
 };
 
 struct VramStats {
@@ -56,19 +58,23 @@ struct Vec3d {
 
 // Explicit 4x4 COLUMN-MAJOR matrix matching filament::math::mat4 and GLSL mat4.
 // Storage order: cols[col * 4 + row], so translation is (cols[12], cols[13], cols[14]).
-struct Mat4d {
-    std::array<double, 16> cols{
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0
-    };
+struct Mat4dColMajor {
+    std::array<double, 16> cols;
 
-    [[nodiscard]] static constexpr Mat4d identity() noexcept { return Mat4d{}; }
+    [[nodiscard]] static constexpr Mat4dColMajor identity() noexcept {
+        return Mat4dColMajor{.cols = {
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0
+        }};
+    }
     [[nodiscard]] constexpr double at(std::size_t row, std::size_t col) const noexcept {
+        if (row >= 4U || col >= 4U) return 0.0;
         return cols[col * 4U + row];
     }
     constexpr void set(std::size_t row, std::size_t col, double value) noexcept {
+        if (row >= 4U || col >= 4U) return;
         cols[col * 4U + row] = value;
     }
 };
@@ -91,7 +97,7 @@ struct Camera3DConfig {
     double orthoBottom{-1.0};
     double orthoTop{1.0};
     double exposureAperture{16.0};
-    double exposureShutterSpeed{1.0 / 125.0};
+    double exposureShutterSpeedSeconds{1.0 / 125.0};
     double exposureIso{100.0};
 };
 
@@ -100,7 +106,7 @@ struct Mesh3DInstance {
     std::vector<double> normals{};
     std::vector<float> uvs{};
     std::vector<std::uint32_t> indices{};
-    Mat4d modelMatrix{Mat4d::identity()};
+    Mat4dColMajor modelMatrixColMajor{Mat4dColMajor::identity()};
     std::array<float, 4> baseColor{0.8f, 0.8f, 0.85f, 1.0f};
     float metallic{0.0f};
     float roughness{0.45f};
@@ -133,18 +139,47 @@ enum class RenderPayloadFormat : std::uint8_t {
 
 struct GeometryRenderItem {
     std::uint32_t geometryNodeId{0};
-    Mat4d modelMatrix{Mat4d::identity()};
+    Mat4dColMajor modelMatrixColMajor{Mat4dColMajor::identity()};
     std::uint32_t overrideMaterialId{0}; // 0 -> use GeometryNode.artMaterialId or ArtStore binding
     RenderPayloadFormat formatHint{RenderPayloadFormat::Auto};
     bool castShadows{true};
     bool receiveShadows{true};
     std::vector<float> customUvs{};
+    std::array<float, 4> objectColor{1.0f, 1.0f, 1.0f, 1.0f};
+    std::uint32_t objectPassId{0};
+    float objectRandomId{0.0f};
 };
 
 enum class Scene3DBackend : std::uint8_t {
     Filament = 0,
-    Cycles = 1,
-    LuisaRender = 2
+    Cycles = 1
+};
+
+enum class CyclesPassKind : std::uint8_t {
+    Combined = 0,
+    Normal = 1,
+    Depth = 2,
+    Albedo = 3,
+    Emission = 4,
+    AovColor = 5,
+    AovValue = 6
+};
+
+enum class CyclesCameraType : std::uint8_t {
+    Perspective = 0,
+    Orthographic = 1,
+    PanoramicEquirectangular = 2
+};
+
+struct CyclesRenderConfig {
+    bool transparentFilm{false};
+    float sceneTime{0.0f};
+    float sceneFrame{0.0f};
+    CyclesPassKind passKind{CyclesPassKind::Combined};
+    std::string aovName{};
+    CyclesCameraType cameraType{CyclesCameraType::Perspective};
+    float dofApertureRadius{0.0f};
+    float dofFocusDistance{10.0f};
 };
 
 struct ArtScene3DConfig {
@@ -156,6 +191,14 @@ struct ArtScene3DConfig {
     std::uint32_t rayTraceSamples{32};
     std::uint32_t rayTraceMaxBounces{6};
     bool rayTraceDenoise{true};
+    CyclesPassKind cyclesPass{CyclesPassKind::Combined};
+    std::string cyclesAovName{};
+    bool cyclesTransparentFilm{false};
+    float cyclesSceneTime{0.0f};
+    float cyclesSceneFrame{0.0f};
+    CyclesCameraType cyclesCameraType{CyclesCameraType::Perspective};
+    float cyclesDofApertureRadius{0.0f};
+    float cyclesDofFocusDistance{10.0f};
 };
 
 enum class BlendMode : std::uint32_t {
@@ -163,7 +206,52 @@ enum class BlendMode : std::uint32_t {
     Multiply = 1,
     Screen = 2,
     Overlay = 3,
-    Add = 4
+    Add = 4,
+    Darken = 5,
+    Lighten = 6,
+    ColorDodge = 7,
+    ColorBurn = 8,
+    SoftLight = 9,
+    HardLight = 10,
+    Difference = 11,
+    Exclusion = 12,
+    Subtract = 13,
+    DstIn = 14,
+    DstOut = 15
+};
+
+enum class BlendMaskMode : std::uint32_t {
+    None = 0,
+    Alpha = 1,
+    InvertedAlpha = 2,
+    Luminance = 3,
+    InvertedLuminance = 4
+};
+
+struct BlendFilterParams {
+    float exposure{0.0f};
+    float contrast{1.0f};
+    float saturation{1.0f};
+    float gamma{1.0f};
+    float temperature{0.0f};
+    float tint{0.0f};
+    float hueShiftRad{0.0f};
+    float invert{0.0f};
+    float grayscale{0.0f};
+    float vignette{0.0f};
+    float blurRadius{0.0f};
+    float chromaticAberration{0.0f};
+    bool chromaKeyEnabled{false};
+    std::array<float, 3> chromaKeyColor{0.0f, 1.0f, 0.0f};
+    float chromaKeySimilarity{0.25f};
+    float chromaKeySmoothness{0.08f};
+};
+
+struct BlendCustomShader {
+    std::string slangSource{};
+    std::vector<std::uint8_t> userParams{};
+    float timeSeconds{0.0f};
+    float progress{0.0f};
 };
 
 struct BlendLayer {
@@ -180,6 +268,30 @@ struct BlendLayer {
     std::array<float, 4> shadowColor{0.0f, 0.0f, 0.0f, 0.0f};
     float shadowBlur{0.0f};
     std::uint64_t waitTimelineValue{0};
+
+    // Motion, Ordering & Pseudo-3D
+    std::int32_t zIndex{0};
+    float anchorX{0.5f};
+    float anchorY{0.5f};
+    float rotationRad{0.0f};
+    float skewX{0.0f};
+    float skewY{0.0f};
+    float pitchRad{0.0f};
+    float yawRad{0.0f};
+    float perspectiveDistance{900.0f};
+    bool useCustomHomography{false};
+    std::array<float, 9> customInvHomography{
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 1.0f};
+
+    // Source Crop & Optional Mask
+    std::array<float, 4> uvRect{0.0f, 0.0f, 1.0f, 1.0f};
+    GpuImageHandle maskImage{};
+    BlendMaskMode maskMode{BlendMaskMode::None};
+
+    // Per-Layer Filter & Color Grading
+    BlendFilterParams filter{};
 };
 
 struct GpuTimelineSync {
@@ -194,6 +306,17 @@ enum class VideoCodecKind : std::uint8_t {
 
 struct VideoEncoderHandle {
     std::uint32_t sessionId{0};
+};
+
+class VideoEncoder {
+public:
+    VideoEncoder() = default;
+    [[nodiscard]] bool valid() const noexcept { return sessionId_ != 0 && static_cast<bool>(lifetime_); }
+    [[nodiscard]] std::uint32_t sessionId() const noexcept { return sessionId_; }
+private:
+    friend class GraphicsHub;
+    std::uint32_t sessionId_{0};
+    std::shared_ptr<void> lifetime_{};
 };
 
 struct VideoEncodeConfig {
@@ -237,7 +360,7 @@ struct WindowEvent {
 
 struct VectorScene3DItem {
     std::uint32_t geometryNodeId{0};
-    Mat4d modelMatrix{Mat4d::identity()};
+    Mat4dColMajor modelMatrixColMajor{Mat4dColMajor::identity()};
     std::uint32_t overrideVectorArtId{0}; // 0 -> use GeometryNode::vectorArtId
 };
 
@@ -256,7 +379,7 @@ struct VectorLight {
 };
 
 struct VectorScene3DConfig {
-    Mat4d viewProjectionMatrix{Mat4d::identity()};
+    Mat4dColMajor viewProjectionMatrixColMajor{Mat4dColMajor::identity()};
     Vec3d cameraPosition{0.0, 2.0, 5.0};
     Vec3d lightDirection{-0.45, -0.80, -0.45};
     std::array<float, 3> ambientColor{0.25f, 0.30f, 0.42f};
@@ -295,29 +418,28 @@ struct CompositeNode {
     PresentWindowHandle presentWindow{};
 };
 
-struct DrawSvgXDesc {
-    stucanvas::svgx::SvgXDocument doc{};
-    Mat4d perspectiveMatrix{Mat4d::identity()};
+struct DrawItem {
+    std::uint32_t nodeId{0};
+    Mat4dColMajor modelMatrixColMajor{Mat4dColMajor::identity()};
+    Mat4dColMajor perspectiveMatrixColMajor{Mat4dColMajor::identity()};
     std::uint8_t msaaSamples{1};
-};
-
-struct DrawGeometryItem {
-    std::uint32_t geometryNodeId{0};
-    Mat4d modelMatrix{Mat4d::identity()};
-    std::uint32_t overrideArtId{0}; // 0 -> GeometryNode's bound ArtId (Material or VectorArt)
     RenderPayloadFormat formatHint{RenderPayloadFormat::Auto};
     bool castShadows{true};
     bool receiveShadows{true};
     std::vector<float> customUvs{};
+    std::array<float, 4> objectColor{1.0f, 1.0f, 1.0f, 1.0f};
+    std::uint32_t objectPassId{0};
+    float objectRandomId{0.0f};
 };
 
-struct DrawGeometryDesc {
-    const stucanvas::geometry::GeometryGraph* geometry{nullptr};
-    const stucanvas::art::ArtStore* art{nullptr};
-    std::vector<DrawGeometryItem> items{};
+struct DrawRequest {
+    std::uint32_t width{1280};
+    std::uint32_t height{720};
+    const stucanvas::geometry::GeoArtDag* dag{nullptr};
+    std::vector<DrawItem> items{};
 
     Camera3DConfig camera{};
-    Mat4d viewProjectionMatrix{Mat4d::identity()};
+    Mat4dColMajor viewProjectionMatrixColMajor{Mat4dColMajor::identity()};
     bool useExplicitViewProjection{false};
     Vec3d lightDirection{-0.45, -0.80, -0.45};
     std::array<float, 3> ambientColor{0.25f, 0.30f, 0.42f};
@@ -325,18 +447,19 @@ struct DrawGeometryDesc {
     std::vector<VectorLight> vectorLights{};
     std::array<float, 4> clearColor{0.03f, 0.05f, 0.10f, 1.0f};
 
-    Scene3DBackend pbrBackend{Scene3DBackend::Filament};
     std::uint32_t rayTraceSamples{64};
     std::uint32_t rayTraceMaxBounces{6};
     bool rayTraceDenoise{true};
-};
+    CyclesPassKind cyclesPass{CyclesPassKind::Combined};
+    std::string cyclesAovName{};
+    bool cyclesTransparentFilm{false};
+    float cyclesSceneTime{0.0f};
+    float cyclesSceneFrame{0.0f};
+    std::optional<CyclesRenderConfig> cyclesConfig{};
 
-using DrawDesc = std::variant<DrawSvgXDesc, DrawGeometryDesc>;
-
-struct DrawRequest {
-    std::uint32_t width{1280};
-    std::uint32_t height{720};
-    DrawDesc desc{};
+    // Optional ImGui UI overlay rendered inside cmdDraw (blended on top if items is non-empty).
+    PresentWindowHandle imguiWindow{};
+    std::function<void()> imguiCallback{};
 };
 
 class GraphicsHub {
@@ -348,6 +471,38 @@ public:
     GraphicsHub& operator=(GraphicsHub&&) noexcept;
     ~GraphicsHub();
 
+    // Async GPU commands (queued and executed on submitAndReclaim)
+    [[nodiscard]] GpuImageHandle cmdDraw(const DrawRequest& request);
+    [[nodiscard]] GpuImageHandle cmdBlendImages(GpuImageHandle background,
+                                                const std::vector<BlendLayer>& layers,
+                                                std::uint32_t width = 0,
+                                                std::uint32_t height = 0,
+                                                std::uint8_t msaaSamples = 1,
+                                                const BlendCustomShader* customShader = nullptr);
+    void cmdPresentImage(PresentWindowHandle window, GpuImageHandle image);
+    void cmdEncodeVideoFrame(const VideoEncoder& encoder, GpuImageHandle frameImage, std::int64_t pts);
+
+    // Synchronous execution, lifecycle & host I/O
+    // Submit all queued GPU work to the bounded TBB pipeline and reclaim completed GPU resources.
+    void submitAndReclaim();
+
+    [[nodiscard]] PresentWindowHandle createPresentWindow(const PresentWindowConfig& config);
+    [[nodiscard]] bool presentWindowAlive(PresentWindowHandle window) const noexcept;
+    [[nodiscard]] std::vector<WindowEvent> pollWindowEvents();
+
+    [[nodiscard]] VideoEncoder createVideoEncoder(const VideoEncodeConfig& config);
+
+    [[nodiscard]] std::vector<std::uint8_t> readbackRgba(GpuImageHandle target);
+    [[nodiscard]] std::vector<float> readbackRgba32f(GpuImageHandle target);
+    void exportPng(GpuImageHandle target, std::string_view filePath);
+    static void exportRgbaToPng(std::uint32_t width,
+                                std::uint32_t height,
+                                const std::uint8_t* rgbaPixels,
+                                std::string_view filePath);
+
+private:
+    struct Impl;
+    explicit GraphicsHub(std::shared_ptr<Impl> existingImpl) noexcept;
     [[nodiscard]] bool validationLayerActive() const noexcept;
     [[nodiscard]] bool debugMessengerActive() const noexcept;
     [[nodiscard]] bool shaderObjectActive() const noexcept;
@@ -357,16 +512,37 @@ public:
     [[nodiscard]] VramStats vramStats() const;
 
     [[nodiscard]] GpuImageHandle draw(const DrawRequest& request);
-
+    [[nodiscard]] std::size_t pendingTaskCount() const noexcept;
+    void waitIdle();
+    [[nodiscard]] std::uint64_t currentTimelineValue() const noexcept;
+    void waitTimeline(std::uint64_t value);
+    [[nodiscard]] GpuImageHandle blendImages(GpuImageHandle background,
+                                             const std::vector<BlendLayer>& layers,
+                                             std::uint32_t width = 0,
+                                             std::uint32_t height = 0,
+                                             std::uint8_t msaaSamples = 1,
+                                             const BlendCustomShader* customShader = nullptr);
+    [[nodiscard]] GpuImageHandle reduceCompositeDag(const std::vector<CompositeNode>& nodes,
+                                                      std::uint32_t rootNodeId);
+    void encodeVideoFrame(VideoEncoderHandle encoder, GpuImageHandle frameImage, std::int64_t pts);
+    void finishVideoEncoder(VideoEncoderHandle encoder);
+    [[nodiscard]] std::uint64_t encodedVideoFrameCount(VideoEncoderHandle encoder) const noexcept;
+    [[nodiscard]] bool windowPresentationActive() const noexcept;
+    void destroyPresentWindow(PresentWindowHandle window);
+    void presentImage(PresentWindowHandle window, GpuImageHandle image);
+    [[nodiscard]] GpuImageHandle drawImGui(PresentWindowHandle window,
+                                           std::uint32_t width,
+                                           std::uint32_t height,
+                                           std::function<void()> uiCallback);
     [[nodiscard]] GpuImageHandle renderSvgX(std::uint32_t width,
                                             std::uint32_t height,
                                             const stucanvas::svgx::SvgXDocument& doc,
                                             std::uint8_t msaaSamples = 1,
-                                            const Mat4d& perspectiveMatrix = Mat4d::identity());
+                                            const Mat4dColMajor& perspectiveMatrixColMajor = Mat4dColMajor::identity());
     [[nodiscard]] GpuImageHandle drawSvgX(std::uint32_t width,
                                           std::uint32_t height,
                                           const stucanvas::svgx::SvgXDocument& doc,
-                                          const Mat4d& perspectiveMatrix = Mat4d::identity(),
+                                          const Mat4dColMajor& perspectiveMatrixColMajor = Mat4dColMajor::identity(),
                                           std::uint8_t msaaSamples = 1);
     [[nodiscard]] GpuImageHandle renderScene3D(std::uint32_t width,
                                                std::uint32_t height,
@@ -395,53 +571,11 @@ public:
         const stucanvas::geometry::GeometryGraph& geometry,
         const stucanvas::art::ArtStore& art,
         std::uint32_t geometryNodeId,
-        const Mat4d& viewProjectionMatrix,
-        const Mat4d& modelMatrix = Mat4d::identity(),
+        const Mat4dColMajor& viewProjectionMatrixColMajor,
+        const Mat4dColMajor& modelMatrixColMajor = Mat4dColMajor::identity(),
         std::uint32_t overrideVectorArtId = 0,
         std::array<float, 4> clearColor = {0.03f, 0.05f, 0.10f, 1.0f});
 
-    [[nodiscard]] std::size_t pendingTaskCount() const noexcept;
-    // Submit all queued GPU work AND run frame-epoch garbage collection to reclaim
-    // unused transient GpuImageHandles back into the hub's internal pool.
-    // Call once per frame in render loops to prevent unbounded GPU memory growth.
-    GpuTimelineSync submitAndReclaim();
-    void waitIdle();
-
-    [[nodiscard]] std::uint64_t currentTimelineValue() const noexcept;
-    void waitTimeline(std::uint64_t value);
-    [[nodiscard]] GpuImageHandle blendImages(GpuImageHandle background,
-                                             const std::vector<BlendLayer>& layers,
-                                             std::uint32_t width = 0,
-                                             std::uint32_t height = 0,
-                                             std::uint8_t msaaSamples = 1);
-    [[nodiscard]] GpuImageHandle reduceCompositeDag(const std::vector<CompositeNode>& nodes,
-                                                      std::uint32_t rootNodeId);
-
-    [[nodiscard]] VideoEncoderHandle createVideoEncoder(const VideoEncodeConfig& config);
-    void encodeVideoFrame(VideoEncoderHandle encoder, GpuImageHandle frameImage, std::int64_t pts);
-    void finishVideoEncoder(VideoEncoderHandle encoder);
-    [[nodiscard]] std::uint64_t encodedVideoFrameCount(VideoEncoderHandle encoder) const noexcept;
-
-    [[nodiscard]] bool windowPresentationActive() const noexcept;
-    [[nodiscard]] PresentWindowHandle createPresentWindow(const PresentWindowConfig& config);
-    void destroyPresentWindow(PresentWindowHandle window);
-    [[nodiscard]] bool presentWindowAlive(PresentWindowHandle window) const noexcept;
-    [[nodiscard]] std::vector<WindowEvent> pollWindowEvents();
-    void presentImage(PresentWindowHandle window, GpuImageHandle image);
-    [[nodiscard]] GpuImageHandle drawImGui(PresentWindowHandle window,
-                                           std::uint32_t width,
-                                           std::uint32_t height,
-                                           std::function<void()> uiCallback);
-
-    [[nodiscard]] std::vector<std::uint8_t> readbackRgba(GpuImageHandle target);
-    void exportPng(GpuImageHandle target, std::string_view filePath);
-    static void exportRgbaToPng(std::uint32_t width,
-                                std::uint32_t height,
-                                const std::uint8_t* rgbaPixels,
-                                std::string_view filePath);
-
-private:
-    struct Impl;
     std::shared_ptr<Impl> impl_{};
 };
 

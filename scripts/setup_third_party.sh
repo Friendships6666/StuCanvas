@@ -65,6 +65,16 @@ fi
 
 echo "=== 6. Patching & building Cycles worker + CUDA/OptiX kernels ==="
 CYCLES_APP_CMAKE="${TP_DIR}/cycles/src/app/CMakeLists.txt"
+cycles_gpu_patch="${ROOT_DIR}/scripts/patches/cycles-gpu-output.patch"
+if ! git -C "${TP_DIR}/cycles" apply --reverse --check "${cycles_gpu_patch}"; then
+    git -C "${TP_DIR}/cycles" apply "${cycles_gpu_patch}"
+fi
+
+cycles_set_normal_patch="${ROOT_DIR}/scripts/patches/cycles-set-normal-literal.patch"
+if ! git -C "${TP_DIR}/cycles" apply --reverse --check "${cycles_set_normal_patch}"; then
+    git -C "${TP_DIR}/cycles" apply "${cycles_set_normal_patch}"
+fi
+
 if ! grep -q "stucanvas_cycles_worker" "${CYCLES_APP_CMAKE}"; then
     python3 - "${CYCLES_APP_CMAKE}" <<'PY'
 import sys
@@ -97,7 +107,14 @@ p.write_text(txt.replace(needle, snippet, 1))
 PY
 fi
 
-if [[ ! -x "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]]; then
+if [[ ! -x "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]] || \
+   [[ "${ROOT_DIR}/src/cycles_worker_main.cpp" -nt "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]] || \
+   [[ "${cycles_gpu_patch}" -nt "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]] || \
+   [[ "${cycles_set_normal_patch}" -nt "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]] || \
+   [[ "${ROOT_DIR}/src/cycles_ipc_protocol.h" -nt "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]] || \
+   [[ "${ROOT_DIR}/src/cycles_graph_data.h" -nt "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]] || \
+   [[ "${ROOT_DIR}/src/cycles_graph_wire.h" -nt "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]] || \
+   [[ "${ROOT_DIR}/src/cycles_shader_graph.h" -nt "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]]; then
     if [[ ! -d "${TP_DIR}/cycles/lib/linux_x64" ]]; then
         (cd "${TP_DIR}/cycles" && ./src/cmake/make_update.py || true)
     fi
@@ -110,7 +127,7 @@ if [[ ! -x "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]]; then
         -DCYCLES_CUDA_BINARIES_ARCH="compute_75;sm_75;sm_86;sm_89;sm_120" \
         -DWITH_CYCLES_DEVICE_OPTIX=ON \
         -DOPTIX_ROOT_DIR="${TP_DIR}/optix-dev" \
-        -DWITH_CYCLES_OSL=ON \
+        -DWITH_CYCLES_OSL=OFF \
         -DWITH_CYCLES_OPENVDB=ON \
         -DWITH_CYCLES_OPENIMAGEDENOISE=ON \
         -DWITH_CYCLES_EMBREE=ON
@@ -120,197 +137,6 @@ if [[ ! -x "${TP_DIR}/cycles/build/bin/stucanvas_cycles_worker" ]]; then
     mkdir -p "${TP_DIR}/cycles/build/bin/lib"
     find "${TP_DIR}/cycles/build/src/kernel/device" -name "*.zst" -exec ln -sf {} "${TP_DIR}/cycles/build/bin/lib/" \;
     ln -sf ../../openjph/lib/libopenjph.so.0.25 "${TP_DIR}/cycles/lib/linux_x64/openimageio/lib/libopenjph.so.0.25" 2>/dev/null || true
-fi
-
-echo "=== 7. Fetching & building LuisaRender (Vulkan backend + in-process C-ABI bridge) ==="
-if [[ ! -d "${TP_DIR}/LuisaRender/.git" ]]; then
-    git clone --depth 1 --recursive https://github.com/LuisaGroup/LuisaRender.git "${TP_DIR}/LuisaRender"
-fi
-if [[ ! -f "${TP_DIR}/luisa_vk_sdk/libdxcompiler.so" ]]; then
-    mkdir -p "${TP_DIR}/luisa_vk_sdk"
-    curl -fsSL -o /tmp/luisa_linux_dxc.zip \
-        "https://github.com/LuisaGroup/SDKs/releases/download/sdk/linux_dxc_20261119_x86_64.zip"
-    unzip -q -o /tmp/luisa_linux_dxc.zip -d "${TP_DIR}/luisa_vk_sdk"
-    rm -f /tmp/luisa_linux_dxc.zip
-fi
-
-python3 - "${TP_DIR}/LuisaRender" <<'PY'
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-
-films_cmake = root / "src/films/CMakeLists.txt"
-ftxt = films_cmake.read_text()
-if "if (LUISA_COMPUTE_ENABLE_GUI)" not in ftxt:
-    ftxt = ftxt.replace(
-        "luisa_render_add_plugin(display CATEGORY film SOURCES display.cpp)",
-        "if (LUISA_COMPUTE_ENABLE_GUI)\n    luisa_render_add_plugin(display CATEGORY film SOURCES display.cpp)\nendif ()",
-    )
-    films_cmake.write_text(ftxt)
-
-media_cmake = root / "src/media/CMakeLists.txt"
-mtxt = media_cmake.read_text()
-if "heterogeneous" not in mtxt:
-    mtxt += "\nluisa_render_add_plugin(heterogeneous CATEGORY medium SOURCES heterogeneous.cpp)\n"
-    media_cmake.write_text(mtxt)
-
-film_h = root / "src/base/film.h"
-fhtxt = film_h.read_text()
-if "set_in_memory_target" not in fhtxt:
-    fhtxt = fhtxt.replace(
-        "        const Film *_film;",
-        "        const Film *_film;\n        float4 *_in_memory_target{nullptr};",
-    ).replace(
-        "        virtual ~Instance() noexcept = default;",
-        "        virtual ~Instance() noexcept = default;\n        void set_in_memory_target(float4 *target) noexcept { _in_memory_target = target; }\n        [[nodiscard]] float4 *in_memory_target() const noexcept { return _in_memory_target; }",
-    )
-    film_h.write_text(fhtxt)
-
-integ_cpp = root / "src/base/integrator.cpp"
-itxt = integ_cpp.read_text()
-if "in_memory_target()" not in itxt:
-    itxt = itxt.replace(
-        "            auto film_path = camera->node()->file();\n            save_image(film_path, reinterpret_cast<const float *>(pixels.data()), resolution);",
-        "            if (auto *dst = camera->film()->in_memory_target(); dst != nullptr) {\n"
-        "                std::memcpy(dst, pixels.data(), pixel_count * sizeof(float4));\n"
-        "            } else {\n"
-        "                auto film_path = camera->node()->file();\n"
-        "                save_image(film_path, reinterpret_cast<const float *>(pixels.data()), resolution);\n"
-        "            }",
-    )
-    integ_cpp.write_text(itxt)
-
-color_cpp = root / "src/films/color.cpp"
-ctxt = color_cpp.read_text()
-if "mutable Buffer<float4> _image;" in ctxt:
-    ctxt = ctxt.replace("mutable Buffer<float4> _image;", "mutable Buffer<float> _image;")
-    ctxt = ctxt.replace("std::shared_future<Shader1D<Buffer<float4>>> _clear_image;", "std::shared_future<Shader1D<Buffer<float>>> _clear_image;")
-    ctxt = ctxt.replace("std::shared_future<Shader1D<Buffer<float4>, Buffer<float4>>> _convert_image;", "std::shared_future<Shader1D<Buffer<float>, Buffer<float4>>> _convert_image;")
-    ctxt = ctxt.replace("Kernel1D clear_image_kernel = [](BufferFloat4 image) noexcept {\n        image.write(dispatch_x(), make_float4(0.f));", "Kernel1D clear_image_kernel = [](BufferFloat image) noexcept {\n        image.write(dispatch_x(), 0.f);")
-    ctxt = ctxt.replace("Kernel1D convert_image_kernel = [this](BufferFloat4 accum, BufferFloat4 output) noexcept {\n        auto i = dispatch_x();\n        auto c = accum.read(i);", "Kernel1D convert_image_kernel = [this](BufferFloat accum, BufferFloat4 output) noexcept {\n        auto i = dispatch_x();\n        auto base = i * 4u;\n        auto c = make_float4(accum.read(base + 0u), accum.read(base + 1u), accum.read(base + 2u), accum.read(base + 3u));")
-    ctxt = ctxt.replace("auto pixel_id = pixel.y * node()->resolution().x + pixel.x;", "auto pixel_id = pixel.y * node()->resolution().x + pixel.x;\n    auto base = pixel_id * 4u;")
-    ctxt = ctxt.replace("_image->atomic(pixel_id).x.fetch_add(c.x);\n            _image->atomic(pixel_id).y.fetch_add(c.y);\n            _image->atomic(pixel_id).z.fetch_add(c.z);", "_image->atomic(base + 0u).fetch_add(c.x);\n            _image->atomic(base + 1u).fetch_add(c.y);\n            _image->atomic(base + 2u).fetch_add(c.z);")
-    ctxt = ctxt.replace("_image->atomic(pixel_id).w.fetch_add(effective_spp);", "_image->atomic(base + 3u).fetch_add(effective_spp);")
-    ctxt = ctxt.replace("_image->write(pixel_id, make_float4(inf, 0.f, 0.f, 1.f));", "_image->write(base + 0u, inf);\n            _image->write(base + 1u, 0.f);\n            _image->write(base + 2u, 0.f);\n            _image->write(base + 3u, 1.f);")
-    ctxt = ctxt.replace("if (!_image) { _image = pipeline().device().create_buffer<float4>(pixel_count); }", "if (!_image) { _image = pipeline().device().create_buffer<float>(pixel_count * 4u); }")
-    ctxt = ctxt.replace("command_buffer << _clear_image.get()(_image).dispatch(pixel_count);", "command_buffer << _clear_image.get()(_image).dispatch(pixel_count * 4u);")
-    ctxt = ctxt.replace("auto i = pixel.y * width + pixel.x;\n    auto c = _image->read(i);", "auto i = pixel.y * width + pixel.x;\n    auto base = i * 4u;\n    auto c = make_float4(_image->read(base + 0u), _image->read(base + 1u), _image->read(base + 2u), _image->read(base + 3u));")
-    color_cpp.write_text(ctxt)
-
-imageio_h = root / "src/util/imageio.h"
-ihtxt = imageio_h.read_text()
-if "register_cached_memory_image" not in ihtxt:
-    ihtxt = ihtxt.replace(
-        "}// namespace luisa::render",
-        "void register_cached_memory_image(luisa::string_view key, uint2 resolution,\n"
-        "                                  const void *pixels, bool is_float32) noexcept;\n"
-        "[[nodiscard]] bool has_cached_memory_image(luisa::string_view key) noexcept;\n\n"
-        "}// namespace luisa::render",
-    )
-    imageio_h.write_text(ihtxt)
-
-imageio_cpp = root / "src/util/imageio.cpp"
-ictxt = imageio_cpp.read_text()
-if "register_cached_memory_image" not in ictxt:
-    ictxt = ictxt.replace(
-        "    auto path_string = path.string();\n",
-        "    auto path_string = path.string();\n"
-        "    if (path_string.starts_with(\"mem://\")) {\n"
-        "        extern LoadedImage lookup_cached_memory_image_impl(luisa::string_view key) noexcept;\n"
-        "        if (auto cached = lookup_cached_memory_image_impl(path_string)) {\n"
-        "            return cached;\n"
-        "        }\n"
-        "    }\n",
-    )
-    ictxt = ictxt.replace(
-        "}// namespace luisa::render",
-        "namespace {\n"
-        "struct CachedMemImageEntry {\n"
-        "    uint2 resolution{};\n"
-        "    bool isFloat32{false};\n"
-        "    luisa::vector<uint8_t> bytes;\n"
-        "};\n"
-        "auto &memory_image_cache_mutex() noexcept {\n"
-        "    static std::mutex m;\n"
-        "    return m;\n"
-        "}\n"
-        "auto &memory_image_cache_map() noexcept {\n"
-        "    static luisa::unordered_map<luisa::string, CachedMemImageEntry> map;\n"
-        "    return map;\n"
-        "}\n"
-        "}// namespace\n\n"
-        "void register_cached_memory_image(luisa::string_view key, uint2 resolution,\n"
-        "                                  const void *pixels, bool is_float32) noexcept {\n"
-        "    if (pixels == nullptr || resolution.x == 0u || resolution.y == 0u) {\n"
-        "        return;\n"
-        "    }\n"
-        "    const size_t pixelCount = static_cast<size_t>(resolution.x) * resolution.y;\n"
-        "    const size_t byteCount = pixelCount * (is_float32 ? sizeof(float) * 4u : 4u);\n"
-        "    CachedMemImageEntry entry;\n"
-        "    entry.resolution = resolution;\n"
-        "    entry.isFloat32 = is_float32;\n"
-        "    entry.bytes.resize(byteCount);\n"
-        "    std::memcpy(entry.bytes.data(), pixels, byteCount);\n"
-        "    std::scoped_lock lock{memory_image_cache_mutex()};\n"
-        "    memory_image_cache_map().insert_or_assign(luisa::string{key}, std::move(entry));\n"
-        "}\n\n"
-        "bool has_cached_memory_image(luisa::string_view key) noexcept {\n"
-        "    std::scoped_lock lock{memory_image_cache_mutex()};\n"
-        "    return memory_image_cache_map().find(key) != memory_image_cache_map().end();\n"
-        "}\n\n"
-        "LoadedImage lookup_cached_memory_image_impl(luisa::string_view key) noexcept {\n"
-        "    std::scoped_lock lock{memory_image_cache_mutex()};\n"
-        "    auto &map = memory_image_cache_map();\n"
-        "    auto it = map.find(key);\n"
-        "    if (it == map.end() || it->second.bytes.empty()) {\n"
-        "        return {};\n"
-        "    }\n"
-        "    const auto &entry = it->second;\n"
-        "    const auto storage = entry.isFloat32 ? compute::PixelStorage::FLOAT4 : compute::PixelStorage::BYTE4;\n"
-        "    auto out = LoadedImage::create(entry.resolution, storage);\n"
-        "    std::memcpy(out.pixels(), entry.bytes.data(), entry.bytes.size());\n"
-        "    return out;\n"
-        "}\n\n"
-        "}// namespace luisa::render",
-    )
-    imageio_cpp.write_text(ictxt)
-
-apps_cmake = root / "src/apps/CMakeLists.txt"
-atxt = apps_cmake.read_text()
-if "stucanvas_luisa_bridge" not in atxt:
-    atxt += """
-set(_sc_luisa_bridge_src "${CMAKE_SOURCE_DIR}/../../src/luisa_bridge.cpp")
-if (EXISTS "${_sc_luisa_bridge_src}")
-    add_library(stucanvas_luisa_bridge SHARED "${_sc_luisa_bridge_src}")
-    target_include_directories(stucanvas_luisa_bridge PRIVATE "${CMAKE_SOURCE_DIR}/../../src")
-    target_link_libraries(stucanvas_luisa_bridge PRIVATE luisa::render)
-    install(TARGETS stucanvas_luisa_bridge
-            LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR}
-            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-endif ()
-"""
-    apps_cmake.write_text(atxt)
-PY
-
-if [[ ! -f "${TP_DIR}/LuisaRender/build/bin/libstucanvas_luisa_bridge.so" ]]; then
-    cmake -S "${TP_DIR}/LuisaRender" -B "${TP_DIR}/LuisaRender/build" -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_C_COMPILER=clang \
-        -DCMAKE_CXX_COMPILER=clang++ \
-        -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON \
-        -DLUISA_RENDER_BUILD_TESTS=OFF \
-        -DLUISA_COMPUTE_ENABLE_VULKAN=ON \
-        -DLUISA_COMPUTE_VK_SDK_DIR="${TP_DIR}/luisa_vk_sdk" \
-        -DLUISA_COMPUTE_ENABLE_CUDA=OFF \
-        -DLUISA_COMPUTE_ENABLE_DX=OFF \
-        -DLUISA_COMPUTE_ENABLE_METAL=OFF \
-        -DLUISA_COMPUTE_ENABLE_CPU=OFF \
-        -DLUISA_COMPUTE_ENABLE_FALLBACK=OFF \
-        -DLUISA_COMPUTE_ENABLE_REMOTE=OFF \
-        -DLUISA_COMPUTE_ENABLE_GUI=OFF
-    cmake --build "${TP_DIR}/LuisaRender/build" --target stucanvas_luisa_bridge -j"$(nproc)"
-    cp -f "${TP_DIR}/luisa_vk_sdk/libdxcompiler.so" "${TP_DIR}/LuisaRender/build/bin/libdxcompiler.so"
 fi
 
 echo "=== 8. Fetching & building NVIDIA Flow 2 (sparse-voxel fluid/gas/smoke/fire) ==="

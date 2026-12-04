@@ -82,6 +82,30 @@ int sc_manifold_extrude_polygon2(
     const double* xy_points, std::uint64_t point_count,
     double height, std::uint8_t centered, ScMeshBuffer* out_mesh);
 
+int sc_manifold_triangulate_polygons2(
+    const double* xy_points, const std::uint32_t* ring_counts, std::uint32_t ring_count,
+    ScMeshBuffer* out_mesh);
+
+int sc_manifold_extrude_polygons2(
+    const double* xy_points, const std::uint32_t* ring_counts, std::uint32_t ring_count,
+    double height, std::uint32_t divisions, std::uint8_t centered, ScMeshBuffer* out_mesh);
+
+int sc_manifold_triangulate_svgx_paths2(
+    const double* xy_points,
+    const std::uint32_t* ring_counts,
+    const std::uint32_t* path_ring_counts,
+    const std::uint8_t* path_fill_rules,
+    std::uint32_t path_count,
+    ScMeshBuffer* out_mesh);
+
+int sc_manifold_extrude_svgx_paths2(
+    const double* xy_points,
+    const std::uint32_t* ring_counts,
+    const std::uint32_t* path_ring_counts,
+    const std::uint8_t* path_fill_rules,
+    std::uint32_t path_count,
+    double height, std::uint32_t divisions, std::uint8_t centered, ScMeshBuffer* out_mesh);
+
 // 2D closed contour morphing via uniform arc-length resampling + optimal cyclic
 // vertex alignment (minimum squared chord distance), extruded via Manifold.
 int sc_manifold_morph_polygon2_extrude(

@@ -205,7 +205,8 @@ SvgXDocument buildTypstBanner(const std::string& typstBody,
                               double targetWidthFrac,
                               double posXFrac,
                               double posYFrac) {
-    SvgXDocument raw = createSVGXFromTypstString(typstBody);
+    SvgXDocument raw = createSVGXFromTypstString(
+        typstBody, SvgXRect{0.0, 0.0, canvasW * targetWidthFrac, canvasH});
     SvgXDocument out{};
     out.width = canvasW;
     out.height = canvasH;
@@ -306,12 +307,20 @@ $ Re(zeta) , Im(zeta) , t in [0, 35] $
     writeCfg.strokeGlowSigma = 2.4;
     writeCfg.strokeGlowColor = {80, 225, 255, 200};
 
-    SvgXWriteAnimationFactory fAct1(act1Title, writeCfg);
-    SvgXWriteAnimationFactory fAct2(act2Title, writeCfg);
-    SvgXWriteAnimationFactory fAct3(act3Title, writeCfg);
-    SvgXWriteAnimationFactory fAxisLab(axisLabelsDoc, writeCfg);
+    stucanvas::geometry::GeoArtDag svgDag;
+    const auto gridNode = svgDag.createSvgX(SvgXDocument{});
+    const auto act1Src = svgDag.createSvgX(act1Title);
+    const auto act2Src = svgDag.createSvgX(act2Title);
+    const auto act3Src = svgDag.createSvgX(act3Title);
+    const auto axisSrc = svgDag.createSvgX(axisLabelsDoc);
+    const std::array<std::uint32_t, 3> actWriteNodes{
+        svgDag.createSvgXWrite({.svgxNodeId = act1Src, .progress = 0.0, .config = writeCfg}),
+        svgDag.createSvgXWrite({.svgxNodeId = act2Src, .progress = 0.0, .config = writeCfg}),
+        svgDag.createSvgXWrite({.svgxNodeId = act3Src, .progress = 0.0, .config = writeCfg}),
+    };
+    const auto axisWriteNode = svgDag.createSvgXWrite({.svgxNodeId = axisSrc, .progress = 0.0, .config = writeCfg});
 
-    VideoEncoderHandle videoEnc{};
+    VideoEncoder videoEnc{};
     if (exportVideo) {
         videoEnc = hub.createVideoEncoder(VideoEncodeConfig{
             .outputPath = "export/riemann_hypothesis_2d.mp4",
@@ -583,24 +592,29 @@ $ Re(zeta) , Im(zeta) , t in [0, 35] $
             }
         }
 
-        // Draw 2D Coordinate Grid + Curves via unified DrawRequest
-        const GpuImageHandle gridSceneImg = hub.draw(DrawRequest{
-            .width = winW,
-            .height = winH,
-            .desc = DrawSvgXDesc{.doc = sceneDoc},
-        });
+        // Draw 2D Coordinate Grid + Curves + Typst Write-On Banners via GeoArtDag + unified DrawRequest
+        svgDag.modifySvgX(gridNode, sceneDoc);
+        const std::uint32_t activeWriteNode = actWriteNodes[static_cast<std::size_t>(act)];
+        svgDag.modifySvgXWrite({.nodeId = activeWriteNode, .progress = writeP});
+        svgDag.modifySvgXWrite({.nodeId = axisWriteNode, .progress = std::clamp(gridAnimT, 0.0, 1.0)});
 
-        // Draw Typst Write-On Formula Banner via unified DrawRequest
-        const SvgXWriteAnimationFactory& activeF = (act == 0) ? fAct1 : ((act == 1) ? fAct2 : fAct3);
-        const GpuImageHandle formulaImg = hub.draw(DrawRequest{
+        const GpuImageHandle gridSceneImg = hub.cmdDraw(DrawRequest{
             .width = winW,
             .height = winH,
-            .desc = DrawSvgXDesc{.doc = activeF.sampleAt(writeP)},
+            .dag = &svgDag,
+            .items = {{.nodeId = gridNode}},
         });
-        const GpuImageHandle labelImg = hub.draw(DrawRequest{
+        const GpuImageHandle formulaImg = hub.cmdDraw(DrawRequest{
             .width = winW,
             .height = winH,
-            .desc = DrawSvgXDesc{.doc = fAxisLab.sampleAt(std::clamp(gridAnimT, 0.0, 1.0))},
+            .dag = &svgDag,
+            .items = {{.nodeId = activeWriteNode}},
+        });
+        const GpuImageHandle labelImg = hub.cmdDraw(DrawRequest{
+            .width = winW,
+            .height = winH,
+            .dag = &svgDag,
+            .items = {{.nodeId = axisWriteNode}},
         });
 
         std::vector<BlendLayer> overlays;
@@ -608,7 +622,7 @@ $ Re(zeta) , Im(zeta) , t in [0, 35] $
         overlays.push_back(BlendLayer{.image = labelImg});
 
         if (!exportVideo) {
-            const GpuImageHandle uiImg = hub.drawImGui(win, winW, winH, [&]() {
+            const GpuImageHandle uiImg = hub.cmdDraw(DrawRequest{.width = winW, .height = winH, .imguiWindow = win, .imguiCallback = [&]() {
                 ImGui::SetNextWindowPos(ImVec2(900.0f, 545.0f), ImGuiCond_FirstUseEver);
                 ImGui::SetNextWindowSize(ImVec2(355.0f, 150.0f), ImGuiCond_FirstUseEver);
                 ImGui::SetNextWindowBgAlpha(0.84f);
@@ -626,28 +640,26 @@ $ Re(zeta) , Im(zeta) , t in [0, 35] $
                     ImGui::SliderFloat("Speed", &speed, 0.25f, 2.5f, "%.2fx");
                 }
                 ImGui::End();
-            });
+            }});
             overlays.push_back(BlendLayer{.image = uiImg});
         }
 
-        const GpuImageHandle composited = hub.blendImages(gridSceneImg, overlays, winW, winH);
+        const GpuImageHandle composited = hub.cmdBlendImages(gridSceneImg, overlays, winW, winH);
         if (smokePreview) {
             hub.exportPng(composited, "export/riemann_2d_smoke.png");
         }
         if (exportVideo) {
-            hub.encodeVideoFrame(videoEnc, composited, frameIdx);
+            hub.cmdEncodeVideoFrame(videoEnc, composited, frameIdx);
         } else {
-            hub.presentImage(win, composited);
+            hub.cmdPresentImage(win, composited);
         }
-        static_cast<void>(hub.submitAndReclaim());
+        hub.submitAndReclaim();
 
         if (smokePreview) break;
         ++frameIdx;
     }
 
     if (exportVideo) {
-        hub.finishVideoEncoder(videoEnc);
-        hub.waitIdle();
         std::cout << "Exported " << totalExportFrames << " frames to export/riemann_hypothesis_2d.mp4\n";
     }
     return 0;

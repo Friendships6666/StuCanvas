@@ -128,14 +128,6 @@ filament::math::double3 transformPointColMajor(const std::array<double, 16>& col
     };
 }
 
-filament::math::mat3 transformNormalMatrixColMajor(const std::array<double, 16>& cols) noexcept {
-    const filament::math::mat3 m(
-        filament::math::double3{cols[0], cols[1], cols[2]},
-        filament::math::double3{cols[4], cols[5], cols[6]},
-        filament::math::double3{cols[8], cols[9], cols[10]});
-    return transpose(inverse(m));
-}
-
 filament::TextureSampler::WrapMode toWrapMode(std::uint8_t w) noexcept {
     switch (w) {
         case 1: return filament::TextureSampler::WrapMode::CLAMP_TO_EDGE;
@@ -774,8 +766,12 @@ void FilamentContext::render(const FilamentRenderRequest& req) {
     const filament::math::double3 upVec{req.camera.up[0], req.camera.up[1], req.camera.up[2]};
 
     const double aspect = static_cast<double>(req.width) / static_cast<double>(req.height);
-    const double nearNorm = std::max(1e-4, req.camera.nearPlane * normScale);
-    const double farNorm = std::max(nearNorm * 10.0, req.camera.farPlane * normScale);
+    const double nearNorm = req.camera.nearPlane * normScale;
+    const double farNorm = req.camera.farPlane * normScale;
+    if (!std::isfinite(nearNorm) || !std::isfinite(farNorm) || farNorm <= nearNorm ||
+        (!req.camera.orthographic && nearNorm <= 0.0)) {
+        throw std::invalid_argument("FilamentContext::render: invalid camera clipping interval");
+    }
 
     if (req.camera.orthographic) {
         impl_->camera->setProjection(
@@ -797,7 +793,7 @@ void FilamentContext::render(const FilamentRenderRequest& req) {
     impl_->camera->lookAt(eyeNorm, targetNorm, upVec);
     impl_->camera->setExposure(
         static_cast<float>(req.camera.exposureAperture),
-        static_cast<float>(req.camera.exposureShutterSpeed),
+        static_cast<float>(req.camera.exposureShutterSpeedSeconds),
         static_cast<float>(req.camera.exposureIso));
 
     // 4. Upload / Reuse Cached ART Textures (evict only if cache grows large and never drop current frame's hits)
@@ -1192,7 +1188,8 @@ void FilamentContext::render(const FilamentRenderRequest& req) {
 
         auto bindTex = [&](const char* paramName, std::int32_t idx, filament::Texture* fallback) -> std::int32_t {
             if (idx >= 0 && static_cast<std::size_t>(idx) < tempTextures.size()) {
-                mi->setParameter(paramName, tempTextures[idx].tex, tempTextures[idx].sampler);
+                const auto uidx = static_cast<std::size_t>(idx);
+                mi->setParameter(paramName, tempTextures[uidx].tex, tempTextures[uidx].sampler);
                 return 1;
             }
             mi->setParameter(paramName, fallback, defaultSampler);

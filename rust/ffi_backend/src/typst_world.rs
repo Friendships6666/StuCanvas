@@ -21,7 +21,7 @@ use typst_layout::PagedDocument;
 use typst_svg::SvgOptions;
 
 const FONT_CACHE_MAGIC: u32 = 0x5446_4E54; // "TFNT"
-const FONT_CACHE_VERSION: u32 = 1;
+const FONT_CACHE_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct CachedFontEntry {
@@ -104,6 +104,20 @@ fn typst_font_cache_path() -> PathBuf {
     base.join("typst_fonts_v1.bin")
 }
 
+fn fingerprint_font_files(mut hash: u64, entries: &[CachedFontEntry]) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    for entry in entries {
+        let meta = fs::metadata(&entry.path).ok()?;
+        fnv1a_update(&mut hash, &meta.dev().to_le_bytes());
+        fnv1a_update(&mut hash, &meta.ino().to_le_bytes());
+        fnv1a_update(&mut hash, &meta.len().to_le_bytes());
+        fnv1a_update(&mut hash, &meta.ctime().to_le_bytes());
+        fnv1a_update(&mut hash, &meta.ctime_nsec().to_le_bytes());
+    }
+    Some(hash)
+}
+
 fn load_system_fonts_cached(fonts: &mut FontStore) {
     let fp = system_font_dir_fingerprint();
     let cache_path = typst_font_cache_path();
@@ -111,8 +125,8 @@ fn load_system_fonts_cached(fonts: &mut FontStore) {
         && let Ok(cached) = bincode::deserialize_from::<_, CachedTypstFonts>(BufReader::new(file))
         && cached.magic == FONT_CACHE_MAGIC
         && cached.version == FONT_CACHE_VERSION
-        && cached.dir_fingerprint == fp
         && !cached.entries.is_empty()
+        && fingerprint_font_files(fp, &cached.entries) == Some(cached.dir_fingerprint)
     {
         for e in cached.entries {
             fonts.push((FontPath { path: e.path, index: e.index }, e.info));
@@ -130,7 +144,9 @@ fn load_system_fonts_cached(fonts: &mut FontStore) {
         fonts.push((fp_entry, info));
     }
 
-    if !entries.is_empty() {
+    if !entries.is_empty()
+        && let Some(fingerprint) = fingerprint_font_files(fp, &entries)
+    {
         if let Some(parent) = cache_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -138,7 +154,7 @@ fn load_system_fonts_cached(fonts: &mut FontStore) {
             let payload = CachedTypstFonts {
                 magic: FONT_CACHE_MAGIC,
                 version: FONT_CACHE_VERSION,
-                dir_fingerprint: fp,
+                dir_fingerprint: fingerprint,
                 entries,
             };
             let _ = bincode::serialize_into(BufWriter::new(file), &payload);
