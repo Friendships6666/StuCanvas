@@ -6321,10 +6321,10 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                     if (dispW <= 1e-6f || dispH <= 1e-6f) {
                         return {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
                     }
-                    const double ax = static_cast<double>(l.anchorX);
-                    const double ay = static_cast<double>(l.anchorY);
-                    const double pivotX = static_cast<double>(l.posX) + ax * static_cast<double>(dispW);
-                    const double pivotY = static_cast<double>(l.posY) + ay * static_cast<double>(dispH);
+                    const double ax = static_cast<double>(l.localPivotRatioX);
+                    const double ay = static_cast<double>(l.localPivotRatioY);
+                    const double pivotX = static_cast<double>(l.destTopLeftX) + ax * static_cast<double>(dispW);
+                    const double pivotY = static_cast<double>(l.destTopLeftY) + ay * static_cast<double>(dispH);
 
                     const double cosR = std::cos(static_cast<double>(l.rotationRad));
                     const double sinR = std::sin(static_cast<double>(l.rotationRad));

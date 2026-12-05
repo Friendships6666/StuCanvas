@@ -1859,8 +1859,7 @@ pub unsafe extern "C" fn sc_typst_compile_str_to_svg(
         None
     };
 
-    let world = typst_world::StuCanvasTypstWorld::from_source(src_str.to_owned(), root_path);
-    match typst_world::compile_world_to_svg(&world, page_index) {
+    match typst_world::compile_str_incremental_to_svg(src_str, root_path, page_index) {
         Ok(svg) => {
             unsafe { write_rust_string_out(svg, out_svg_ptr, out_svg_len); }
             0
@@ -1901,21 +1900,18 @@ pub unsafe extern "C" fn sc_typst_compile_file_to_svg(
     let Ok(path_str) = std::str::from_utf8(bytes) else {
         return 2;
     };
-    let world = match typst_world::StuCanvasTypstWorld::from_file(Path::new(path_str)) {
-        Ok(w) => w,
-        Err(err) => {
-            if !out_err_ptr.is_null() && !out_err_len.is_null() {
-                unsafe { write_rust_string_out(err, out_err_ptr, out_err_len); }
-            }
-            return 3;
-        }
-    };
-    match typst_world::compile_world_to_svg(&world, page_index) {
+    match typst_world::compile_file_incremental_to_svg(Path::new(path_str), page_index) {
         Ok(svg) => {
             unsafe { write_rust_string_out(svg, out_svg_ptr, out_svg_len); }
             0
         }
-        Err(err) => {
+        Err(typst_world::FileCompileError::Io(err)) => {
+            if !out_err_ptr.is_null() && !out_err_len.is_null() {
+                unsafe { write_rust_string_out(err, out_err_ptr, out_err_len); }
+            }
+            3
+        }
+        Err(typst_world::FileCompileError::Compile(err)) => {
             if !out_err_ptr.is_null() && !out_err_len.is_null() {
                 unsafe { write_rust_string_out(err, out_err_ptr, out_err_len); }
             }

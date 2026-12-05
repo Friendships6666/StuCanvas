@@ -16,6 +16,7 @@ typst = "0.15.1"
 typst-layout = "0.15.1"
 typst-svg = "0.15.1"
 typst-kit = { version = "0.15.1", features = ["embedded-fonts", "scan-fonts", "system-packages", "system-downloader", "datetime"] }
+comemo = "0.5.1"
 
 [profile.release]
 opt-level = 3

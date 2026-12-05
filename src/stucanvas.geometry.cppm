@@ -2284,6 +2284,9 @@ public:
     std::uint32_t createSvgXFromSvg(std::string_view svgXml);
     void modifySvgX(std::uint32_t nodeId, stucanvas::svgx::SvgXDocument doc);
     void modifySvgX(std::uint32_t nodeId, const std::function<void(stucanvas::svgx::SvgXDocument&)>& mutator);
+    [[nodiscard]] const stucanvas::svgx::SvgXDocument& svgx(std::uint32_t nodeId) const;
+    [[nodiscard]] StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument> svgxCow(std::uint32_t nodeId) const;
+    [[nodiscard]] stucanvas::svgx::SvgXDocument& svgxMutable(std::uint32_t nodeId);
     std::uint32_t createSvgXWrite(const SvgXWrite2dDesc& desc);
     void modifySvgXWrite(const ModifySvgXWriteDesc& desc);
     std::uint32_t createSvgXWarp(const SvgXWarp2dDesc& desc);

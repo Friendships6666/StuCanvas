@@ -701,6 +701,75 @@ struct SvgXNode {
     [[nodiscard]] const SvgXImage* tryImage() const noexcept { return std::get_if<SvgXImage>(&payload); }
     [[nodiscard]] SvgXText* tryText() noexcept { return std::get_if<SvgXText>(&payload); }
     [[nodiscard]] const SvgXText* tryText() const noexcept { return std::get_if<SvgXText>(&payload); }
+
+    // Querying
+    [[nodiscard]] std::size_t nodeCount() const noexcept;
+    [[nodiscard]] std::size_t childCount() const noexcept;
+    [[nodiscard]] bool hasId(std::string_view targetId) const noexcept {
+        return !targetId.empty() && id == targetId;
+    }
+    [[nodiscard]] SvgXNode* findById(std::string_view targetId) noexcept;
+    [[nodiscard]] const SvgXNode* findById(std::string_view targetId) const noexcept;
+    [[nodiscard]] bool containsId(std::string_view targetId) const noexcept {
+        return findById(targetId) != nullptr;
+    }
+    [[nodiscard]] std::vector<SvgXNode*> findAllByKind(SvgXNodeKind targetKind);
+    [[nodiscard]] std::vector<const SvgXNode*> findAllByKind(SvgXNodeKind targetKind) const;
+    [[nodiscard]] std::vector<SvgXNode*> findByIdPrefix(std::string_view prefix);
+    [[nodiscard]] std::vector<const SvgXNode*> findByIdPrefix(std::string_view prefix) const;
+    [[nodiscard]] std::optional<SvgXRect> boundingBox() const noexcept;
+    [[nodiscard]] std::optional<SvgXRect> absBoundingBox() const noexcept;
+    [[nodiscard]] double opacity() const noexcept;
+    [[nodiscard]] bool isVisible() const noexcept;
+    [[nodiscard]] const SvgXTransform& transform() const noexcept;
+    [[nodiscard]] const SvgXPaint* fillPaint() const noexcept;
+    [[nodiscard]] const SvgXStroke* stroke() const noexcept;
+    void forEach(const std::function<void(SvgXNode&)>& visitor);
+    void forEach(const std::function<void(const SvgXNode&)>& visitor) const;
+
+    // Mutating (fluent chainable)
+    SvgXNode& setId(std::string newId) {
+        id = std::move(newId);
+        return *this;
+    }
+    SvgXNode& setTransform(const SvgXTransform& t) noexcept;
+    SvgXNode& translate(double dx, double dy) noexcept;
+    SvgXNode& scale(double sx, double sy) noexcept;
+    SvgXNode& setOpacity(double value) noexcept;
+    SvgXNode& setAlpha(double alpha) noexcept;
+    SvgXNode& setVisible(bool visible) noexcept;
+    SvgXNode& setBlendMode(SvgXBlendMode mode) noexcept {
+        skia.blendMode = mode;
+        return *this;
+    }
+    SvgXNode& setZIndex(std::int32_t z) noexcept {
+        skia.zIndex = z;
+        return *this;
+    }
+    SvgXNode& setBlur(double sigmaX, double sigmaY) noexcept {
+        skia.blurSigmaX = sigmaX;
+        skia.blurSigmaY = sigmaY;
+        return *this;
+    }
+    SvgXNode& setDropShadow(const SvgXDropShadow& shadow) noexcept {
+        skia.dropShadow = shadow;
+        return *this;
+    }
+    SvgXNode& setCornerRadius(double radius) noexcept {
+        skia.cornerRadius = radius;
+        return *this;
+    }
+    SvgXNode& setTrimPath(double startT, double stopT, bool inverted = false) noexcept;
+    SvgXNode& clearTrimPath() noexcept;
+    SvgXNode& setFillColor(SvgXColor color) noexcept;
+    SvgXNode& setFillOpacity(double value) noexcept;
+    SvgXNode& setStrokeColor(SvgXColor color) noexcept;
+    SvgXNode& setStrokeWidth(double width) noexcept;
+    SvgXNode& setStrokeOpacity(double value) noexcept;
+    SvgXNode& setDashArray(std::vector<double> dashes, double dashOffset = 0.0);
+    SvgXNode& appendChild(SvgXNode child);
+    bool removeChildById(std::string_view targetId) noexcept;
+
     bool operator==(const SvgXNode&) const = default;
 };
 
@@ -708,6 +777,42 @@ struct SvgXDocument {
     double width{0.0};
     double height{0.0};
     SvgXNode root{};
+
+    // Querying
+    [[nodiscard]] std::size_t nodeCount() const noexcept { return root.nodeCount(); }
+    [[nodiscard]] SvgXNode* findById(std::string_view id) noexcept { return root.findById(id); }
+    [[nodiscard]] const SvgXNode* findById(std::string_view id) const noexcept { return root.findById(id); }
+    [[nodiscard]] SvgXNode& requireById(std::string_view id);
+    [[nodiscard]] const SvgXNode& requireById(std::string_view id) const;
+    [[nodiscard]] bool containsId(std::string_view id) const noexcept { return root.containsId(id); }
+    [[nodiscard]] std::vector<SvgXNode*> findAllByKind(SvgXNodeKind kind) { return root.findAllByKind(kind); }
+    [[nodiscard]] std::vector<const SvgXNode*> findAllByKind(SvgXNodeKind kind) const { return root.findAllByKind(kind); }
+    [[nodiscard]] std::vector<SvgXNode*> findByIdPrefix(std::string_view prefix) { return root.findByIdPrefix(prefix); }
+    [[nodiscard]] std::vector<const SvgXNode*> findByIdPrefix(std::string_view prefix) const { return root.findByIdPrefix(prefix); }
+    [[nodiscard]] std::vector<std::string> allIds() const;
+    void forEach(const std::function<void(SvgXNode&)>& visitor) { root.forEach(visitor); }
+    void forEach(const std::function<void(const SvgXNode&)>& visitor) const { root.forEach(visitor); }
+
+    // Mutating
+    SvgXDocument& setSize(double w, double h) noexcept {
+        width = w;
+        height = h;
+        return *this;
+    }
+    bool setNodeTransform(std::string_view id, const SvgXTransform& t) noexcept;
+    bool translateNode(std::string_view id, double dx, double dy) noexcept;
+    bool scaleNode(std::string_view id, double sx, double sy) noexcept;
+    bool setNodeOpacity(std::string_view id, double opacity) noexcept;
+    bool setNodeAlpha(std::string_view id, double alpha) noexcept;
+    bool setNodeVisible(std::string_view id, bool visible) noexcept;
+    bool setNodeTrimPath(std::string_view id, double startT, double stopT, bool inverted = false) noexcept;
+    bool setNodeFillColor(std::string_view id, SvgXColor color) noexcept;
+    bool setNodeStrokeColor(std::string_view id, SvgXColor color) noexcept;
+    bool setNodeStrokeWidth(std::string_view id, double strokeWidth) noexcept;
+    SvgXNode& appendToRoot(SvgXNode child) { return root.appendChild(std::move(child)); }
+    bool appendToGroup(std::string_view groupId, SvgXNode child);
+    bool removeById(std::string_view id) noexcept { return root.removeChildById(id); }
+
     bool operator==(const SvgXDocument&) const = default;
 };
 

@@ -4625,6 +4625,39 @@ void GeoArtDag::modifySvgX(std::uint32_t nodeId, const std::function<void(stucan
     markDirty(nodeId);
 }
 
+const stucanvas::svgx::SvgXDocument& GeoArtDag::svgx(std::uint32_t nodeId) const {
+    const auto& n = requireNode(nodeId);
+    if (n.kind == GeometryNodeKind::SvgX2d) {
+        return n.svgxDoc.read();
+    }
+    if (outputKind(n.kind) != AssetKind::SvgX2d) {
+        throw std::invalid_argument("GeoArtDag::svgx: target node does not produce SvgX2d");
+    }
+    evaluateTargets({nodeId});
+    return assets_.svgx(outputOf(nodeId));
+}
+
+StuCanvas::utils::CowArc<stucanvas::svgx::SvgXDocument> GeoArtDag::svgxCow(std::uint32_t nodeId) const {
+    const auto& n = requireNode(nodeId);
+    if (n.kind == GeometryNodeKind::SvgX2d) {
+        return n.svgxDoc;
+    }
+    if (outputKind(n.kind) != AssetKind::SvgX2d) {
+        throw std::invalid_argument("GeoArtDag::svgxCow: target node does not produce SvgX2d");
+    }
+    evaluateTargets({nodeId});
+    return assets_.svgxCow(outputOf(nodeId));
+}
+
+stucanvas::svgx::SvgXDocument& GeoArtDag::svgxMutable(std::uint32_t nodeId) {
+    auto& n = mutableNode(nodeId);
+    if (n.kind != GeometryNodeKind::SvgX2d) {
+        throw std::invalid_argument("GeoArtDag::svgxMutable: target node is not SvgX2d");
+    }
+    markDirty(nodeId);
+    return n.svgxDoc.write();
+}
+
 std::uint32_t GeoArtDag::createSvgXWrite(const SvgXWrite2dDesc& desc) {
     requireInput(desc.svgxNodeId, AssetKind::SvgX2d);
     requireFinite(desc.progress, "SvgXWrite2d progress must be finite");

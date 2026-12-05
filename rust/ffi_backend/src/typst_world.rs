@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -185,7 +186,33 @@ fn shared_resources() -> &'static SharedTypstResources {
     })
 }
 
+struct FileStamp {
+    secs: u64,
+    nanos: u32,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let dur = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    Some(FileStamp {
+        secs: dur.map(|d| d.as_secs()).unwrap_or(0),
+        nanos: dur.map(|d| d.subsec_nanos()).unwrap_or(0),
+        len: meta.len(),
+    })
+}
+
+impl PartialEq for FileStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.secs == other.secs && self.nanos == other.nanos && self.len == other.len
+    }
+}
+
 struct FileSlot {
+    stamp: Option<FileStamp>,
     source: Option<Source>,
     file: Option<Bytes>,
 }
@@ -200,10 +227,7 @@ pub struct StuCanvasTypstWorld {
 
 impl StuCanvasTypstWorld {
     pub fn from_source(source_text: String, root_dir: Option<&Path>) -> Self {
-        let root = root_dir
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let root = resolve_root_dir(root_dir);
         let vpath = VirtualPath::new("main.typ")
             .unwrap_or_else(|_| panic!("invalid virtual path"));
         let main_id = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
@@ -218,13 +242,7 @@ impl StuCanvasTypstWorld {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| format!("current_dir failed: {e}"))?
-                .join(path)
-        };
+        let abs = resolve_abs_file(path)?;
         let text = fs::read_to_string(&abs)
             .map_err(|e| format!("failed to read typst file '{}': {e}", abs.display()))?;
         let root = abs.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -245,8 +263,16 @@ impl StuCanvasTypstWorld {
         })
     }
 
-    fn read_file_bytes(&self, id: FileId) -> FileResult<Bytes> {
-        let path = match id.root() {
+    /// Incrementally update main source in place so Typst's `comemo` reuses
+    /// unchanged syntax/layout/shaping memoized computations across frames.
+    fn update_main_source(&mut self, new_text: &str) {
+        if self.main_source.text() != new_text {
+            self.main_source.replace(new_text);
+        }
+    }
+
+    fn resolve_slot_path(&self, id: FileId) -> FileResult<PathBuf> {
+        match id.root() {
             VirtualRoot::Package(spec) => {
                 let pkg_root = self
                     .res
@@ -255,15 +281,37 @@ impl StuCanvasTypstWorld {
                     .map_err(FileError::Package)?;
                 id.vpath()
                     .realize(pkg_root.path())
-                    .map_err(|_| FileError::AccessDenied)?
+                    .map_err(|_| FileError::AccessDenied)
             }
             VirtualRoot::Project => id
                 .vpath()
                 .realize(&self.root)
-                .map_err(|_| FileError::AccessDenied)?,
-        };
+                .map_err(|_| FileError::AccessDenied),
+        }
+    }
+
+    fn read_file_bytes_with_stamp(&self, id: FileId) -> FileResult<(PathBuf, Bytes, Option<FileStamp>)> {
+        let path = self.resolve_slot_path(id)?;
+        let stamp = file_stamp(&path);
         let data = fs::read(&path).map_err(|e| FileError::from_io(e, &path))?;
-        Ok(Bytes::new(data))
+        Ok((path, Bytes::new(data), stamp))
+    }
+}
+
+fn resolve_root_dir(root_dir: Option<&Path>) -> PathBuf {
+    root_dir
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn resolve_abs_file(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|e| format!("current_dir failed: {e}"))?
+            .join(path))
     }
 }
 
@@ -284,20 +332,38 @@ impl World for StuCanvasTypstWorld {
         if id == self.main_id {
             return Ok(self.main_source.clone());
         }
+        let path = self.resolve_slot_path(id)?;
+        let cur_stamp = file_stamp(&path);
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = slots.get(&id)
-            && let Some(src) = &slot.source
+        if let Some(slot) = slots.get_mut(&id)
+            && slot.stamp == cur_stamp
         {
-            return Ok(src.clone());
+            if let Some(src) = &slot.source {
+                return Ok(src.clone());
+            }
+            if let Some(bytes) = &slot.file {
+                let text = std::str::from_utf8(bytes.as_slice())
+                    .map_err(|_| FileError::InvalidUtf8)?
+                    .to_owned();
+                let src = Source::new(id, text);
+                slot.source = Some(src.clone());
+                return Ok(src);
+            }
         }
-        let bytes = self.read_file_bytes(id)?;
+        let (_path, bytes, stamp) = self.read_file_bytes_with_stamp(id)?;
         let text = std::str::from_utf8(bytes.as_slice())
             .map_err(|_| FileError::InvalidUtf8)?
             .to_owned();
-        let src = Source::new(id, text);
+        let src = if let Some(prev) = slots.get_mut(&id).and_then(|s| s.source.as_mut()) {
+            prev.replace(&text);
+            prev.clone()
+        } else {
+            Source::new(id, text)
+        };
         slots.insert(
             id,
             FileSlot {
+                stamp,
                 source: Some(src.clone()),
                 file: Some(bytes),
             },
@@ -309,16 +375,20 @@ impl World for StuCanvasTypstWorld {
         if id == self.main_id {
             return Ok(Bytes::from_string(self.main_source.text().to_owned()));
         }
+        let path = self.resolve_slot_path(id)?;
+        let cur_stamp = file_stamp(&path);
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = slots.get(&id)
+            && slot.stamp == cur_stamp
             && let Some(bytes) = &slot.file
         {
             return Ok(bytes.clone());
         }
-        let bytes = self.read_file_bytes(id)?;
+        let (_path, bytes, stamp) = self.read_file_bytes_with_stamp(id)?;
         slots.insert(
             id,
             FileSlot {
+                stamp,
                 source: None,
                 file: Some(bytes.clone()),
             },
@@ -345,19 +415,251 @@ pub fn compile_world_to_svg(world: &StuCanvasTypstWorld, page_index: i32) -> Res
     })?;
     let pages = doc.pages();
     if pages.is_empty() {
+        comemo::evict(10);
         return Err("Typst compiled 0 pages".to_owned());
     }
-    if page_index < 0 {
+    let res = if page_index < 0 {
         Ok(typst_svg::svg_merged(&doc, &SvgOptions::default(), Abs::pt(0.0)))
     } else {
         let idx = page_index as usize;
         if idx >= pages.len() {
-            return Err(format!(
+            Err(format!(
                 "Typst page index {} out of range (total pages: {})",
                 idx,
                 pages.len()
-            ));
+            ))
+        } else {
+            Ok(typst_svg::svg(&pages[idx], &SvgOptions::default()))
         }
-        Ok(typst_svg::svg(&pages[idx], &SvgOptions::default()))
+    };
+    comemo::evict(10);
+    res
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct SvgCacheKey {
+    source_hash: u64,
+    source_len: usize,
+    root: PathBuf,
+    main_name: String,
+    page_index: i32,
+}
+
+struct SvgCacheEntry {
+    source: Arc<str>,
+    svg: Arc<str>,
+}
+
+struct SvgLruCache {
+    max_entries: usize,
+    max_bytes: usize,
+    cur_bytes: usize,
+    order: VecDeque<SvgCacheKey>,
+    map: HashMap<SvgCacheKey, SvgCacheEntry>,
+}
+
+impl SvgLruCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            cur_bytes: 0,
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
     }
+
+    fn get(&mut self, key: &SvgCacheKey, source_text: &str) -> Option<String> {
+        let entry = self.map.get(key)?;
+        if entry.source.as_ref() != source_text {
+            return None;
+        }
+        let svg = entry.svg.as_ref().to_owned();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(svg)
+    }
+
+    fn insert(&mut self, key: SvgCacheKey, source_text: &str, svg: &str) {
+        let entry_bytes = source_text.len() + svg.len();
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.cur_bytes = self.cur_bytes.saturating_sub(old.source.len() + old.svg.len());
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        while (self.map.len() >= self.max_entries || self.cur_bytes + entry_bytes > self.max_bytes)
+            && let Some(evict_key) = self.order.pop_front()
+        {
+            if let Some(old) = self.map.remove(&evict_key) {
+                self.cur_bytes = self.cur_bytes.saturating_sub(old.source.len() + old.svg.len());
+            }
+        }
+        self.cur_bytes += entry_bytes;
+        self.map.insert(
+            key.clone(),
+            SvgCacheEntry {
+                source: Arc::from(source_text),
+                svg: Arc::from(svg),
+            },
+        );
+        self.order.push_back(key);
+    }
+}
+
+fn svg_cache() -> &'static Mutex<SvgLruCache> {
+    static CACHE: OnceLock<Mutex<SvgLruCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SvgLruCache::new(128, 24 * 1024 * 1024)))
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct WorldKey {
+    root: PathBuf,
+    main_name: String,
+}
+
+struct WorldPool {
+    max_worlds: usize,
+    order: VecDeque<WorldKey>,
+    worlds: HashMap<WorldKey, StuCanvasTypstWorld>,
+}
+
+impl WorldPool {
+    fn new(max_worlds: usize) -> Self {
+        Self {
+            max_worlds,
+            order: VecDeque::new(),
+            worlds: HashMap::new(),
+        }
+    }
+
+    fn compile_incremental(
+        &mut self,
+        root: PathBuf,
+        main_name: &str,
+        source_text: &str,
+        page_index: i32,
+    ) -> Result<String, String> {
+        let key = WorldKey {
+            root: root.clone(),
+            main_name: main_name.to_owned(),
+        };
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        } else if !self.worlds.contains_key(&key) {
+            while self.worlds.len() >= self.max_worlds
+                && let Some(old_key) = self.order.pop_front()
+            {
+                self.worlds.remove(&old_key);
+            }
+            let vpath = VirtualPath::new(main_name)
+                .map_err(|e| format!("invalid typst virtual path '{main_name}': {e:?}"))?;
+            let main_id = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
+            let world = StuCanvasTypstWorld {
+                res: shared_resources(),
+                root,
+                main_id,
+                main_source: Source::new(main_id, source_text.to_owned()),
+                slots: Mutex::new(HashMap::new()),
+            };
+            self.worlds.insert(key.clone(), world);
+        }
+        self.order.push_back(key.clone());
+
+        let world = self.worlds.get_mut(&key).expect("world just inserted");
+        world.update_main_source(source_text);
+        compile_world_to_svg(world, page_index)
+    }
+}
+
+fn world_pool() -> &'static Mutex<WorldPool> {
+    static POOL: OnceLock<Mutex<WorldPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(WorldPool::new(16)))
+}
+
+fn hash_source(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+pub fn compile_str_incremental_to_svg(
+    source_text: &str,
+    root_dir: Option<&Path>,
+    page_index: i32,
+) -> Result<String, String> {
+    let root = resolve_root_dir(root_dir);
+    let cache_key = SvgCacheKey {
+        source_hash: hash_source(source_text),
+        source_len: source_text.len(),
+        root: root.clone(),
+        main_name: "main.typ".to_owned(),
+        page_index,
+    };
+    {
+        let mut cache = svg_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&cache_key, source_text) {
+            return Ok(hit);
+        }
+    }
+
+    let svg = {
+        let mut pool = world_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.compile_incremental(root, "main.typ", source_text, page_index)?
+    };
+    {
+        let mut cache = svg_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(cache_key, source_text, &svg);
+    }
+    Ok(svg)
+}
+
+pub enum FileCompileError {
+    Io(String),
+    Compile(String),
+}
+
+pub fn compile_file_incremental_to_svg(
+    path: &Path,
+    page_index: i32,
+) -> Result<String, FileCompileError> {
+    let abs = resolve_abs_file(path).map_err(FileCompileError::Io)?;
+    let text = fs::read_to_string(&abs)
+        .map_err(|e| FileCompileError::Io(format!("failed to read typst file '{}': {e}", abs.display())))?;
+    let root = abs.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let file_name = abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main.typ")
+        .to_owned();
+
+    let cache_key = SvgCacheKey {
+        source_hash: hash_source(&text),
+        source_len: text.len(),
+        root: root.clone(),
+        main_name: file_name.clone(),
+        page_index,
+    };
+    {
+        let mut cache = svg_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&cache_key, &text) {
+            return Ok(hit);
+        }
+    }
+
+    let svg = {
+        let mut pool = world_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.compile_incremental(root, &file_name, &text, page_index)
+            .map_err(FileCompileError::Compile)?
+    };
+    {
+        let mut cache = svg_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(cache_key, &text, &svg);
+    }
+    Ok(svg)
 }

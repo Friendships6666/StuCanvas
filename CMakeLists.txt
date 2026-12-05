@@ -449,4 +449,13 @@ if(STUCANVAS_BUILD_TESTS)
 
     add_executable(stucanvas_crane_clay_preview tests/crane_clay_preview.cpp)
     target_link_libraries(stucanvas_crane_clay_preview PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_ai_news_video tests/ai_news_video.cpp)
+    target_link_libraries(stucanvas_ai_news_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_ref_recreation_video tests/ref_recreation_video.cpp)
+    target_link_libraries(stucanvas_ref_recreation_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_tokamak_cycles_video tests/tokamak_cycles_video.cpp)
+    target_link_libraries(stucanvas_tokamak_cycles_video PRIVATE stucanvas_backend)
 endif()

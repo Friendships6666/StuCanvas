@@ -257,8 +257,8 @@ struct BlendCustomShader {
 
 struct BlendLayer {
     GpuImageHandle image{};
-    float posX{0.0f};
-    float posY{0.0f};
+    float destTopLeftX{0.0f};
+    float destTopLeftY{0.0f};
     float scaleX{1.0f};
     float scaleY{1.0f};
     float opacity{1.0f};
@@ -272,8 +272,8 @@ struct BlendLayer {
 
     // Motion, Ordering & Pseudo-3D
     std::int32_t zIndex{0};
-    float anchorX{0.5f};
-    float anchorY{0.5f};
+    float localPivotRatioX{0.5f};
+    float localPivotRatioY{0.5f};
     float rotationRad{0.0f};
     float skewX{0.0f};
     float skewY{0.0f};

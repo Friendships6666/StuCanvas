@@ -1777,5 +1777,47 @@ float4 shadeCustom(CustomFragIn input) {
         assert(caughtCycle);
     }
 
+    // Verify SvgXNode / SvgXDocument member query/mutation APIs and GeoArtDag direct SvgX accessors
+    {
+        auto doc = stucanvas::svgx::parseSvgX(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\">"
+            "<g id=\"layer_main\"><rect id=\"box_a\" x=\"10\" y=\"10\" width=\"50\" height=\"30\" fill=\"#ff0000\"/></g>"
+            "</svg>");
+        assert(doc.containsId("layer_main"));
+        assert(doc.containsId("box_a"));
+        assert(doc.findAllByKind(stucanvas::svgx::SvgXNodeKind::Path).size() == 1);
+        assert(doc.findByIdPrefix("box_").size() == 1);
+        assert(!doc.allIds().empty());
+
+        assert(doc.setNodeFillColor("box_a", {10, 20, 30, 255}));
+        assert(doc.setNodeStrokeWidth("box_a", 3.5));
+        assert(doc.setNodeOpacity("box_a", 0.75));
+        assert(doc.setNodeTrimPath("box_a", 0.1, 0.9, false));
+        const auto& boxNode = doc.requireById("box_a");
+        assert(boxNode.fillPaint() != nullptr);
+        assert(boxNode.fillPaint()->color == (stucanvas::svgx::SvgXColor{10, 20, 30, 255}));
+        assert(boxNode.stroke() != nullptr && std::abs(boxNode.stroke()->width - 3.5) < 1e-6);
+        assert(boxNode.skia.trimPath.enabled && std::abs(boxNode.skia.trimPath.stopT - 0.9) < 1e-6);
+
+        GeoArtDag svgDag;
+        const std::uint32_t svgNode = svgDag.createSvgX(doc);
+        const std::uint32_t writeNode = svgDag.createSvgXWrite({.svgxNodeId = svgNode, .progress = 0.5});
+
+        // Direct read & COW handle on source and derived nodes
+        assert(svgDag.svgx(svgNode).containsId("box_a"));
+        assert(svgDag.svgxCow(svgNode)->nodeCount() == doc.nodeCount());
+        assert(svgDag.svgx(writeNode).nodeCount() > 0);
+
+        // Direct mutable reference on source node marks downstream dirty automatically
+        auto& mutableDoc = svgDag.svgxMutable(svgNode);
+        mutableDoc.requireById("box_a")
+            .setFillColor({40, 50, 60, 255})
+            .setCornerRadius(8.0)
+            .clearTrimPath();
+        assert(svgDag.svgx(svgNode).requireById("box_a").fillPaint()->color ==
+               (stucanvas::svgx::SvgXColor{40, 50, 60, 255}));
+        assert(svgDag.svgx(writeNode).nodeCount() > 0);
+    }
+
     std::cout << "backend tests passed\n";
 }

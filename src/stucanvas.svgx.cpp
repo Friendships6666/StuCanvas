@@ -643,21 +643,111 @@ SvgXDocument fitSvgXToTargetRect(SvgXDocument doc, const SvgXRect& targetCanvasR
     return doc;
 }
 
+bool typstSourceMayDependOnExternalFiles(std::string_view src) noexcept {
+    return src.find("import") != std::string_view::npos ||
+           src.find("include") != std::string_view::npos ||
+           src.find("image") != std::string_view::npos ||
+           src.find("read(") != std::string_view::npos ||
+           src.find("csv(") != std::string_view::npos ||
+           src.find("json(") != std::string_view::npos ||
+           src.find("yaml(") != std::string_view::npos ||
+           src.find("toml(") != std::string_view::npos ||
+           src.find("xml(") != std::string_view::npos;
+}
+
+class TypstSvgXCache {
+public:
+    static TypstSvgXCache& instance() {
+        static TypstSvgXCache cache;
+        return cache;
+    }
+
+    bool tryGet(const std::string& key, SvgXDocument& out) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = map_.find(key);
+        if (it == map_.end()) {
+            return false;
+        }
+        // Touch LRU order
+        auto ordIt = std::find(order_.begin(), order_.end(), key);
+        if (ordIt != order_.end()) {
+            order_.erase(ordIt);
+        }
+        order_.push_back(key);
+        out = it->second;
+        return true;
+    }
+
+    void put(std::string key, const SvgXDocument& doc) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (auto it = map_.find(key); it != map_.end()) {
+            it->second = doc;
+            auto ordIt = std::find(order_.begin(), order_.end(), key);
+            if (ordIt != order_.end()) {
+                order_.erase(ordIt);
+            }
+            order_.push_back(std::move(key));
+            return;
+        }
+        while (map_.size() >= kMaxEntries && !order_.empty()) {
+            map_.erase(order_.front());
+            order_.pop_front();
+        }
+        order_.push_back(key);
+        map_.emplace(std::move(key), doc);
+    }
+
+private:
+    static constexpr std::size_t kMaxEntries = 64;
+    std::mutex mu_;
+    std::deque<std::string> order_;
+    std::unordered_map<std::string, SvgXDocument> map_;
+};
+
+std::string makeTypstStrCacheKey(std::string_view typstUtf8, std::string_view rootDir, int pageIndex) {
+    std::string key;
+    key.reserve(typstUtf8.size() + rootDir.size() + 32);
+    key.append("S|");
+    key.append(std::to_string(pageIndex));
+    key.push_back('|');
+    key.append(rootDir);
+    key.push_back('|');
+    key.append(typstUtf8);
+    return key;
+}
+
+SvgXDocument getOrCompileTypstStringDoc(std::string_view typstUtf8,
+                                        std::string_view rootDir,
+                                        int pageIndex) {
+    if (!typstSourceMayDependOnExternalFiles(typstUtf8)) {
+        const std::string key = makeTypstStrCacheKey(typstUtf8, rootDir, pageIndex);
+        SvgXDocument cached;
+        if (TypstSvgXCache::instance().tryGet(key, cached)) {
+            return cached;
+        }
+        SvgXDocument doc = parseSvgX(compileTypstStrImpl(typstUtf8, rootDir, pageIndex));
+        TypstSvgXCache::instance().put(key, doc);
+        return doc;
+    }
+    return parseSvgX(compileTypstStrImpl(typstUtf8, rootDir, pageIndex));
+}
+
 } // namespace
 
 SvgXDocument createSVGXFromTypst(std::string_view typstSourceOrPath,
                                  const SvgXRect& targetCanvasRect,
                                  int pageIndex) {
-    const std::string svgStr = compileTypstToSvgString(typstSourceOrPath, pageIndex);
-    return fitSvgXToTargetRect(parseSvgX(svgStr), targetCanvasRect);
+    if (looksLikeExistingFile(typstSourceOrPath)) {
+        return createSVGXFromTypstFile(typstSourceOrPath, targetCanvasRect, pageIndex);
+    }
+    return createSVGXFromTypstString(typstSourceOrPath, targetCanvasRect, {}, pageIndex);
 }
 
 SvgXDocument createSVGXFromTypstString(std::string_view typstUtf8,
                                        const SvgXRect& targetCanvasRect,
                                        std::string_view rootDir,
                                        int pageIndex) {
-    const std::string svgStr = compileTypstStrImpl(typstUtf8, rootDir, pageIndex);
-    return fitSvgXToTargetRect(parseSvgX(svgStr), targetCanvasRect);
+    return fitSvgXToTargetRect(getOrCompileTypstStringDoc(typstUtf8, rootDir, pageIndex), targetCanvasRect);
 }
 
 SvgXDocument createSVGXFromTypstFile(std::string_view filePath,
@@ -667,70 +757,464 @@ SvgXDocument createSVGXFromTypstFile(std::string_view filePath,
     return fitSvgXToTargetRect(parseSvgX(svgStr), targetCanvasRect);
 }
 
-std::size_t countSvgXNodes(const SvgXNode& node) noexcept {
-    std::size_t count = 1;
+namespace {
+
+template <class Fn>
+void visitNodeTree(SvgXNode& node, const Fn& fn) {
+    fn(node);
+    if (auto* g = node.tryGroup()) {
+        for (auto& child : g->children) visitNodeTree(child, fn);
+    } else if (auto* t = node.tryText()) {
+        for (auto& child : t->flattened.children) visitNodeTree(child, fn);
+    }
+}
+
+template <class Fn>
+void visitNodeTreeConst(const SvgXNode& node, const Fn& fn) {
+    fn(node);
     if (const auto* g = node.tryGroup()) {
-        for (const auto& child : g->children) count += countSvgXNodes(child);
+        for (const auto& child : g->children) visitNodeTreeConst(child, fn);
     } else if (const auto* t = node.tryText()) {
-        for (const auto& child : t->flattened.children) count += countSvgXNodes(child);
+        for (const auto& child : t->flattened.children) visitNodeTreeConst(child, fn);
+    }
+}
+
+} // namespace
+
+std::size_t SvgXNode::nodeCount() const noexcept {
+    std::size_t count = 1;
+    if (const auto* g = tryGroup()) {
+        for (const auto& child : g->children) count += child.nodeCount();
+    } else if (const auto* t = tryText()) {
+        for (const auto& child : t->flattened.children) count += child.nodeCount();
     }
     return count;
 }
 
-SvgXNode* findSvgXNodeById(SvgXNode& node, std::string_view id) noexcept {
-    if (!id.empty() && node.id == id) return &node;
-    if (auto* g = node.tryGroup()) {
+std::size_t SvgXNode::childCount() const noexcept {
+    if (const auto* g = tryGroup()) return g->children.size();
+    if (const auto* t = tryText()) return t->flattened.children.size();
+    return 0;
+}
+
+SvgXNode* SvgXNode::findById(std::string_view targetId) noexcept {
+    if (!targetId.empty() && id == targetId) return this;
+    if (auto* g = tryGroup()) {
         for (auto& child : g->children) {
-            if (auto* found = findSvgXNodeById(child, id)) return found;
+            if (auto* found = child.findById(targetId)) return found;
         }
-    } else if (auto* t = node.tryText()) {
+    } else if (auto* t = tryText()) {
         for (auto& child : t->flattened.children) {
-            if (auto* found = findSvgXNodeById(child, id)) return found;
+            if (auto* found = child.findById(targetId)) return found;
         }
     }
     return nullptr;
 }
 
+const SvgXNode* SvgXNode::findById(std::string_view targetId) const noexcept {
+    return const_cast<SvgXNode*>(this)->findById(targetId);
+}
+
+std::vector<SvgXNode*> SvgXNode::findAllByKind(SvgXNodeKind targetKind) {
+    std::vector<SvgXNode*> out;
+    visitNodeTree(*this, [&](SvgXNode& n) {
+        if (n.kind() == targetKind) out.push_back(&n);
+    });
+    return out;
+}
+
+std::vector<const SvgXNode*> SvgXNode::findAllByKind(SvgXNodeKind targetKind) const {
+    std::vector<const SvgXNode*> out;
+    visitNodeTreeConst(*this, [&](const SvgXNode& n) {
+        if (n.kind() == targetKind) out.push_back(&n);
+    });
+    return out;
+}
+
+std::vector<SvgXNode*> SvgXNode::findByIdPrefix(std::string_view prefix) {
+    std::vector<SvgXNode*> out;
+    if (prefix.empty()) return out;
+    visitNodeTree(*this, [&](SvgXNode& n) {
+        if (n.id.starts_with(prefix)) out.push_back(&n);
+    });
+    return out;
+}
+
+std::vector<const SvgXNode*> SvgXNode::findByIdPrefix(std::string_view prefix) const {
+    std::vector<const SvgXNode*> out;
+    if (prefix.empty()) return out;
+    visitNodeTreeConst(*this, [&](const SvgXNode& n) {
+        if (n.id.starts_with(prefix)) out.push_back(&n);
+    });
+    return out;
+}
+
+std::optional<SvgXRect> SvgXNode::boundingBox() const noexcept {
+    if (const auto* g = tryGroup()) return g->boundingBox;
+    if (const auto* p = tryPath()) return p->boundingBox;
+    if (const auto* im = tryImage()) return im->boundingBox;
+    if (const auto* t = tryText()) return t->boundingBox;
+    return std::nullopt;
+}
+
+std::optional<SvgXRect> SvgXNode::absBoundingBox() const noexcept {
+    if (const auto* g = tryGroup()) return g->absBoundingBox;
+    if (const auto* p = tryPath()) return p->absBoundingBox;
+    if (const auto* im = tryImage()) return im->absBoundingBox;
+    if (const auto* t = tryText()) return t->absBoundingBox;
+    return std::nullopt;
+}
+
+double SvgXNode::opacity() const noexcept {
+    if (const auto* g = tryGroup()) return g->opacity;
+    if (const auto* p = tryPath()) return p->fill.present ? p->fill.opacity : p->stroke.opacity;
+    if (const auto* t = tryText()) return t->flattened.opacity;
+    return skia.alpha;
+}
+
+bool SvgXNode::isVisible() const noexcept {
+    if (const auto* p = tryPath()) return p->visible;
+    if (const auto* im = tryImage()) return im->visible;
+    if (const auto* g = tryGroup()) return g->opacity > 0.0;
+    return true;
+}
+
+const SvgXTransform& SvgXNode::transform() const noexcept {
+    if (const auto* g = tryGroup()) return g->transform;
+    if (const auto* t = tryText()) return t->flattened.transform;
+    return absTransform;
+}
+
+const SvgXPaint* SvgXNode::fillPaint() const noexcept {
+    if (const auto* p = tryPath()) return p->fill.present ? &p->fill.paint : nullptr;
+    return nullptr;
+}
+
+const SvgXStroke* SvgXNode::stroke() const noexcept {
+    if (const auto* p = tryPath()) return p->stroke.present ? &p->stroke : nullptr;
+    return nullptr;
+}
+
+void SvgXNode::forEach(const std::function<void(SvgXNode&)>& visitor) {
+    if (!visitor) return;
+    visitNodeTree(*this, visitor);
+}
+
+void SvgXNode::forEach(const std::function<void(const SvgXNode&)>& visitor) const {
+    if (!visitor) return;
+    visitNodeTreeConst(*this, visitor);
+}
+
+SvgXNode& SvgXNode::setTransform(const SvgXTransform& t) noexcept {
+    if (auto* g = tryGroup()) {
+        g->transform = t;
+    } else if (auto* txt = tryText()) {
+        txt->flattened.transform = t;
+    } else {
+        absTransform = t;
+    }
+    return *this;
+}
+
+SvgXNode& SvgXNode::translate(double dx, double dy) noexcept {
+    if (auto* g = tryGroup()) {
+        g->transform.tx += dx;
+        g->transform.ty += dy;
+    } else if (auto* txt = tryText()) {
+        txt->flattened.transform.tx += dx;
+        txt->flattened.transform.ty += dy;
+    } else {
+        absTransform.tx += dx;
+        absTransform.ty += dy;
+    }
+    return *this;
+}
+
+SvgXNode& SvgXNode::scale(double sx, double sy) noexcept {
+    if (auto* g = tryGroup()) {
+        g->transform.sx *= sx;
+        g->transform.sy *= sy;
+    } else if (auto* txt = tryText()) {
+        txt->flattened.transform.sx *= sx;
+        txt->flattened.transform.sy *= sy;
+    } else {
+        absTransform.sx *= sx;
+        absTransform.sy *= sy;
+    }
+    return *this;
+}
+
+SvgXNode& SvgXNode::setOpacity(double value) noexcept {
+    const double clamped = std::clamp(value, 0.0, 1.0);
+    if (auto* g = tryGroup()) {
+        g->opacity = clamped;
+    } else if (auto* p = tryPath()) {
+        p->fill.opacity = clamped;
+        p->stroke.opacity = clamped;
+    } else if (auto* t = tryText()) {
+        t->flattened.opacity = clamped;
+    }
+    return *this;
+}
+
+SvgXNode& SvgXNode::setAlpha(double alpha) noexcept {
+    skia.alpha = std::clamp(alpha, 0.0, 1.0);
+    return *this;
+}
+
+SvgXNode& SvgXNode::setVisible(bool visible) noexcept {
+    if (auto* p = tryPath()) {
+        p->visible = visible;
+    } else if (auto* im = tryImage()) {
+        im->visible = visible;
+    } else if (auto* g = tryGroup()) {
+        g->opacity = visible ? (g->opacity > 0.0 ? g->opacity : 1.0) : 0.0;
+    }
+    return *this;
+}
+
+SvgXNode& SvgXNode::setTrimPath(double startT, double stopT, bool inverted) noexcept {
+    const double s = std::clamp(startT, 0.0, 1.0);
+    const double e = std::clamp(stopT, 0.0, 1.0);
+    skia.trimPath.enabled = true;
+    skia.trimPath.startT = s;
+    skia.trimPath.stopT = e;
+    skia.trimPath.inverted = inverted;
+    if (auto* g = tryGroup()) {
+        for (auto& child : g->children) child.setTrimPath(s, e, inverted);
+    } else if (auto* t = tryText()) {
+        for (auto& child : t->flattened.children) child.setTrimPath(s, e, inverted);
+    }
+    return *this;
+}
+
+SvgXNode& SvgXNode::clearTrimPath() noexcept {
+    skia.trimPath.enabled = false;
+    if (auto* g = tryGroup()) {
+        for (auto& child : g->children) child.clearTrimPath();
+    } else if (auto* t = tryText()) {
+        for (auto& child : t->flattened.children) child.clearTrimPath();
+    }
+    return *this;
+}
+
+SvgXNode& SvgXNode::setFillColor(SvgXColor color) noexcept {
+    visitNodeTree(*this, [&](SvgXNode& n) {
+        if (auto* p = n.tryPath()) {
+            p->fill.present = true;
+            p->fill.paint.kind = SvgXPaintKind::Color;
+            p->fill.paint.color = color;
+        }
+    });
+    return *this;
+}
+
+SvgXNode& SvgXNode::setFillOpacity(double value) noexcept {
+    const double clamped = std::clamp(value, 0.0, 1.0);
+    visitNodeTree(*this, [&](SvgXNode& n) {
+        if (auto* p = n.tryPath()) {
+            p->fill.opacity = clamped;
+        }
+    });
+    return *this;
+}
+
+SvgXNode& SvgXNode::setStrokeColor(SvgXColor color) noexcept {
+    visitNodeTree(*this, [&](SvgXNode& n) {
+        if (auto* p = n.tryPath()) {
+            p->stroke.present = true;
+            p->stroke.paint.kind = SvgXPaintKind::Color;
+            p->stroke.paint.color = color;
+        }
+    });
+    return *this;
+}
+
+SvgXNode& SvgXNode::setStrokeWidth(double width) noexcept {
+    const double w = std::max(0.0, width);
+    visitNodeTree(*this, [&](SvgXNode& n) {
+        if (auto* p = n.tryPath()) {
+            p->stroke.present = true;
+            p->stroke.width = w;
+        }
+    });
+    return *this;
+}
+
+SvgXNode& SvgXNode::setStrokeOpacity(double value) noexcept {
+    const double clamped = std::clamp(value, 0.0, 1.0);
+    visitNodeTree(*this, [&](SvgXNode& n) {
+        if (auto* p = n.tryPath()) {
+            p->stroke.opacity = clamped;
+        }
+    });
+    return *this;
+}
+
+SvgXNode& SvgXNode::setDashArray(std::vector<double> dashes, double dashOffset) {
+    visitNodeTree(*this, [&](SvgXNode& n) {
+        if (auto* p = n.tryPath()) {
+            p->stroke.present = true;
+            p->stroke.dasharray = dashes;
+            p->stroke.dashOffset = dashOffset;
+        }
+    });
+    return *this;
+}
+
+SvgXNode& SvgXNode::appendChild(SvgXNode child) {
+    if (auto* g = tryGroup()) {
+        g->children.push_back(std::move(child));
+        return g->children.back();
+    }
+    throw std::logic_error("SvgXNode::appendChild: node is not a Group");
+}
+
+bool SvgXNode::removeChildById(std::string_view targetId) noexcept {
+    if (targetId.empty()) return false;
+    if (auto* g = tryGroup()) {
+        auto it = std::remove_if(g->children.begin(), g->children.end(), [&](const SvgXNode& c) {
+            return c.id == targetId;
+        });
+        if (it != g->children.end()) {
+            g->children.erase(it, g->children.end());
+            return true;
+        }
+        for (auto& child : g->children) {
+            if (child.removeChildById(targetId)) return true;
+        }
+    }
+    return false;
+}
+
+SvgXNode& SvgXDocument::requireById(std::string_view id) {
+    if (auto* n = findById(id)) return *n;
+    throw std::out_of_range("SvgXDocument::requireById: node id not found: " + std::string(id));
+}
+
+const SvgXNode& SvgXDocument::requireById(std::string_view id) const {
+    if (const auto* n = findById(id)) return *n;
+    throw std::out_of_range("SvgXDocument::requireById: node id not found: " + std::string(id));
+}
+
+std::vector<std::string> SvgXDocument::allIds() const {
+    std::vector<std::string> ids;
+    root.forEach([&](const SvgXNode& n) {
+        if (!n.id.empty()) ids.push_back(n.id);
+    });
+    return ids;
+}
+
+bool SvgXDocument::setNodeTransform(std::string_view id, const SvgXTransform& t) noexcept {
+    if (auto* n = findById(id)) {
+        n->setTransform(t);
+        return true;
+    }
+    return false;
+}
+
+bool SvgXDocument::translateNode(std::string_view id, double dx, double dy) noexcept {
+    if (auto* n = findById(id)) {
+        n->translate(dx, dy);
+        return true;
+    }
+    return false;
+}
+
+bool SvgXDocument::scaleNode(std::string_view id, double sx, double sy) noexcept {
+    if (auto* n = findById(id)) {
+        n->scale(sx, sy);
+        return true;
+    }
+    return false;
+}
+
+bool SvgXDocument::setNodeOpacity(std::string_view id, double opacity) noexcept {
+    if (auto* n = findById(id)) {
+        n->setOpacity(opacity);
+        return true;
+    }
+    return false;
+}
+
+bool SvgXDocument::setNodeAlpha(std::string_view id, double alpha) noexcept {
+    if (auto* n = findById(id)) {
+        n->setAlpha(alpha);
+        return true;
+    }
+    return false;
+}
+
+bool SvgXDocument::setNodeVisible(std::string_view id, bool visible) noexcept {
+    if (auto* n = findById(id)) {
+        n->setVisible(visible);
+        return true;
+    }
+    return false;
+}
+
+bool SvgXDocument::setNodeTrimPath(std::string_view id, double startT, double stopT, bool inverted) noexcept {
+    if (auto* n = findById(id)) {
+        n->setTrimPath(startT, stopT, inverted);
+        return true;
+    }
+    return false;
+}
+
+bool SvgXDocument::setNodeFillColor(std::string_view id, SvgXColor color) noexcept {
+    if (auto* n = findById(id)) {
+        n->setFillColor(color);
+        return true;
+    }
+    return false;
+}
+
+bool SvgXDocument::setNodeStrokeColor(std::string_view id, SvgXColor color) noexcept {
+    if (auto* n = findById(id)) {
+        n->setStrokeColor(color);
+        return true;
+    }
+    return false;
+}
+
+bool SvgXDocument::setNodeStrokeWidth(std::string_view id, double strokeWidth) noexcept {
+    if (auto* n = findById(id)) {
+        n->setStrokeWidth(strokeWidth);
+        return true;
+    }
+    return false;
+}
+
+bool SvgXDocument::appendToGroup(std::string_view groupId, SvgXNode child) {
+    if (auto* n = findById(groupId); n && n->isGroup()) {
+        n->appendChild(std::move(child));
+        return true;
+    }
+    return false;
+}
+
+std::size_t countSvgXNodes(const SvgXNode& node) noexcept {
+    return node.nodeCount();
+}
+
+SvgXNode* findSvgXNodeById(SvgXNode& node, std::string_view id) noexcept {
+    return node.findById(id);
+}
+
 const SvgXNode* findSvgXNodeById(const SvgXNode& node, std::string_view id) noexcept {
-    return findSvgXNodeById(const_cast<SvgXNode&>(node), id);
+    return node.findById(id);
 }
 
 void setSvgXNodeTransform(SvgXNode& node, const SvgXTransform& transform) noexcept {
-    if (auto* g = node.tryGroup()) {
-        g->transform = transform;
-    } else if (auto* t = node.tryText()) {
-        t->flattened.transform = transform;
-    }
+    node.setTransform(transform);
 }
 
 void setSvgXNodeOpacity(SvgXNode& node, double opacity) noexcept {
-    const double clamped = std::clamp(opacity, 0.0, 1.0);
-    if (auto* g = node.tryGroup()) {
-        g->opacity = clamped;
-    } else if (auto* p = node.tryPath()) {
-        p->fill.opacity = clamped;
-        p->stroke.opacity = clamped;
-    } else if (auto* t = node.tryText()) {
-        t->flattened.opacity = clamped;
-    }
+    node.setOpacity(opacity);
 }
 
 void setSvgXNodeTrimPath(SvgXNode& node, double startT, double stopT, bool inverted) noexcept {
-    const double s = std::clamp(startT, 0.0, 1.0);
-    const double e = std::clamp(stopT, 0.0, 1.0);
-    node.skia.trimPath.enabled = true;
-    node.skia.trimPath.startT = s;
-    node.skia.trimPath.stopT = e;
-    node.skia.trimPath.inverted = inverted;
-    if (auto* g = node.tryGroup()) {
-        for (auto& child : g->children) {
-            setSvgXNodeTrimPath(child, s, e, inverted);
-        }
-    } else if (auto* t = node.tryText()) {
-        for (auto& child : t->flattened.children) {
-            setSvgXNodeTrimPath(child, s, e, inverted);
-        }
-    }
+    node.setTrimPath(startT, stopT, inverted);
 }
 
 namespace {
