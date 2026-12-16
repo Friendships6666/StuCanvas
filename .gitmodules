@@ -1,0 +1,3 @@
+[submodule "third_party/vortex"]
+	path = third_party/vortex
+	url = https://github.com/Friendships6666/vortex.git
