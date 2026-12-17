@@ -36,7 +36,10 @@ SvgXDocument compileTypstDoc(const std::string& typstSrc,
                              double targetW,
                              double targetH,
                              const SvgXRect& targetRect) {
-    SvgXDocument doc = createSVGXFromTypst(typstSrc, targetRect);
+    SvgXDocument doc = createSVGXFromTypst({
+        .typstSourceOrPath = typstSrc,
+        .targetCanvasRect = targetRect,
+    });
     doc.width = targetW;
     doc.height = targetH;
     return doc;

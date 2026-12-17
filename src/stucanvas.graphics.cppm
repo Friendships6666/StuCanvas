@@ -1,5 +1,7 @@
 module;
 
+#include "designated_init_only.h"
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -19,13 +21,13 @@ export import stucanvas.art;
 export namespace stucanvas::graphics {
 
 struct GraphicsHubConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<GraphicsHubConfig> designatedInitOnly{};
     bool enableValidation{true};
     bool enableShaderBinaryCache{true};
     bool enableWindowPresentation{false};
     std::uint32_t vulkanApiVersion{0}; // 0 -> auto up to VK_API_VERSION_1_4
-    std::string cyclesWorkerPath{};
+    std::string vortexOptixIrPath{};
     std::string cacheDirectory{};
-    std::uint32_t cyclesReplyTimeoutMs{120000U}; // 0 = wait without timeout
     std::uint32_t maxFramesInFlight{8}; // TBB bounded producer-consumer pipeline depth
 };
 
@@ -85,6 +87,7 @@ enum class CameraProjection : std::uint8_t {
 };
 
 struct Camera3DConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<Camera3DConfig> designatedInitOnly{};
     CameraProjection projection{CameraProjection::Perspective};
     Vec3d eye{0.0, 0.0, 3.0};
     Vec3d target{0.0, 0.0, 0.0};
@@ -102,6 +105,7 @@ struct Camera3DConfig {
 };
 
 struct Mesh3DInstance {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<Mesh3DInstance> designatedInitOnly{};
     std::vector<double> positions{};
     std::vector<double> normals{};
     std::vector<float> uvs{};
@@ -115,12 +119,14 @@ struct Mesh3DInstance {
 };
 
 struct DirectionalLight3D {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DirectionalLight3D> designatedInitOnly{};
     Vec3d direction{-0.5, -1.0, -0.6};
     std::array<float, 3> color{1.0f, 1.0f, 1.0f};
     float intensity{100000.0f};
 };
 
 struct Scene3DConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<Scene3DConfig> designatedInitOnly{};
     Camera3DConfig camera{};
     std::vector<Mesh3DInstance> meshes{};
     DirectionalLight3D sunLight{};
@@ -137,8 +143,19 @@ enum class RenderPayloadFormat : std::uint8_t {
     Polyline3d = 5
 };
 
+using DrawGeometryVariant = std::variant<
+    std::monostate,
+    stucanvas::geometry::Mesh3d,
+    stucanvas::geometry::Brep3d,
+    stucanvas::geometry::Volume3d,
+    stucanvas::geometry::SvgX2d,
+    stucanvas::geometry::SCanvas,
+    stucanvas::geometry::PointCloud3d,
+    stucanvas::geometry::Polyline3d>;
+
 struct GeometryRenderItem {
-    std::uint32_t geometryNodeId{0};
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<GeometryRenderItem> designatedInitOnly{};
+    DrawGeometryVariant geometry{};
     Mat4dColMajor modelMatrixColMajor{Mat4dColMajor::identity()};
     std::uint32_t overrideMaterialId{0}; // 0 -> use GeometryNode.artMaterialId or ArtStore binding
     RenderPayloadFormat formatHint{RenderPayloadFormat::Auto};
@@ -153,53 +170,28 @@ struct GeometryRenderItem {
 };
 
 enum class Scene3DBackend : std::uint8_t {
-    Cycles = 1
+    Vortex = 1
 };
 
-enum class CyclesPassKind : std::uint8_t {
-    Combined = 0,
-    Normal = 1,
-    Depth = 2,
-    Albedo = 3,
-    Emission = 4,
-    AovColor = 5,
-    AovValue = 6
-};
-
-enum class CyclesCameraType : std::uint8_t {
-    Perspective = 0,
-    Orthographic = 1,
-    PanoramicEquirectangular = 2
-};
-
-struct CyclesRenderConfig {
-    bool transparentFilm{false};
-    float sceneTime{0.0f};
-    float sceneFrame{0.0f};
-    CyclesPassKind passKind{CyclesPassKind::Combined};
-    std::string aovName{};
-    CyclesCameraType cameraType{CyclesCameraType::Perspective};
-    float dofApertureRadius{0.0f};
+struct VortexRenderConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VortexRenderConfig> designatedInitOnly{};
+    float exposureEv{0.0f};
+    bool dofEnabled{false};
     float dofFocusDistance{10.0f};
+    float dofFStop{2.8f};
 };
 
 struct ArtScene3DConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<ArtScene3DConfig> designatedInitOnly{};
     Camera3DConfig camera{};
     std::vector<GeometryRenderItem> items{};
     std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 0.0f};
     std::uint8_t msaaSamples{0};
-    Scene3DBackend backend{Scene3DBackend::Cycles};
+    Scene3DBackend backend{Scene3DBackend::Vortex};
     std::uint32_t rayTraceSamples{32};
     std::uint32_t rayTraceMaxBounces{6};
     bool rayTraceDenoise{true};
-    CyclesPassKind cyclesPass{CyclesPassKind::Combined};
-    std::string cyclesAovName{};
-    bool cyclesTransparentFilm{false};
-    float cyclesSceneTime{0.0f};
-    float cyclesSceneFrame{0.0f};
-    CyclesCameraType cyclesCameraType{CyclesCameraType::Perspective};
-    float cyclesDofApertureRadius{0.0f};
-    float cyclesDofFocusDistance{10.0f};
+    VortexRenderConfig vortexConfig{};
 };
 
 enum class BlendMode : std::uint32_t {
@@ -230,6 +222,7 @@ enum class BlendMaskMode : std::uint32_t {
 };
 
 struct BlendFilterParams {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<BlendFilterParams> designatedInitOnly{};
     float exposure{0.0f};
     float contrast{1.0f};
     float saturation{1.0f};
@@ -249,6 +242,7 @@ struct BlendFilterParams {
 };
 
 struct BlendCustomShader {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<BlendCustomShader> designatedInitOnly{};
     std::string slangSource{};
     std::vector<std::uint8_t> userParams{};
     float timeSeconds{0.0f};
@@ -256,6 +250,7 @@ struct BlendCustomShader {
 };
 
 struct BlendLayer {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<BlendLayer> designatedInitOnly{};
     GpuImageHandle image{};
     float destTopLeftX{0.0f};
     float destTopLeftY{0.0f};
@@ -321,6 +316,7 @@ private:
 };
 
 struct VideoEncodeConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VideoEncodeConfig> designatedInitOnly{};
     std::string outputPath{};
     std::uint32_t width{0};
     std::uint32_t height{0};
@@ -328,6 +324,10 @@ struct VideoEncodeConfig {
     std::uint64_t bitrate{8000000};
     std::uint32_t gopSize{30};
     VideoCodecKind codec{VideoCodecKind::H264};
+    bool enableAudio{false};
+    std::uint32_t audioSampleRate{48000};
+    std::uint32_t audioChannels{2};
+    std::uint64_t audioBitrate{192000};
 };
 
 enum class WindowPresentMode : std::uint8_t {
@@ -344,6 +344,7 @@ struct PresentWindowHandle {
 };
 
 struct PresentWindowConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<PresentWindowConfig> designatedInitOnly{};
     std::string title{"StuCanvas Window"};
     std::uint32_t width{1280};
     std::uint32_t height{720};
@@ -360,9 +361,10 @@ struct WindowEvent {
 };
 
 struct VectorScene3DItem {
-    std::uint32_t geometryNodeId{0};
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorScene3DItem> designatedInitOnly{};
+    DrawGeometryVariant geometry{};
     Mat4dColMajor modelMatrixColMajor{Mat4dColMajor::identity()};
-    std::uint32_t overrideVectorArtId{0}; // 0 -> use GeometryNode::vectorArtId
+    std::uint32_t overrideVectorArtId{0};
 };
 
 enum class VectorLightKind : std::uint8_t {
@@ -371,6 +373,7 @@ enum class VectorLightKind : std::uint8_t {
 };
 
 struct VectorLight {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorLight> designatedInitOnly{};
     VectorLightKind kind{VectorLightKind::Directional};
     Vec3d position{0.0, 4.0, 4.0};
     Vec3d direction{-0.45, -0.80, -0.45};
@@ -380,6 +383,7 @@ struct VectorLight {
 };
 
 struct VectorScene3DConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorScene3DConfig> designatedInitOnly{};
     Mat4dColMajor viewProjectionMatrixColMajor{Mat4dColMajor::identity()};
     Vec3d cameraPosition{0.0, 2.0, 5.0};
     Vec3d lightDirection{-0.45, -0.80, -0.45};
@@ -401,6 +405,7 @@ enum class CompositeOpKind : std::uint8_t {
 };
 
 struct CompositeNode {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<CompositeNode> designatedInitOnly{};
     std::uint32_t nodeId{0};
     CompositeOpKind kind{CompositeOpKind::LeafImage};
     GpuImageHandle leafImage{};
@@ -411,7 +416,6 @@ struct CompositeNode {
     std::uint32_t outputWidth{0};
     std::uint32_t outputHeight{0};
     stucanvas::svgx::SvgXDocument svgDoc{};
-    const stucanvas::geometry::GeometryGraph* geometry{nullptr};
     const stucanvas::art::ArtStore* art{nullptr};
     ArtScene3DConfig scene3dConfig{};
     VideoEncoderHandle videoEncoder{};
@@ -420,7 +424,8 @@ struct CompositeNode {
 };
 
 struct DrawItem {
-    std::uint32_t nodeId{0};
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DrawItem> designatedInitOnly{};
+    DrawGeometryVariant geometry{};
     Mat4dColMajor modelMatrixColMajor{Mat4dColMajor::identity()};
     Mat4dColMajor perspectiveMatrixColMajor{Mat4dColMajor::identity()};
     std::uint8_t msaaSamples{1};
@@ -437,9 +442,10 @@ struct DrawItem {
 };
 
 struct DrawRequest {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DrawRequest> designatedInitOnly{};
     std::uint32_t width{1280};
     std::uint32_t height{720};
-    const stucanvas::geometry::GeoArtDag* dag{nullptr};
+    const stucanvas::art::ArtStore* art{nullptr};
     std::vector<DrawItem> items{};
 
     Camera3DConfig camera{};
@@ -454,12 +460,7 @@ struct DrawRequest {
     std::uint32_t rayTraceSamples{64};
     std::uint32_t rayTraceMaxBounces{6};
     bool rayTraceDenoise{true};
-    CyclesPassKind cyclesPass{CyclesPassKind::Combined};
-    std::string cyclesAovName{};
-    bool cyclesTransparentFilm{false};
-    float cyclesSceneTime{0.0f};
-    float cyclesSceneFrame{0.0f};
-    std::optional<CyclesRenderConfig> cyclesConfig{};
+    std::optional<VortexRenderConfig> vortexConfig{};
 
     // Optional ImGui UI overlay rendered inside cmdDraw (blended on top if items is non-empty).
     PresentWindowHandle imguiWindow{};
@@ -503,6 +504,21 @@ public:
                                 std::uint32_t height,
                                 const std::uint8_t* rgbaPixels,
                                 std::string_view filePath);
+
+    using AudioFrameHook = std::function<void(std::uint32_t videoSessionId,
+                                              std::uint32_t videoFps,
+                                              std::int64_t videoPts,
+                                              PresentWindowHandle presentWindow)>;
+    void setAudioFrameHook(AudioFrameHook hook);
+    void submitVideoEncoderAudioSamples(std::uint32_t videoSessionId,
+                                        const float* interleavedSamples,
+                                        std::size_t frameCount,
+                                        std::uint32_t sampleRate,
+                                        std::uint32_t channels);
+    void pushSdlAudioSamples(const float* interleavedSamples,
+                             std::size_t frameCount,
+                             std::uint32_t sampleRate,
+                             std::uint32_t channels);
 
 private:
     struct Impl;
@@ -554,31 +570,18 @@ private:
     [[nodiscard]] GpuImageHandle renderGeometryScene3D(
         std::uint32_t width,
         std::uint32_t height,
-        const stucanvas::geometry::GeometryGraph& geometry,
-        const stucanvas::art::ArtStore& art,
+        const stucanvas::art::ArtStore* art,
         const ArtScene3DConfig& config);
     [[nodiscard]] GpuImageHandle drawScene3D(
         std::uint32_t width,
         std::uint32_t height,
-        const stucanvas::geometry::GeometryGraph& geometry,
-        const stucanvas::art::ArtStore& art,
+        const stucanvas::art::ArtStore* art,
         const ArtScene3DConfig& config);
     [[nodiscard]] GpuImageHandle drawVector3D(
         std::uint32_t width,
         std::uint32_t height,
-        const stucanvas::geometry::GeometryGraph& geometry,
-        const stucanvas::art::ArtStore& art,
+        const stucanvas::art::ArtStore* art,
         const VectorScene3DConfig& config);
-    [[nodiscard]] GpuImageHandle drawVector3D(
-        std::uint32_t width,
-        std::uint32_t height,
-        const stucanvas::geometry::GeometryGraph& geometry,
-        const stucanvas::art::ArtStore& art,
-        std::uint32_t geometryNodeId,
-        const Mat4dColMajor& viewProjectionMatrixColMajor,
-        const Mat4dColMajor& modelMatrixColMajor = Mat4dColMajor::identity(),
-        std::uint32_t overrideVectorArtId = 0,
-        std::array<float, 4> clearColor = {0.03f, 0.05f, 0.10f, 1.0f});
 
     std::shared_ptr<Impl> impl_{};
 };

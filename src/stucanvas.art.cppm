@@ -1,6 +1,6 @@
 module;
 
-#include "cycles_graph_data.h"
+#include "designated_init_only.h"
 
 #include <array>
 #include <cstddef>
@@ -57,6 +57,7 @@ enum class PointShape : std::uint8_t {
 };
 
 struct PointStyle {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<PointStyle> designatedInitOnly{};
     PointShape shape{PointShape::Sphere};
     double radius{0.06};
     std::array<float, 4> color{1.0f, 0.35f, 0.2f, 1.0f};
@@ -73,6 +74,7 @@ enum class CurvePattern : std::uint8_t {
 };
 
 struct CurveStyle {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<CurveStyle> designatedInitOnly{};
     CurvePattern pattern{CurvePattern::Solid};
     double thickness{0.02};
     double infiniteExtent{12.0};
@@ -84,6 +86,7 @@ struct CurveStyle {
 };
 
 struct PlaneStyle {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<PlaneStyle> designatedInitOnly{};
     double halfExtent{6.0};
     bool gridOverlay{true};
     std::array<float, 4> tintColor{0.25f, 0.65f, 0.95f, 0.45f};
@@ -91,6 +94,7 @@ struct PlaneStyle {
 };
 
 struct TextureAsset {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<TextureAsset> designatedInitOnly{};
     std::uint32_t id{0};
     std::uint32_t width{0};
     std::uint32_t height{0};
@@ -104,201 +108,176 @@ struct TextureAsset {
     std::uint64_t contentHash{0};
 };
 
-struct MaterialNode {
+struct OpenPbrMaterialNode {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<OpenPbrMaterialNode> designatedInitOnly{};
     std::uint32_t id{0};
-    std::array<float, 4> baseColor{0.8f, 0.8f, 0.85f, 1.0f};
-    float metallic{0.0f};
-    float roughness{0.45f};
-    float reflectance{0.5f};
-    float ambientOcclusion{1.0f};
-    std::array<float, 3> emissive{0.0f, 0.0f, 0.0f};
-    float emissiveIntensity{0.0f};
-    float normalScale{1.0f};
 
-    // Advanced Blender Principled BSDF lobes
-    float clearCoat{0.0f};
-    float clearCoatRoughness{0.05f};
-    std::array<float, 3> sheenColor{0.0f, 0.0f, 0.0f};
-    float sheenRoughness{0.4f};
+    // Base layer
+    std::array<float, 4> baseColor{0.8f, 0.8f, 0.85f, 1.0f};
+    float baseWeight{1.0f};
+    float diffuseRoughness{0.0f};
+    float metallic{0.0f};
+
+    // Specular
+    float specularWeight{1.0f};
+    std::array<float, 3> specularColor{1.0f, 1.0f, 1.0f};
+    float roughness{0.3f};
     float anisotropy{0.0f};
-    std::array<float, 3> anisotropyDirection{1.0f, 0.0f, 0.0f};
+    float anisotropyRotation{0.0f};
     float ior{1.5f};
 
-    // UV Mapping node parameters
-    TextureMappingMode mappingMode{TextureMappingMode::TriplanarSmart};
-    float triplanarSharpness{6.0f};
-    float uvScaleX{1.0f};
-    float uvScaleY{1.0f};
-    float uvOffsetX{0.0f};
-    float uvOffsetY{0.0f};
-    float uvRotationRad{0.0f};
-    bool doubleSided{true};
+    // Coat
+    float coatWeight{0.0f};
+    std::array<float, 3> coatColor{1.0f, 1.0f, 1.0f};
+    float coatRoughness{0.0f};
+    float coatIor{1.5f};
+    float coatDarkening{1.0f};
 
-    // Texture bindings (0 = unbound)
-    std::uint32_t baseColorMapId{0};
-    std::uint32_t normalMapId{0};
-    std::uint32_t metallicRoughnessMapId{0}; // G=Roughness, B=Metallic
-    std::uint32_t aoMapId{0};
-    std::uint32_t emissiveMapId{0};
+    // Fuzz
+    float fuzzWeight{0.0f};
+    std::array<float, 3> fuzzColor{1.0f, 1.0f, 1.0f};
+    float fuzzRoughness{0.5f};
 
-    // Dedicated styles for non-mesh GeoGebra-style geometric entities
-    PointStyle pointStyle{};
-    CurveStyle curveStyle{};
-    PlaneStyle planeStyle{};
-    bool operator==(const MaterialNode&) const = default;
-};
-
-using CyclesShaderValue = cycles_graph::Value;
-using CyclesShaderInput = cycles_graph::Input;
-using CyclesShaderNode = cycles_graph::Node;
-using CyclesShaderLink = cycles_graph::Link;
-using CyclesShaderGraph = cycles_graph::Graph;
-
-enum class CyclesDisplacementMethod : std::uint8_t {
-    Bump = 0,
-    True = 1,
-    Both = 2
-};
-
-struct CyclesMaterialNode {
-    std::uint32_t id{0};
-    CyclesShaderGraph graph{};
-    CyclesDisplacementMethod displacementMethod{CyclesDisplacementMethod::Bump};
-    std::int32_t materialPassId{0};
-    bool operator==(const CyclesMaterialNode&) const = default;
-};
-
-struct CyclesPrincipledDesc {
-    std::array<float, 4> baseColor{0.8f, 0.8f, 0.85f, 1.0f};
-    float metallic{0.0f};
-    float roughness{0.45f};
-    float reflectance{0.5f};
-    float ambientOcclusion{1.0f};
-    std::array<float, 3> emissive{0.0f, 0.0f, 0.0f};
-    float emissiveIntensity{0.0f};
-    float normalScale{1.0f};
-
-    float clearCoat{0.0f};
-    float clearCoatRoughness{0.05f};
-    std::array<float, 3> sheenColor{0.0f, 0.0f, 0.0f};
-    float sheenRoughness{0.4f};
-    float anisotropy{0.0f};
-    std::array<float, 3> anisotropyDirection{1.0f, 0.0f, 0.0f};
-    float ior{1.5f};
-
-    TextureMappingMode mappingMode{TextureMappingMode::TriplanarSmart};
-    float triplanarSharpness{6.0f};
-    float uvScaleX{1.0f};
-    float uvScaleY{1.0f};
-    float uvOffsetX{0.0f};
-    float uvOffsetY{0.0f};
-    float uvRotationRad{0.0f};
-    bool doubleSided{true};
-
-    std::uint32_t baseColorMapId{0};
-    std::uint32_t normalMapId{0};
-    std::uint32_t metallicRoughnessMapId{0};
-    std::uint32_t aoMapId{0};
-    std::uint32_t emissiveMapId{0};
-
-    PointStyle pointStyle{};
-    CurveStyle curveStyle{};
-    PlaneStyle planeStyle{};
-
-    // Cycles-specific extensions
-    float transmissionWeight{0.0f};
-    float shadowTerminatorShadingOffset{0.05f};
-    float shadowTerminatorGeometryOffset{0.0f};
+    // Subsurface
     float subsurfaceWeight{0.0f};
-    float subsurfaceScale{0.05f};
-    std::array<float, 3> subsurfaceRadius{1.0f, 0.2f, 0.1f};
-    float thinFilmThicknessNm{0.0f};
-    float thinFilmIor{1.33f};
+    std::array<float, 3> subsurfaceColor{0.8f, 0.8f, 0.8f};
+    float subsurfaceRadius{1.0f};
+    std::array<float, 3> subsurfaceRadiusScale{1.0f, 0.5f, 0.25f};
+    float subsurfaceAnisotropy{0.0f};
+
+    // Transmission / Volume
+    float transmissionWeight{0.0f};
+    std::array<float, 3> transmissionColor{1.0f, 1.0f, 1.0f};
+    float transmissionDepth{0.0f};
+    std::array<float, 3> transmissionScatter{0.0f, 0.0f, 0.0f};
+    float transmissionAnisotropy{0.0f};
     float dispersionScale{0.0f};
     float dispersionAbbeNumber{20.0f};
-    float coatIor{1.5f};
-    std::array<float, 3> coatTint{1.0f, 1.0f, 1.0f};
-    float specularLevel{0.5f};
-    std::array<float, 3> specularTint{1.0f, 1.0f, 1.0f};
-    float alpha{1.0f};
-    float anisotropicRotation{0.0f};
-    float sheenWeight{0.0f};
-    std::uint32_t bumpMapId{0};
-    float bumpStrength{0.35f};
-    float bumpDistance{0.02f};
-    float diffuseRoughness{0.0f};
-    float subsurfaceIor{1.4f};
-    float subsurfaceAnisotropy{0.0f};
-    bool thinWall{false};
-    bool normalMapDirectX{false};
+
+    // Thin-film
+    float thinFilmWeight{0.0f};
+    float thinFilmThicknessNm{0.0f};
+    float thinFilmIor{1.4f};
+
+    // Emission
+    float emissionLuminance{0.0f};
+    std::array<float, 3> emissionColor{1.0f, 1.0f, 1.0f};
+
+    // Surface & glTF 2.0 controls
+    float opacity{1.0f};
+    bool thinWalled{false};
+    bool doubleSided{true};
+    bool unlit{false};
+    float diffuseTransmissionWeight{0.0f};
+    std::array<float, 3> diffuseTransmissionColor{1.0f, 1.0f, 1.0f};
+
+    // Textures (0 = none)
+    std::uint32_t baseColorMapId{0};
+    std::uint32_t roughnessMapId{0};
+    std::uint32_t metallicMapId{0};
+    std::uint32_t normalMapId{0};
     std::uint32_t coatNormalMapId{0};
-    std::uint32_t alphaMapId{0};
-    [[nodiscard]] static CyclesPrincipledDesc fromMaterialNode(const MaterialNode& m) noexcept {
-        CyclesPrincipledDesc out{};
-        out.baseColor = m.baseColor;
-        out.metallic = m.metallic;
-        out.roughness = m.roughness;
-        out.reflectance = m.reflectance;
-        out.ambientOcclusion = m.ambientOcclusion;
-        out.emissive = m.emissive;
-        out.emissiveIntensity = m.emissiveIntensity;
-        out.normalScale = m.normalScale;
-        out.clearCoat = m.clearCoat;
-        out.clearCoatRoughness = m.clearCoatRoughness;
-        out.sheenColor = m.sheenColor;
-        out.sheenRoughness = m.sheenRoughness;
-        out.anisotropy = m.anisotropy;
-        out.anisotropyDirection = m.anisotropyDirection;
-        out.ior = m.ior;
-        out.mappingMode = m.mappingMode;
-        out.triplanarSharpness = m.triplanarSharpness;
-        out.uvScaleX = m.uvScaleX;
-        out.uvScaleY = m.uvScaleY;
-        out.uvOffsetX = m.uvOffsetX;
-        out.uvOffsetY = m.uvOffsetY;
-        out.uvRotationRad = m.uvRotationRad;
-        out.doubleSided = m.doubleSided;
-        out.baseColorMapId = m.baseColorMapId;
-        out.normalMapId = m.normalMapId;
-        out.metallicRoughnessMapId = m.metallicRoughnessMapId;
-        out.aoMapId = m.aoMapId;
-        out.emissiveMapId = m.emissiveMapId;
-        out.pointStyle = m.pointStyle;
-        out.curveStyle = m.curveStyle;
-        out.planeStyle = m.planeStyle;
-        return out;
-    }
+    std::uint32_t occlusionMapId{0};
+    std::uint32_t emissiveMapId{0};
+    std::uint32_t transmissionMapId{0};
+    float normalScale{1.0f};
+    float uvScaleX{1.0f};
+    float uvScaleY{1.0f};
+    float uvOffsetX{0.0f};
+    float uvOffsetY{0.0f};
+    float uvRotationRad{0.0f};
+
+    bool operator==(const OpenPbrMaterialNode&) const = default;
+};
+
+struct AnimeMaterialNode {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<AnimeMaterialNode> designatedInitOnly{};
+    std::uint32_t id{0};
+    std::array<float, 3> baseColor{1.0f, 1.0f, 1.0f};
+    std::array<float, 3> shadowColor{0.42f, 0.38f, 0.52f};
+    std::array<float, 3> deepShadowColor{0.22f, 0.19f, 0.30f};
+    float threshold{0.5f};
+    float opacity{1.0f};
+    float shadowSoftness{0.04f};
+    float deepShadowThreshold{0.22f};
+
+    std::array<float, 3> sssColor{1.0f, 0.35f, 0.22f};
+    float sssWidth{0.12f};
+    float sssIntensity{0.35f};
+
+    float metalness{0.0f};
+    float roughness{0.35f};
+    std::array<float, 3> specularColor{1.0f, 1.0f, 1.0f};
+    float specularIntensity{0.45f};
+    float specularSize{0.18f};
+    float specularSoftness{0.05f};
+    bool enableHairAngelRing{false};
+    float hairRingShift{0.15f};
+    float hairRingWidth{0.18f};
+
+    std::array<float, 3> rimColor{0.75f, 0.88f, 1.0f};
+    float rimIntensity{0.65f};
+    float rimPower{3.5f};
+    float rimThreshold{0.45f};
+    float rimSoftness{0.08f};
+    float rimLightMask{0.6f};
+    std::array<float, 3> outlineColor{0.08f, 0.06f, 0.10f};
+    float outlineWidth{0.18f};
+
+    std::array<float, 3> emissionColor{0.0f, 0.0f, 0.0f};
+    float emissionIntensity{0.0f};
+    float giReceiveStrength{0.35f};
+    bool doubleSided{false};
+    std::uint32_t baseColorMapId{0};
+    std::uint32_t normalMapId{0};
+    bool operator==(const AnimeMaterialNode&) const = default;
 };
 
 enum class LightKind : std::uint8_t {
     Directional = 0,
     Point = 1,
-    Spot = 2
+    Spot = 2,
+    Area = 3
 };
 
 struct LightNode {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<LightNode> designatedInitOnly{};
     std::uint32_t id{0};
     LightKind kind{LightKind::Directional};
     std::array<double, 3> position{0.0, 5.0, 5.0};
     std::array<double, 3> direction{-0.5, -1.0, -0.6};
     std::array<float, 3> color{1.0f, 1.0f, 1.0f};
-    double intensity{100000.0};
+    double intensity{1.0};
     double falloff{10.0};
+    float radius{0.0f};
     float spotInnerConeRad{0.35f};
     float spotOuterConeRad{0.65f};
-    bool castShadows{false};
-    bool studioSpace{false}; // true: coordinates/falloff/intensity already in normalized [-1,1] studio space
+    std::array<float, 2> areaSizeXY{1.0f, 1.0f};
+    bool castShadows{true};
+    bool studioSpace{false};
+};
+
+enum class EnvironmentKind : std::uint8_t {
+    ConstantColor = 0,
+    HdriMap = 1,
+    PhysicalSky = 2,
+    Procedural = 3
 };
 
 struct EnvironmentNode {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<EnvironmentNode> designatedInitOnly{};
+    EnvironmentKind kind{EnvironmentKind::ConstantColor};
     std::array<float, 3> skyColor{0.25f, 0.36f, 0.55f};
-    float skyAlpha{0.0f};
+    float skyAlpha{1.0f};
     std::array<float, 3> horizonColor{0.25f, 0.28f, 0.34f};
     std::array<float, 3> groundColor{0.12f, 0.11f, 0.10f};
     std::array<float, 3> ambientColor{0.35f, 0.35f, 0.38f};
-    float iblIntensity{30000.0f};
+    float iblIntensity{1.0f};
     float iblRotationRad{0.0f};
-    CyclesShaderGraph worldGraph{};
+    std::uint32_t hdriTextureId{0};
+    float sunElevationDeg{30.0f};
+    float sunAzimuthDeg{0.0f};
+    float sunIntensity{1.0f};
 };
 
 enum class VectorColorMode : std::uint8_t {
@@ -330,6 +309,7 @@ enum class VectorShadingMode : std::uint8_t {
 };
 
 struct VectorArtNode {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorArtNode> designatedInitOnly{};
     std::array<float, 4> primaryColor{0.25f, 0.85f, 1.0f, 1.0f};
     std::array<float, 4> secondaryColor{0.95f, 0.45f, 0.90f, 1.0f};
     std::array<float, 4> accentColor{1.0f, 1.0f, 1.0f, 1.0f};
@@ -365,6 +345,7 @@ struct VectorArtNode {
 };
 
 struct CustomShaderArtNode {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<CustomShaderArtNode> designatedInitOnly{};
     std::string slangSource{};
     bool fullModule{false}; // false -> auto-wraps float4 shadeCustom(CustomFragIn input)
     std::array<float, 8> params{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -376,46 +357,163 @@ struct CustomShaderArtNode {
     bool alphaBlend{true};
 };
 
-enum class CyclesVolumeMode : std::uint8_t { ArtisticPreset, NativePrincipled };
-enum class CyclesVolumeDensitySource : std::uint8_t { Grid, Uniform };
-enum class CyclesVolumeTemperatureSource : std::uint8_t { ConstantKelvin, GridKelvin, GridTimesScaleKelvin };
-enum class CyclesVolumeEmissionSource : std::uint8_t { Uniform, DensityGrid, FlameGrid };
-enum class CyclesVolumeSampling : std::uint8_t { MultipleImportance, Distance, Equiangular };
-enum class CyclesVolumeInterpolation : std::uint8_t { Cubic, Linear };
+enum class VolumeKind : std::uint8_t { Homogeneous = 0, Heterogeneous = 1 };
 
 struct VolumeMaterialNode {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VolumeMaterialNode> designatedInitOnly{};
     std::uint32_t id{0};
+    VolumeKind kind{VolumeKind::Heterogeneous};
     std::array<float, 4> scatteringColor{0.85f, 0.87f, 0.92f, 1.0f};
     std::array<float, 3> absorptionColor{0.15f, 0.15f, 0.18f};
     float densityScale{1.5f};
     float anisotropy{0.25f};
     float emissionStrength{0.0f};
     std::array<float, 3> emissionColor{1.0f, 0.55f, 0.12f};
+    bool useBlackbodyTemperature{false};
     float blackbodyIntensity{1.0f};
-    std::array<float, 3> blackbodyTint{1.0f, 0.90f, 0.78f};
-    float temperatureScaleKelvin{1400.0f};
-    float stepSize{0.05f}; // Legacy artistic step size.
-    CyclesVolumeMode mode{CyclesVolumeMode::ArtisticPreset};
-    CyclesVolumeDensitySource densitySource{CyclesVolumeDensitySource::Grid};
-    // A missing temperature grid falls back to temperatureKelvin.
-    CyclesVolumeTemperatureSource temperatureSource{CyclesVolumeTemperatureSource::ConstantKelvin};
-    CyclesVolumeEmissionSource emissionSource{CyclesVolumeEmissionSource::Uniform};
-    CyclesVolumeSampling sampling{CyclesVolumeSampling::MultipleImportance};
-    CyclesVolumeInterpolation interpolation{CyclesVolumeInterpolation::Cubic};
-    bool objectSpace{true};
-    float temperatureKelvin{1000.0f};
-    float stepSizeMeters{0.0f}; // Native mode: zero lets Cycles use the voxel size.
-    float stepRate{1.0f};
+    float temperatureScaleKelvin{2800.0f};
+    float temperatureOffsetKelvin{800.0f};
+    float noiseStrength{0.0f};
+    float noiseScale{2.0f};
+    std::uint32_t noiseOctaves{3};
+    float heightFalloff{0.0f};
+    float baseHeight{0.0f};
+    float multiScatterBoost{0.25f};
     bool operator==(const VolumeMaterialNode&) const = default;
 };
 
-using ArtPayload = std::variant<CyclesMaterialNode, VolumeMaterialNode, VectorArtNode, CustomShaderArtNode>;
+using ArtPayload = std::variant<OpenPbrMaterialNode, AnimeMaterialNode, VolumeMaterialNode, VectorArtNode, CustomShaderArtNode>;
 
-struct ArtMemoryStats {
-    std::size_t totalSlots{0};
-    std::size_t uniquePayloads{0};
-    std::size_t mergedHits{0};
-    std::size_t cowForks{0};
+struct TextureRgba8Desc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<TextureRgba8Desc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::vector<std::uint8_t> rgba{};
+    bool srgb{true};
+    TextureWrap wrapU{TextureWrap::Repeat};
+    TextureWrap wrapV{TextureWrap::Repeat};
+    TextureFilter minFilter{TextureFilter::Linear};
+    TextureFilter magFilter{TextureFilter::Linear};
+};
+
+struct TextureFloat32Desc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<TextureFloat32Desc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::vector<float> rgbaFloat{};
+    TextureWrap wrapU{TextureWrap::Repeat};
+    TextureWrap wrapV{TextureWrap::Repeat};
+    TextureFilter minFilter{TextureFilter::Linear};
+    TextureFilter magFilter{TextureFilter::Linear};
+};
+
+struct CheckerTextureDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<CheckerTextureDesc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::array<std::uint8_t, 4> colorA{};
+    std::array<std::uint8_t, 4> colorB{};
+    std::uint32_t cellsX{8};
+    std::uint32_t cellsY{8};
+    TextureWrap wrapU{TextureWrap::Repeat};
+    TextureWrap wrapV{TextureWrap::Repeat};
+};
+
+struct GridTextureDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<GridTextureDesc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::array<std::uint8_t, 4> bgColor{};
+    std::array<std::uint8_t, 4> lineColor{};
+    std::uint32_t cellsX{8};
+    std::uint32_t cellsY{8};
+    std::uint32_t lineWidthPx{2};
+    TextureWrap wrapU{TextureWrap::Repeat};
+    TextureWrap wrapV{TextureWrap::Repeat};
+};
+
+struct BrushedMetalTextureDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<BrushedMetalTextureDesc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::array<std::uint8_t, 4> baseColor{};
+    float streakStrength{0.22f};
+    TextureWrap wrapU{TextureWrap::Repeat};
+    TextureWrap wrapV{TextureWrap::Repeat};
+};
+
+struct GradientTextureDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<GradientTextureDesc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::array<std::uint8_t, 4> colorA{};
+    std::array<std::uint8_t, 4> colorB{};
+    bool radial{false};
+    TextureWrap wrapU{TextureWrap::ClampToEdge};
+    TextureWrap wrapV{TextureWrap::ClampToEdge};
+};
+
+struct ProceduralNormalMapDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<ProceduralNormalMapDesc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    NormalPatternKind pattern{};
+    float amplitude{0.28f};
+    float frequency{6.0f};
+    TextureWrap wrapU{TextureWrap::Repeat};
+    TextureWrap wrapV{TextureWrap::Repeat};
+};
+
+struct NoiseTextureDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<NoiseTextureDesc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::array<std::uint8_t, 4> colorA{};
+    std::array<std::uint8_t, 4> colorB{};
+    float scale{6.0f};
+    std::uint32_t octaves{4};
+    std::uint32_t seed{42};
+    TextureWrap wrapU{TextureWrap::Repeat};
+    TextureWrap wrapV{TextureWrap::Repeat};
+};
+
+struct VoronoiTextureDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VoronoiTextureDesc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::array<std::uint8_t, 4> colorA{};
+    std::array<std::uint8_t, 4> colorB{};
+    float scale{6.0f};
+    float randomness{1.0f};
+    std::uint32_t seed{42};
+    TextureWrap wrapU{TextureWrap::Repeat};
+    TextureWrap wrapV{TextureWrap::Repeat};
+};
+
+struct WaveTextureDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<WaveTextureDesc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::array<std::uint8_t, 4> colorA{};
+    std::array<std::uint8_t, 4> colorB{};
+    float scale{6.0f};
+    float distortion{2.0f};
+    bool rings{false};
+    TextureWrap wrapU{TextureWrap::Repeat};
+    TextureWrap wrapV{TextureWrap::Repeat};
+};
+
+struct BrickTextureDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<BrickTextureDesc> designatedInitOnly{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::array<std::uint8_t, 4> brickColor{};
+    std::array<std::uint8_t, 4> mortarColor{};
+    std::uint32_t rows{6};
+    std::uint32_t cols{4};
+    float mortarThickness{0.06f};
+    TextureWrap wrapU{TextureWrap::Repeat};
+    TextureWrap wrapV{TextureWrap::Repeat};
 };
 
 class ArtStore {
@@ -427,99 +525,22 @@ public:
     ArtStore(ArtStore&&) noexcept;
     ArtStore& operator=(ArtStore&&) noexcept;
 
-    [[nodiscard]] std::uint32_t addTextureRgba8(std::uint32_t width,
-                                                std::uint32_t height,
-                                                std::vector<std::uint8_t> rgba,
-                                                bool srgb = true,
-                                                TextureWrap wrapU = TextureWrap::Repeat,
-                                                TextureWrap wrapV = TextureWrap::Repeat,
-                                                TextureFilter minFilter = TextureFilter::Linear,
-                                                TextureFilter magFilter = TextureFilter::Linear);
-    [[nodiscard]] std::uint32_t addTextureFloat32(std::uint32_t width,
-                                                  std::uint32_t height,
-                                                  std::vector<float> rgbaFloat,
-                                                  TextureWrap wrapU = TextureWrap::Repeat,
-                                                  TextureWrap wrapV = TextureWrap::Repeat,
-                                                  TextureFilter minFilter = TextureFilter::Linear,
-                                                  TextureFilter magFilter = TextureFilter::Linear);
+    [[nodiscard]] std::uint32_t addTextureRgba8(TextureRgba8Desc desc);
+    [[nodiscard]] std::uint32_t addTextureFloat32(TextureFloat32Desc desc);
 
     // Procedural texture generators
-    [[nodiscard]] std::uint32_t addCheckerTexture(std::uint32_t width,
-                                                  std::uint32_t height,
-                                                  std::array<std::uint8_t, 4> colorA,
-                                                  std::array<std::uint8_t, 4> colorB,
-                                                  std::uint32_t cellsX = 8,
-                                                  std::uint32_t cellsY = 8,
-                                                  TextureWrap wrapU = TextureWrap::Repeat,
-                                                  TextureWrap wrapV = TextureWrap::Repeat);
-    [[nodiscard]] std::uint32_t addGridTexture(std::uint32_t width,
-                                               std::uint32_t height,
-                                               std::array<std::uint8_t, 4> bgColor,
-                                               std::array<std::uint8_t, 4> lineColor,
-                                               std::uint32_t cellsX = 8,
-                                               std::uint32_t cellsY = 8,
-                                               std::uint32_t lineWidthPx = 2,
-                                               TextureWrap wrapU = TextureWrap::Repeat,
-                                               TextureWrap wrapV = TextureWrap::Repeat);
-    [[nodiscard]] std::uint32_t addBrushedMetalTexture(std::uint32_t width,
-                                                       std::uint32_t height,
-                                                       std::array<std::uint8_t, 4> baseColor,
-                                                       float streakStrength = 0.22f,
-                                                       TextureWrap wrapU = TextureWrap::Repeat,
-                                                       TextureWrap wrapV = TextureWrap::Repeat);
-    [[nodiscard]] std::uint32_t addGradientTexture(std::uint32_t width,
-                                                   std::uint32_t height,
-                                                   std::array<std::uint8_t, 4> colorA,
-                                                   std::array<std::uint8_t, 4> colorB,
-                                                   bool radial = false,
-                                                   TextureWrap wrapU = TextureWrap::ClampToEdge,
-                                                   TextureWrap wrapV = TextureWrap::ClampToEdge);
-    [[nodiscard]] std::uint32_t addProceduralNormalMap(std::uint32_t width,
-                                                       std::uint32_t height,
-                                                       NormalPatternKind pattern,
-                                                       float amplitude = 0.28f,
-                                                       float frequency = 6.0f,
-                                                       TextureWrap wrapU = TextureWrap::Repeat,
-                                                       TextureWrap wrapV = TextureWrap::Repeat);
-    [[nodiscard]] std::uint32_t addNoiseTexture(std::uint32_t width,
-                                                std::uint32_t height,
-                                                std::array<std::uint8_t, 4> colorA,
-                                                std::array<std::uint8_t, 4> colorB,
-                                                float scale = 6.0f,
-                                                std::uint32_t octaves = 4,
-                                                std::uint32_t seed = 42,
-                                                TextureWrap wrapU = TextureWrap::Repeat,
-                                                TextureWrap wrapV = TextureWrap::Repeat);
-    [[nodiscard]] std::uint32_t addVoronoiTexture(std::uint32_t width,
-                                                  std::uint32_t height,
-                                                  std::array<std::uint8_t, 4> colorA,
-                                                  std::array<std::uint8_t, 4> colorB,
-                                                  float scale = 6.0f,
-                                                  float randomness = 1.0f,
-                                                  std::uint32_t seed = 42,
-                                                  TextureWrap wrapU = TextureWrap::Repeat,
-                                                  TextureWrap wrapV = TextureWrap::Repeat);
-    [[nodiscard]] std::uint32_t addWaveTexture(std::uint32_t width,
-                                               std::uint32_t height,
-                                               std::array<std::uint8_t, 4> colorA,
-                                               std::array<std::uint8_t, 4> colorB,
-                                               float scale = 6.0f,
-                                               float distortion = 2.0f,
-                                               bool rings = false,
-                                               TextureWrap wrapU = TextureWrap::Repeat,
-                                               TextureWrap wrapV = TextureWrap::Repeat);
-    [[nodiscard]] std::uint32_t addBrickTexture(std::uint32_t width,
-                                                std::uint32_t height,
-                                                std::array<std::uint8_t, 4> brickColor,
-                                                std::array<std::uint8_t, 4> mortarColor,
-                                                std::uint32_t rows = 6,
-                                                std::uint32_t cols = 4,
-                                                float mortarThickness = 0.06f,
-                                                TextureWrap wrapU = TextureWrap::Repeat,
-                                                TextureWrap wrapV = TextureWrap::Repeat);
+    [[nodiscard]] std::uint32_t addCheckerTexture(CheckerTextureDesc desc);
+    [[nodiscard]] std::uint32_t addGridTexture(GridTextureDesc desc);
+    [[nodiscard]] std::uint32_t addBrushedMetalTexture(BrushedMetalTextureDesc desc);
+    [[nodiscard]] std::uint32_t addGradientTexture(GradientTextureDesc desc);
+    [[nodiscard]] std::uint32_t addProceduralNormalMap(ProceduralNormalMapDesc desc);
+    [[nodiscard]] std::uint32_t addNoiseTexture(NoiseTextureDesc desc);
+    [[nodiscard]] std::uint32_t addVoronoiTexture(VoronoiTextureDesc desc);
+    [[nodiscard]] std::uint32_t addWaveTexture(WaveTextureDesc desc);
+    [[nodiscard]] std::uint32_t addBrickTexture(BrickTextureDesc desc);
 
-    [[nodiscard]] std::uint32_t addMaterial(MaterialNode material);
-    [[nodiscard]] std::uint32_t addCyclesMaterial(CyclesMaterialNode material);
+    [[nodiscard]] std::uint32_t addOpenPbrMaterial(OpenPbrMaterialNode material);
+    [[nodiscard]] std::uint32_t addAnimeMaterial(AnimeMaterialNode material);
     [[nodiscard]] std::uint32_t addVolumeMaterial(VolumeMaterialNode material);
     [[nodiscard]] std::uint32_t addVectorArt(VectorArtNode vectorArt);
     [[nodiscard]] std::uint32_t addCustomShaderArt(CustomShaderArtNode customArt);
@@ -532,8 +553,8 @@ public:
     [[nodiscard]] std::uint32_t boundMaterialForGeometry(std::uint32_t geometryNodeId) const noexcept;
 
     [[nodiscard]] const TextureAsset* findTexture(std::uint32_t id) const noexcept;
-    [[nodiscard]] const MaterialNode* findMaterial(std::uint32_t id) const noexcept;
-    [[nodiscard]] const CyclesMaterialNode* findCyclesMaterial(std::uint32_t id) const noexcept;
+    [[nodiscard]] const OpenPbrMaterialNode* findOpenPbrMaterial(std::uint32_t id) const noexcept;
+    [[nodiscard]] const AnimeMaterialNode* findAnimeMaterial(std::uint32_t id) const noexcept;
     [[nodiscard]] const VolumeMaterialNode* findVolumeMaterial(std::uint32_t id) const noexcept;
     [[nodiscard]] const VectorArtNode* findVectorArt(std::uint32_t id) const noexcept;
     [[nodiscard]] const CustomShaderArtNode* findCustomShaderArt(std::uint32_t id) const noexcept;
@@ -546,136 +567,80 @@ public:
     [[nodiscard]] std::size_t vectorArtCount() const noexcept;
     [[nodiscard]] std::size_t lightCount() const noexcept;
 
-    // Prototype-chain + Copy-on-Write + Content-Addressed Memory Merging
-    [[nodiscard]] std::uint32_t cowFork(std::uint32_t artId);
-    void cowMutate(std::uint32_t artId, const std::function<void(ArtPayload&)>& mutator);
-    [[nodiscard]] std::uint32_t prototypeOf(std::uint32_t artId) const noexcept;
-    [[nodiscard]] bool isCowShared(std::uint32_t artId) const noexcept;
-    [[nodiscard]] ArtMemoryStats memoryStats() const noexcept;
-
 private:
     struct Impl;
     Impl* impl_{nullptr};
 };
 
-// Material & Lighting Rig Presets
-[[nodiscard]] MaterialNode makeBrushedAluminum(std::uint32_t normalMapId = 0);
-[[nodiscard]] MaterialNode makeAnodizedCopper(std::uint32_t normalMapId = 0);
-[[nodiscard]] MaterialNode makeCarPaint(std::array<float, 4> baseColor = {0.06f, 0.24f, 0.72f, 1.0f});
-[[nodiscard]] MaterialNode makeMattePlastic(std::array<float, 4> baseColor = {0.82f, 0.22f, 0.18f, 1.0f});
-[[nodiscard]] MaterialNode makeRubber(std::array<float, 4> baseColor = {0.08f, 0.08f, 0.09f, 1.0f});
-[[nodiscard]] MaterialNode makeEmissiveNeon(std::array<float, 3> color = {0.15f, 0.85f, 1.0f}, float intensity = 8.0f);
-[[nodiscard]] MaterialNode makeCeramic(std::array<float, 4> baseColor = {0.94f, 0.93f, 0.90f, 1.0f});
-
+// Lighting Rig Presets
 void applyThreePointStudioLighting(ArtStore& store);
 void applyOutdoorSunLighting(ArtStore& store);
 
-// Cycles & Native Volume Presets
-[[nodiscard]] CyclesMaterialNode makeCyclesPrincipled(CyclesPrincipledDesc desc = {});
-[[nodiscard]] CyclesMaterialNode makeCyclesGlass(std::array<float, 3> color = {0.96f, 0.99f, 1.0f},
-                                                 float roughness = 0.02f,
-                                                 float ior = 1.52f,
-                                                 float dispersionScale = 0.0f);
-[[nodiscard]] CyclesMaterialNode makeCyclesIridescent(std::array<float, 4> baseColor = {0.10f, 0.14f, 0.22f, 1.0f},
-                                                      float thinFilmThicknessNm = 420.0f,
-                                                      float thinFilmIor = 1.38f);
-[[nodiscard]] CyclesMaterialNode makeCyclesSubsurfaceWax(std::array<float, 4> baseColor = {0.92f, 0.78f, 0.65f, 1.0f},
-                                                         float subsurfaceWeight = 0.85f,
-                                                         float subsurfaceScale = 0.04f);
-[[nodiscard]] CyclesMaterialNode makeCyclesProceduralMarble(std::array<float, 3> veinColor = {0.18f, 0.20f, 0.24f},
-                                                            std::array<float, 3> baseColor = {0.92f, 0.91f, 0.88f},
-                                                            float scale = 4.5f,
-                                                            float roughness = 0.18f);
-[[nodiscard]] VolumeMaterialNode makeCyclesNativeSmoke(float densityScale = 1.8f,
-                                                       std::array<float, 4> scatteringColor = {0.82f, 0.85f, 0.90f, 1.0f},
-                                                       float anisotropy = 0.25f);
-[[nodiscard]] VolumeMaterialNode makeCyclesNativeFire(float densityScale = 1.2f,
-                                                      float blackbodyIntensity = 1.4f,
-                                                      float temperatureScaleKelvin = 1800.0f);
-
-// Blender-style Shader Node Graph (compiles into ArtStore TextureAssets + MaterialNode / CyclesMaterialNode)
-enum class ArtShaderNodeKind : std::uint8_t {
-    PrincipledBSDF = 0,
-    ImageTexture = 1,
-    CheckerTexture = 2,
-    BrushedMetalTexture = 3,
-    GradientTexture = 4,
-    NormalMap = 5,
-    Mapping = 6,
-    ColorRamp = 7,
-    MixColor = 8,
-    NoiseTexture = 9,
-    VoronoiTexture = 10,
-    WaveTexture = 11,
-    BrickTexture = 12,
-    BumpMap = 13,
-    HueSaturationValue = 14,
-    InvertColor = 15,
-    BrightnessContrast = 16,
-    GlassBSDF = 17,
-    EmissionShader = 18,
-    SubsurfaceBSDF = 19,
-    ThinFilmBSDF = 20,
-    AOVOutput = 21
+struct OpenPbrPrincipledDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<OpenPbrPrincipledDesc> designatedInitOnly{};
+    std::array<float, 4> baseColor{0.8f, 0.8f, 0.85f, 1.0f};
+    float metallic{0.0f};
+    float roughness{0.35f};
+    float ior{1.5f};
+    float clearCoat{0.0f};
+    float clearCoatRoughness{0.05f};
+    float coatIor{1.5f};
+    float transmissionWeight{0.0f};
+    float dispersionScale{0.0f};
+    float subsurfaceWeight{0.0f};
+    float thinFilmThicknessNm{0.0f};
+    float thinFilmIor{1.4f};
+    std::array<float, 3> emissive{0.0f, 0.0f, 0.0f};
+    float emissiveIntensity{0.0f};
+    bool doubleSided{true};
+    std::uint32_t baseColorMapId{0};
+    std::uint32_t roughnessMapId{0};
+    std::uint32_t metallicMapId{0};
+    std::uint32_t normalMapId{0};
 };
 
-enum class ArtSocket : std::uint8_t {
-    Output = 0,
-    BaseColor = 1,
-    Metallic = 2,
-    Roughness = 3,
-    ClearCoat = 4,
-    Normal = 5,
-    Emissive = 6,
-    AO = 7,
-    UV = 8,
-    ColorA = 9,
-    ColorB = 10,
-    Factor = 11,
-    Subsurface = 12,
-    Transmission = 13,
-    Bump = 14
+struct GlassMaterialDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<GlassMaterialDesc> designatedInitOnly{};
+    std::array<float, 3> color{0.96f, 0.99f, 1.0f};
+    float roughness{0.02f};
+    float ior{1.52f};
+    float dispersionScale{0.0f};
 };
 
-struct ArtShaderNode {
-    std::uint32_t id{0};
-    ArtShaderNodeKind kind{ArtShaderNodeKind::PrincipledBSDF};
-    std::array<float, 4> colorA{0.8f, 0.8f, 0.85f, 1.0f};
-    std::array<float, 4> colorB{0.15f, 0.15f, 0.18f, 1.0f};
-    float scalarA{1.0f};
-    float scalarB{0.0f};
-    float scalarC{0.0f};
-    std::uint32_t integerA{8};
-    std::uint32_t integerB{8};
-    std::uint32_t textureId{0};
-    NormalPatternKind normalPattern{NormalPatternKind::Ripple};
-    std::array<float, 2> uvScale{1.0f, 1.0f};
-    std::array<float, 2> uvOffset{0.0f, 0.0f};
-    float uvRotationRad{0.0f};
-    MaterialNode baseMaterial{};
-    std::string textParam{};
+struct IridescentMaterialDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<IridescentMaterialDesc> designatedInitOnly{};
+    std::array<float, 4> baseColor{0.10f, 0.14f, 0.22f, 1.0f};
+    float thinFilmThicknessNm{420.0f};
+    float thinFilmIor{1.38f};
 };
 
-struct ArtNodeLink {
-    std::uint32_t fromNode{0};
-    ArtSocket fromSocket{ArtSocket::Output};
-    std::uint32_t toNode{0};
-    ArtSocket toSocket{ArtSocket::BaseColor};
+struct SubsurfaceWaxDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SubsurfaceWaxDesc> designatedInitOnly{};
+    std::array<float, 4> baseColor{0.92f, 0.78f, 0.65f, 1.0f};
+    float subsurfaceWeight{0.85f};
+    float subsurfaceRadius{0.04f};
 };
 
-class ArtNodeGraph {
-public:
-    [[nodiscard]] std::uint32_t addNode(ArtShaderNode node);
-    void connect(std::uint32_t fromNode, ArtSocket fromSocket,
-                 std::uint32_t toNode, ArtSocket toSocket);
-    [[nodiscard]] std::uint32_t compileToMaterial(ArtStore& store,
-                                                  std::uint32_t bsdfNodeId,
-                                                  std::uint32_t proceduralTexRes = 128) const;
-    [[nodiscard]] std::uint32_t compileToCyclesMaterial(ArtStore& store, std::uint32_t shaderNodeId) const;
-
-private:
-    std::vector<ArtShaderNode> nodes_;
-    std::vector<ArtNodeLink> links_;
+struct SmokeVolumeDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SmokeVolumeDesc> designatedInitOnly{};
+    float densityScale{1.8f};
+    std::array<float, 4> scatteringColor{0.82f, 0.85f, 0.90f, 1.0f};
+    float anisotropy{0.25f};
 };
+
+struct FireVolumeDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<FireVolumeDesc> designatedInitOnly{};
+    float densityScale{1.2f};
+    float blackbodyIntensity{1.4f};
+    float temperatureScaleKelvin{1800.0f};
+};
+
+// Vortex-aligned OpenPBR, Anime & Volume Presets
+[[nodiscard]] OpenPbrMaterialNode makeOpenPbrMaterial(OpenPbrPrincipledDesc desc = {});
+[[nodiscard]] OpenPbrMaterialNode makeGlassMaterial(GlassMaterialDesc desc = {});
+[[nodiscard]] OpenPbrMaterialNode makeIridescentMaterial(IridescentMaterialDesc desc = {});
+[[nodiscard]] OpenPbrMaterialNode makeSubsurfaceWaxMaterial(SubsurfaceWaxDesc desc = {});
+[[nodiscard]] VolumeMaterialNode makeSmokeVolume(SmokeVolumeDesc desc = {});
+[[nodiscard]] VolumeMaterialNode makeFireVolume(FireVolumeDesc desc = {});
 
 } // namespace stucanvas::art

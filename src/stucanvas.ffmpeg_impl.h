@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -33,6 +34,10 @@ struct VideoSessionConfig {
     std::uint64_t bitrate{8000000};
     std::uint32_t gopSize{30};
     VideoCodecKind codec{VideoCodecKind::H264};
+    bool enableAudio{false};
+    std::uint32_t audioSampleRate{48000};
+    std::uint32_t audioChannels{2};
+    std::uint64_t audioBitrate{192000};
 };
 
 struct AcquiredNv12Frame {
@@ -75,6 +80,12 @@ public:
     void finishSession(std::uint32_t sessionId);
     void drainAndStopWorkers();
     [[nodiscard]] std::uint64_t encodedFrameCount(std::uint32_t sessionId) const noexcept;
+    [[nodiscard]] std::uint32_t sessionFps(std::uint32_t sessionId) const noexcept;
+    void submitAudioSamples(std::uint32_t sessionId,
+                            const float* interleavedSamples,
+                            std::size_t frameCount,
+                            std::uint32_t sampleRate,
+                            std::uint32_t channels);
 
 private:
     struct Impl;

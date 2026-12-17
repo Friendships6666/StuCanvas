@@ -29,7 +29,7 @@ struct PushConstants {
     float    pulsePhase;
     float    pulseWidth;
     float    pulseIntensity;
-    float    _pad0;
+    float    pathCoverage;
     SegmentData* segments;
     uint     _pad1;
     uint     _pad2;
@@ -43,6 +43,7 @@ struct V2F {
     nointerpolation float2 scr0 : TEXCOORD0;
     nointerpolation float2 scr1 : TEXCOORD1;
     nointerpolation float2 uvRange : TEXCOORD2; // (u0, u1)
+    nointerpolation float2 joins : TEXCOORD3;
 };
 
 static const float2 kQuad[6] = {
@@ -79,6 +80,11 @@ V2F vertexMain(uint vId : SV_VertexID, uint iId : SV_InstanceID) {
     V2F outVert;
     uint corner = vId % 6;
     SegmentData seg = pc.segments[iId];
+    if (seg.hasPrev < 0.0) {
+        outVert.pos = float4(2.0, 0.0, 0.0, 1.0);
+        outVert.scr0 = outVert.scr1 = outVert.uvRange = outVert.joins = float2(0.0);
+        return outVert;
+    }
 
     float4 cPrev = mul(pc.vp, float4(seg.pPrev, 1.0));
     float4 c0    = mul(pc.vp, float4(seg.p0, 1.0));
@@ -142,6 +148,7 @@ V2F vertexMain(uint vId : SV_VertexID, uint iId : SV_InstanceID) {
     outVert.scr0 = scr0;
     outVert.scr1 = scr1;
     outVert.uvRange = float2(seg.u0, seg.u1);
+    outVert.joins = float2(seg.hasPrev, seg.hasNext);
     return outVert;
 }
 
@@ -154,6 +161,31 @@ float4 fragmentMain(V2F input) : SV_Target {
     float segT = (abLenSq > 1e-6) ? saturate(dot(fragScr - input.scr0, ab) / abLenSq) : 0.0;
     float2 closest = input.scr0 + ab * segT;
     float dist = length(fragScr - closest);
+
+    if (pc.pathCoverage > 0.0) {
+        // Approximate pixel coverage at both stroke edges, even below one pixel.
+        const float hw = pc.halfWidthPx;
+        float strokeDist = dist;
+        float capCoverage = 1.0;
+        // 1 = butt, 2 = round, 3 = square. Command boundaries retain
+        // the existing rounded connection; only contour ends receive caps.
+        if (pc.pathCoverage != 2.0 && abLenSq > 1e-6) {
+            const float2 dir = ab / abLen;
+            const float2 delta = fragScr - input.scr0;
+            const float along = dot(delta, dir);
+            const float extension = pc.pathCoverage == 3.0 ? hw : 0.0;
+            const float clipStart = input.joins.x == 0.0 ? saturate(0.5 + along + extension) : 1.0;
+            const float clipEnd = input.joins.y == 0.0 ? saturate(0.5 + abLen - along + extension) : 1.0;
+            capCoverage = min(clipStart, clipEnd);
+            if ((input.joins.x == 0.0 && along < 0.0) ||
+                (input.joins.y == 0.0 && along > abLen)) {
+                strokeDist = abs(dot(delta, float2(-dir.y, dir.x)));
+            }
+        }
+        const float coverage = capCoverage * (saturate(0.5 + hw - strokeDist) - saturate(0.5 - hw - strokeDist));
+        if (coverage <= 0.002) discard;
+        return float4(pc.primaryColor.rgb, pc.primaryColor.a * coverage);
+    }
 
     float hw = max(0.5, pc.halfWidthPx);
     float feather = max(0.5, pc.aaFeather);

@@ -39,8 +39,10 @@ GpuImageHandle renderTypstLayer(GraphicsHub& hub,
                                 const std::string& typstSrc,
                                 std::uint32_t w,
                                 std::uint32_t h) {
-    SvgXDocument doc = createSVGXFromTypst(
-        typstSrc, SvgXRect{0.0, 0.0, static_cast<double>(w), static_cast<double>(h)});
+    SvgXDocument doc = createSVGXFromTypst({
+        .typstSourceOrPath = typstSrc,
+        .targetCanvasRect = {.maxX = static_cast<double>(w), .maxY = static_cast<double>(h)},
+    });
     doc.width = static_cast<double>(w);
     doc.height = static_cast<double>(h);
     const std::uint32_t node = dag.createSvgX(std::move(doc));

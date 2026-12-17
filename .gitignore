@@ -39,4 +39,5 @@ exports/
 *.md
 !README.md
 !BUILDING.md
+!/DEPENDENCIES.md
 !/CYCLES_NODE_AUDIT.md

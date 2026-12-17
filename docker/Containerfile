@@ -1,24 +1,39 @@
-FROM docker.io/library/archlinux:latest
+# Use a digest through ARCH_BASE to fix the starting image for release builds.
+ARG ARCH_BASE=docker.io/library/archlinux:latest
+FROM ${ARCH_BASE}
 
 ENV NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=all \
-    CMAKE_PREFIX_PATH=/opt/stucanvas
+    NVIDIA_DRIVER_CAPABILITIES=compute,graphics,video,utility \
+    CMAKE_PREFIX_PATH=/opt/stucanvas \
+    PATH=/opt/stucanvas/bin:${PATH} \
+    LANG=C.UTF-8
 
-RUN pacman -Syu --noconfirm && \
-    pacman -S --noconfirm --needed \
-        clang lld mold cmake ninja \
-        tbb opencascade cgal manifold openvdb boost xxhash sdl3 ffmpeg cpptrace \
-        vulkan-icd-loader openimagedenoise fontconfig freetype2 expat zlib libpng \
+RUN pacman -Syu --noconfirm --needed \
+        clang gcc lld mold cmake ninja pkgconf \
+        onetbb opencascade cgal manifold openvdb boost xxhash sdl3 ffmpeg cpptrace \
+        vulkan-icd-loader vulkan-tools openimagedenoise fontconfig freetype2 expat zlib libpng \
         icu harfbuzz libjpeg-turbo libwebp openssl libsm libice \
         noto-fonts noto-fonts-cjk && \
-    pacman -Scc --noconfirm && \
-    rm -rf /var/cache/pacman/pkg/*
+    pacman -Scc --noconfirm
 
 COPY opt_stucanvas /opt/stucanvas
-COPY cycles_demo /opt/stucanvas/bin/stucanvas_cycles_zerocopy_demo
 
-RUN echo "/opt/stucanvas/libexec/stucanvas/cycles/extlib" > /etc/ld.so.conf.d/stucanvas-cycles.conf && \
-    ldconfig
+# Build an independent C++ module consumer without the source checkout or a GPU.
+RUN set -eux; \
+    command -v clang-scan-deps; \
+    slangc -version; \
+    smoke=/opt/stucanvas/share/stucanvas/sdk-smoke; \
+    cmake -S "$smoke" -B "$smoke/build" -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release; \
+    cmake --build "$smoke/build" --parallel 2; \
+    "$smoke/build/sdk_smoke"; \
+    rm -rf "$smoke/build"; \
+    worker=/opt/stucanvas/libexec/stucanvas/cycles/stucanvas_cycles_worker; \
+    if [ -f "$worker" ]; then \
+        test -x "$worker"; \
+        deps="$(ldd "$worker")"; \
+        case "$deps" in *'not found'*) printf '%s\n' "$deps" >&2; exit 1;; esac; \
+    fi; \
+    pacman -Q > /opt/stucanvas/share/stucanvas/container-packages.txt
 
 WORKDIR /workspace
 CMD ["/bin/bash"]

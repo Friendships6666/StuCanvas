@@ -1,5 +1,7 @@
 module;
 
+#include "designated_init_only.h"
+
 #include <array>
 #include <cstdint>
 #include <span>
@@ -31,6 +33,7 @@ enum class Shape3DKind : std::uint8_t {
 };
 
 struct Shape3DDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<Shape3DDesc> designatedInitOnly{};
     Shape3DKind kind{Shape3DKind::Box};
     std::array<double, 3> halfExtents{0.5, 0.5, 0.5}; // Box
     double radius{0.5};                              // Sphere, Capsule, Cylinder
@@ -42,6 +45,7 @@ struct Shape3DDesc {
 };
 
 struct RigidBody3DDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<RigidBody3DDesc> designatedInitOnly{};
     BodyMotionType motionType{BodyMotionType::Dynamic};
     Shape3DDesc shape{};
     std::array<double, 3> position{0.0, 0.0, 0.0};
@@ -71,6 +75,7 @@ struct BodyState3D {
 };
 
 struct SoftBody3DDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SoftBody3DDesc> designatedInitOnly{};
     std::vector<double> meshPositions{};      // x,y,z per vertex
     std::vector<std::uint32_t> meshIndices{}; // i0,i1,i2 per triangle
     std::vector<double> vertexInvMasses{};    // optional per-vertex invMass (0 = pinned); empty => 1.0
@@ -97,6 +102,7 @@ struct SoftBodyState3D {
 };
 
 struct PhysicsWorld3DConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<PhysicsWorld3DConfig> designatedInitOnly{};
     std::array<double, 3> gravityMps2{0.0, -9.81, 0.0};
     double fixedTimeStepSeconds{1.0 / 60.0};
     std::uint32_t collisionSteps{1};
@@ -160,6 +166,7 @@ enum class Shape2DKind : std::uint8_t {
 };
 
 struct Shape2DDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<Shape2DDesc> designatedInitOnly{};
     Shape2DKind kind{Shape2DKind::Box};
     double halfWidth{0.5};                     // Box
     double halfHeight{0.5};                    // Box
@@ -169,6 +176,7 @@ struct Shape2DDesc {
 };
 
 struct RigidBody2DDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<RigidBody2DDesc> designatedInitOnly{};
     BodyMotionType motionType{BodyMotionType::Dynamic};
     Shape2DDesc shape{};
     std::array<double, 2> position{0.0, 0.0};
@@ -195,6 +203,7 @@ struct BodyState2D {
 };
 
 struct PhysicsWorld2DConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<PhysicsWorld2DConfig> designatedInitOnly{};
     std::array<double, 2> gravityMps2{0.0, -9.81};
     double fixedTimeStepSeconds{1.0 / 60.0};
     std::uint32_t subStepCount{4};
@@ -252,6 +261,7 @@ private:
 // ============================================================================
 
 struct FluidWorld3DConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<FluidWorld3DConfig> designatedInitOnly{};
     double cellSizeMeters{0.05};
     std::uint32_t maxBlocks{1024};
     bool preferGpu{true};
@@ -270,6 +280,7 @@ struct FluidWorld3DConfig {
 };
 
 struct FluidSphereEmitterDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<FluidSphereEmitterDesc> designatedInitOnly{};
     std::array<double, 3> position{0.0, 0.0, 0.0};
     double radius{0.35};
     std::array<double, 3> velocity{0.0, 1.5, 0.0};
@@ -284,6 +295,7 @@ struct FluidSphereEmitterDesc {
 };
 
 struct FluidBoxEmitterDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<FluidBoxEmitterDesc> designatedInitOnly{};
     std::array<double, 3> position{0.0, 0.0, 0.0};
     std::array<double, 3> halfSize{0.35, 0.35, 0.35};
     std::array<double, 3> velocity{0.0, 1.0, 0.0};

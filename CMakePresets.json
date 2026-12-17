@@ -8,9 +8,11 @@
       "binaryDir": "${sourceDir}/build-clang",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang",
         "CMAKE_CXX_COMPILER": "clang++",
         "STUCANVAS_BUILD_TESTS": "ON",
-        "STUCANVAS_BUILD_RUST_FFI": "OFF"
+        "STUCANVAS_BUILD_RUST_FFI": "ON",
+        "STUCANVAS_ENABLE_LTO": "ON"
       }
     },
     {
@@ -20,9 +22,11 @@
       "binaryDir": "${sourceDir}/build-gcc",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "gcc",
         "CMAKE_CXX_COMPILER": "g++",
         "STUCANVAS_BUILD_TESTS": "ON",
-        "STUCANVAS_BUILD_RUST_FFI": "OFF"
+        "STUCANVAS_BUILD_RUST_FFI": "ON",
+        "STUCANVAS_ENABLE_LTO": "ON"
       }
     }
   ],

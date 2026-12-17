@@ -14,6 +14,9 @@ import stucanvas;
 namespace {
 
 using namespace stucanvas::svgx;
+using stucanvas::geometry::SvgXWriteAnimationConfig;
+using stucanvas::geometry::SvgXWriteEasing;
+using stucanvas::geometry::SvgXWriteOrder;
 using namespace stucanvas::graphics;
 
 SvgXDocument buildConicEmblemDoc(double w, double h) {
@@ -110,8 +113,10 @@ $
   integral_(-infinity)^(infinity) e^(-x^2) dif x = sqrt(pi)
 $
 )";
-    SvgXDocument typstDoc = createSVGXFromTypstString(
-        typstSrc, SvgXRect{0.0, 0.0, w * 0.78, h * 0.25});
+    SvgXDocument typstDoc = createSVGXFromTypstString({
+        .typstUtf8 = typstSrc,
+        .targetCanvasRect = {.maxX = w * 0.78, .maxY = h * 0.25},
+    });
 
     SvgXDocument doc = buildConicEmblemDoc(w, h);
     if (typstDoc.width > 1.0 && typstDoc.height > 1.0) {
@@ -119,7 +124,15 @@ $
         const double scale = targetW / typstDoc.width;
         const double tx = (w - typstDoc.width * scale) * 0.5;
         const double ty = h * 0.64;
-        setSvgXNodeTransform(typstDoc.root, SvgXTransform{scale, 0.0, 0.0, scale, tx, ty});
+        stucanvas::geometry::GeoArtDag placement;
+        const auto source = placement.createSvgX(std::move(typstDoc));
+        const auto placed = placement.createSvgXTransform({
+            .svgxNodeId = source,
+            .transform = {.sx = scale, .sy = scale, .tx = tx, .ty = ty},
+            .replaceExisting = true,
+        });
+        placement.evaluate();
+        typstDoc = placement.svgx(placed);
         doc.root.asGroup().children.push_back(std::move(typstDoc.root));
     }
     return doc;

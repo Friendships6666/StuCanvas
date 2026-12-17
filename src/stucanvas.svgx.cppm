@@ -1,5 +1,7 @@
 module;
 
+#include "designated_init_only.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -239,6 +241,7 @@ struct SvgXClipRRect {
 
 // Skia-specific rendering attributes attached directly as plain data (no OOP).
 struct SvgXSkiaAttrs {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXSkiaAttrs> designatedInitOnly{};
     bool antiAlias{true};
     bool dither{false};
     bool saveLayer{false};
@@ -298,9 +301,11 @@ struct SvgXSkiaAttrs {
 
 struct SvgXNode;
 struct SvgXGroup;
+struct SvgXGroupDesc;
 struct SvgXDocument;
 
 struct SvgXPaint {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXPaint> designatedInitOnly{};
     SvgXPaintKind kind{SvgXPaintKind::None};
     SvgXColor color{};
     double opacity{1.0};
@@ -331,6 +336,7 @@ struct SvgXPaint {
 };
 
 struct SvgXFill {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXFill> designatedInitOnly{};
     bool present{false};
     SvgXPaint paint{};
     double opacity{1.0};
@@ -339,6 +345,7 @@ struct SvgXFill {
 };
 
 struct SvgXStroke {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXStroke> designatedInitOnly{};
     bool present{false};
     SvgXPaint paint{};
     double width{1.0};
@@ -364,6 +371,7 @@ struct SvgXPathSegment {
 };
 
 struct SvgXPath {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXPath> designatedInitOnly{};
     std::vector<SvgXPathSegment> segments{};
     SvgXFill fill{};
     SvgXStroke stroke{};
@@ -378,6 +386,7 @@ struct SvgXPath {
 };
 
 struct SvgXImage {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXImage> designatedInitOnly{};
     SvgXImageKind kind{SvgXImageKind::Png};
     std::uint8_t renderingMode{0};
     bool visible{true};
@@ -652,10 +661,23 @@ struct SvgXGroup {
     SvgXGroup& operator=(const SvgXGroup&);
     SvgXGroup(SvgXGroup&&) noexcept;
     SvgXGroup& operator=(SvgXGroup&&) noexcept;
+    [[nodiscard]] std::size_t childCount() const noexcept;
+    [[nodiscard]] SvgXNode* findChildById(std::string_view id) noexcept;
+    [[nodiscard]] const SvgXNode* findChildById(std::string_view id) const noexcept;
+
+    // Indices refer to immediate children. Insert accepts childCount(); move uses
+    // a final index. Structural edits may invalidate child pointers and references.
+    SvgXNode& appendChild(SvgXNode child);
+    SvgXNode& appendGroup(SvgXGroupDesc desc);
+    SvgXNode& insertChild(std::size_t index, SvgXNode child);
+    [[nodiscard]] SvgXNode extractChild(std::size_t index);
+    void moveChild(std::size_t fromIndex, std::size_t toIndex);
+
     bool operator==(const SvgXGroup&) const;
 };
 
 struct SvgXText {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXText> designatedInitOnly{};
     std::uint8_t renderingMode{1};
     std::uint8_t writingMode{0};
     std::vector<double> dx{};
@@ -673,6 +695,7 @@ struct SvgXText {
 using SvgXNodePayload = std::variant<SvgXGroup, SvgXPath, SvgXImage, SvgXText>;
 
 struct SvgXNode {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXNode> designatedInitOnly{};
     std::string id{};
     SvgXTransform absTransform{};
     SvgXSkiaAttrs skia{};
@@ -732,9 +755,6 @@ struct SvgXNode {
         id = std::move(newId);
         return *this;
     }
-    SvgXNode& setTransform(const SvgXTransform& t) noexcept;
-    SvgXNode& translate(double dx, double dy) noexcept;
-    SvgXNode& scale(double sx, double sy) noexcept;
     SvgXNode& setOpacity(double value) noexcept;
     SvgXNode& setAlpha(double alpha) noexcept;
     SvgXNode& setVisible(bool visible) noexcept;
@@ -773,7 +793,16 @@ struct SvgXNode {
     bool operator==(const SvgXNode&) const = default;
 };
 
+struct SvgXGroupDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXGroupDesc> designatedInitOnly{};
+    std::string id{};
+    std::vector<SvgXNode> children{};
+};
+
+[[nodiscard]] SvgXNode makeSvgXGroup(SvgXGroupDesc desc = {});
+
 struct SvgXDocument {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXDocument> designatedInitOnly{};
     double width{0.0};
     double height{0.0};
     SvgXNode root{};
@@ -784,6 +813,10 @@ struct SvgXDocument {
     [[nodiscard]] const SvgXNode* findById(std::string_view id) const noexcept { return root.findById(id); }
     [[nodiscard]] SvgXNode& requireById(std::string_view id);
     [[nodiscard]] const SvgXNode& requireById(std::string_view id) const;
+    [[nodiscard]] SvgXGroup* findGroupById(std::string_view id) noexcept;
+    [[nodiscard]] const SvgXGroup* findGroupById(std::string_view id) const noexcept;
+    [[nodiscard]] SvgXGroup& requireGroupById(std::string_view id);
+    [[nodiscard]] const SvgXGroup& requireGroupById(std::string_view id) const;
     [[nodiscard]] bool containsId(std::string_view id) const noexcept { return root.containsId(id); }
     [[nodiscard]] std::vector<SvgXNode*> findAllByKind(SvgXNodeKind kind) { return root.findAllByKind(kind); }
     [[nodiscard]] std::vector<const SvgXNode*> findAllByKind(SvgXNodeKind kind) const { return root.findAllByKind(kind); }
@@ -799,9 +832,6 @@ struct SvgXDocument {
         height = h;
         return *this;
     }
-    bool setNodeTransform(std::string_view id, const SvgXTransform& t) noexcept;
-    bool translateNode(std::string_view id, double dx, double dy) noexcept;
-    bool scaleNode(std::string_view id, double sx, double sy) noexcept;
     bool setNodeOpacity(std::string_view id, double opacity) noexcept;
     bool setNodeAlpha(std::string_view id, double alpha) noexcept;
     bool setNodeVisible(std::string_view id, bool visible) noexcept;
@@ -819,192 +849,36 @@ struct SvgXDocument {
 [[nodiscard]] std::uint32_t usvgBackendVersion() noexcept;
 [[nodiscard]] SvgXDocument parseSvgX(std::string_view svgUtf8);
 [[nodiscard]] std::string compileTypstToSvgString(std::string_view typstSourceOrPath, int pageIndex = 0);
-[[nodiscard]] SvgXDocument createSVGXFromTypst(std::string_view typstSourceOrPath,
-                                               const SvgXRect& targetCanvasRect,
-                                               int pageIndex = 0);
-[[nodiscard]] SvgXDocument createSVGXFromTypstString(std::string_view typstUtf8,
-                                                     const SvgXRect& targetCanvasRect,
-                                                     std::string_view rootDir = {},
-                                                     int pageIndex = 0);
-[[nodiscard]] SvgXDocument createSVGXFromTypstFile(std::string_view filePath,
-                                                   const SvgXRect& targetCanvasRect,
-                                                   int pageIndex = 0);
+
+struct SvgXFromTypstDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXFromTypstDesc> designatedInitOnly{};
+    std::string_view typstSourceOrPath{};
+    SvgXRect targetCanvasRect{};
+    int pageIndex{0};
+};
+
+struct SvgXFromTypstStringDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXFromTypstStringDesc> designatedInitOnly{};
+    std::string_view typstUtf8{};
+    SvgXRect targetCanvasRect{};
+    std::string_view rootDir{};
+    int pageIndex{0};
+};
+
+struct SvgXFromTypstFileDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SvgXFromTypstFileDesc> designatedInitOnly{};
+    std::string_view filePath{};
+    SvgXRect targetCanvasRect{};
+    int pageIndex{0};
+};
+
+[[nodiscard]] SvgXDocument createSVGXFromTypst(const SvgXFromTypstDesc& desc);
+[[nodiscard]] SvgXDocument createSVGXFromTypstString(const SvgXFromTypstStringDesc& desc);
+[[nodiscard]] SvgXDocument createSVGXFromTypstFile(const SvgXFromTypstFileDesc& desc);
 [[nodiscard]] std::size_t countSvgXNodes(const SvgXNode& node) noexcept;
 [[nodiscard]] SvgXNode* findSvgXNodeById(SvgXNode& node, std::string_view id) noexcept;
 [[nodiscard]] const SvgXNode* findSvgXNodeById(const SvgXNode& node, std::string_view id) noexcept;
-void setSvgXNodeTransform(SvgXNode& node, const SvgXTransform& transform) noexcept;
 void setSvgXNodeOpacity(SvgXNode& node, double opacity) noexcept;
 void setSvgXNodeTrimPath(SvgXNode& node, double startT, double stopT, bool inverted = false) noexcept;
-
-enum class SvgXWriteEasing : std::uint8_t {
-    Linear = 0,
-    SmoothStep = 1,
-    EaseInOutCubic = 2,
-    EaseOutCubic = 3,
-    EaseInOutQuad = 4
-};
-
-enum class SvgXWriteOrder : std::uint8_t {
-    Sequential = 0,
-    Staggered = 1,
-    Simultaneous = 2
-};
-
-struct SvgXWriteAnimationConfig {
-    double strokeRatio{0.68};
-    double fillStartRatio{0.68}; // >= strokeRatio -> strict stroke-then-fill; < strokeRatio -> smooth overlap
-    SvgXWriteOrder order{SvgXWriteOrder::Staggered};
-    double lagRatio{0.25};       // 0.0 = simultaneous, 1.0 = strict sequential
-    SvgXWriteEasing strokeEasing{SvgXWriteEasing::EaseInOutCubic};
-    SvgXWriteEasing fillEasing{SvgXWriteEasing::SmoothStep};
-
-    // Synthesize a temporary outline stroke for fill-only paths (e.g. Typst formulas / text glyphs)
-    bool synthesizeStrokeIfMissing{true};
-    bool inheritFillColorForSynthesizedStroke{true};
-    SvgXColor synthesizedStrokeColor{255, 255, 255, 255};
-    double synthesizedStrokeWidth{1.8};
-    bool fadeOutSynthesizedStrokeAfterFill{true};
-
-    // Optional stroke style overrides
-    std::optional<SvgXColor> overrideStrokeColor{};
-    std::optional<double> overrideStrokeWidth{};
-    SvgXLineCap strokeCap{SvgXLineCap::Round};
-    SvgXLineJoin strokeJoin{SvgXLineJoin::Round};
-
-    // Optional writing glow around active stroke
-    bool enableStrokeGlow{false};
-    double strokeGlowSigma{2.5};
-    SvgXColor strokeGlowColor{80, 220, 255, 220};
-
-    bool reverse{false};
-};
-
-[[nodiscard]] SvgXDocument applySvgXWriteAnimation(const SvgXDocument& sourceDoc,
-                                                   double progress,
-                                                   const SvgXWriteAnimationConfig& config = {});
-
-enum class SvgXWarpKind : std::uint8_t {
-    Wave = 0,
-    Twist = 1,
-    Bulge = 2,
-    Bend = 3,
-    Ripple = 4,
-    Custom = 5
-};
-
-struct SvgXWarpConfig {
-    SvgXWarpKind kind{SvgXWarpKind::Wave};
-    std::uint32_t subdivisions{16U};
-    double progress{1.0};
-    double amplitude{12.0};
-    double frequency{0.05};
-    double phase{0.0};
-    double centerX{0.0};
-    double centerY{0.0};
-    bool autoCenter{true};
-    double radius{0.0};
-    std::function<std::array<double, 2>(double x, double y, double progress)> customFunc{};
-};
-
-[[nodiscard]] SvgXDocument applySvgXWarp(const SvgXDocument& sourceDoc,
-                                         const SvgXWarpConfig& config = {});
-
-enum class SvgXLocalWarpKind : std::uint8_t {
-    Pull = 0,
-    Bulge = 1,
-    Pinch = 2,
-    Twist = 3,
-    Wave = 4,
-    Custom = 5
-};
-
-struct SvgXLocalWarpConfig {
-    SvgXLocalWarpKind kind{SvgXLocalWarpKind::Bulge};
-    double centerX{0.0};
-    double centerY{0.0};
-    double radius{60.0};
-    std::uint32_t subdivisions{16U};
-    double progress{1.0};
-    double strength{1.0};
-    double dx{0.0};
-    double dy{0.0};
-    double twistRadians{1.5707963267948966};
-    double frequency{0.1};
-    double phase{0.0};
-    std::function<std::array<double, 2>(double x, double y, double falloff, double progress)> customFunc{};
-};
-
-[[nodiscard]] SvgXDocument applySvgXLocalWarp(const SvgXDocument& sourceDoc,
-                                              const SvgXLocalWarpConfig& config = {});
-
-enum class SvgXBooleanOp : std::uint8_t {
-    Union = 0,
-    Difference = 1,
-    Intersection = 2,
-    Xor = 3,
-    ReverseDifference = 4
-};
-
-[[nodiscard]] SvgXDocument applySvgXBoolean(const SvgXDocument& docA,
-                                            const SvgXDocument& docB,
-                                            SvgXBooleanOp op);
-
-enum class SvgXCutSide : std::uint8_t {
-    Left = 0,
-    Right = 1,
-    Both = 2
-};
-
-struct SvgXCutConfig {
-    double x0{0.0};
-    double y0{0.0};
-    double x1{100.0};
-    double y1{100.0};
-    SvgXCutSide side{SvgXCutSide::Both};
-    double cutHalfExtent{100000.0};
-};
-
-[[nodiscard]] SvgXDocument applySvgXCut(const SvgXDocument& sourceDoc,
-                                        const SvgXCutConfig& config = {});
-[[nodiscard]] SvgXDocument applySvgXCutByDocument(const SvgXDocument& sourceDoc,
-                                                  const SvgXDocument& cutterDoc,
-                                                  SvgXCutSide side = SvgXCutSide::Both);
-
-struct SvgXFlattenedContours {
-    double width{0.0};
-    double height{0.0};
-    std::vector<std::vector<std::array<double, 2>>> contours{};
-    std::vector<bool> closed{};
-    std::vector<std::uint32_t> pathRingCounts{};
-    std::vector<std::uint8_t> pathFillRules{}; // 0 = NonZero, 1 = EvenOdd
-    bool operator==(const SvgXFlattenedContours&) const = default;
-};
-
-[[nodiscard]] SvgXFlattenedContours extractSvgXContours(const SvgXDocument& doc,
-                                                        std::uint32_t curveSubdivisions = 16U,
-                                                        bool expandStrokes = false);
-[[nodiscard]] SvgXDocument createSvgXFromContours(const SvgXFlattenedContours& contours);
-
-struct SvgXMorphConfig {
-    double progress{0.0};
-    std::uint32_t samplesPerPath{48U};
-    bool interpolateStyle{true};
-};
-
-[[nodiscard]] SvgXDocument applySvgXMorph(const SvgXDocument& sourceDoc,
-                                          const SvgXDocument& targetDoc,
-                                          const SvgXMorphConfig& config = {});
-
-struct SvgXFeatureMorphConfig {
-    double progress{0.0};
-    std::uint32_t samplesPerShape{48U};
-    double matchThreshold{0.35};
-    bool preserveMatchedShape{true};
-    bool interpolateStyle{true};
-};
-
-[[nodiscard]] SvgXDocument applySvgXFeatureMorph(const SvgXDocument& sourceDoc,
-                                                 const SvgXDocument& targetDoc,
-                                                 const SvgXFeatureMorphConfig& config = {});
 
 } // namespace stucanvas::svgx

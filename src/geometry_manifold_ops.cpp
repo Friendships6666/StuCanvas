@@ -393,9 +393,17 @@ extern "C" int sc_manifold_hull_mesh3(
     const double* positions, std::uint64_t vertexCount,
     const std::uint32_t* indices, std::uint64_t triangleCount,
     ScMeshBuffer* out) {
-    if (!out) return 1;
+    if (!out || !positions || vertexCount < 4) return 1;
     *out = ScMeshBuffer{};
     try {
+        if (!indices || triangleCount == 0) {
+            std::vector<manifold::vec3> pts;
+            pts.reserve(static_cast<std::size_t>(vertexCount));
+            for (std::uint64_t i = 0; i < vertexCount; ++i) {
+                pts.emplace_back(positions[i * 3 + 0], positions[i * 3 + 1], positions[i * 3 + 2]);
+            }
+            return exportManifold(Manifold::Hull(pts), out);
+        }
         const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
         if (m.Status() != Manifold::Error::NoError) return 2;
         return exportManifold(m.Hull(), out);
@@ -422,13 +430,14 @@ extern "C" int sc_manifold_smooth_refine_mesh3(
     ScMeshBuffer* out) {
     if (!out || !std::isfinite(minSharpAngleDeg) || !std::isfinite(minSmoothness) ||
         minSharpAngleDeg < 0.0 || minSharpAngleDeg > 180.0 ||
-        minSmoothness < 0.0 || minSmoothness > 1.0 || subdivisions < 2) {
+        minSmoothness < 0.0 || minSmoothness > 1.0 || subdivisions < 1) {
         return 1;
     }
     *out = ScMeshBuffer{};
     try {
         const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
         if (m.Status() != Manifold::Error::NoError) return 2;
+        if (subdivisions == 1) return exportManifold(m, out);
         return exportManifold(m.SmoothOut(minSharpAngleDeg, minSmoothness).Refine(subdivisions), out);
     } catch (...) { clear(out); return 3; }
 }

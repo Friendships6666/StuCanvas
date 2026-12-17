@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 4.0)
+project(StuCanvasSdkSmoke LANGUAGES CXX)
+find_package(stucanvas CONFIG REQUIRED)
+add_executable(sdk_smoke main.cpp)
+target_link_libraries(sdk_smoke PRIVATE stucanvas::stucanvas)
+set_target_properties(sdk_smoke PROPERTIES CXX_SCAN_FOR_MODULES ON CXX_EXTENSIONS OFF)

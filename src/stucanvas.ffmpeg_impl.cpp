@@ -3,20 +3,26 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/audio_fifo.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixfmt.h>
+#include <libswresample/swresample.h>
 }
 
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace stucanvas::graphics::ffmpeg_bridge {
 
@@ -42,10 +48,19 @@ struct EncodeSession {
     VideoSessionConfig config{};
     AVBufferRef* hwFramesCtx{nullptr};
     AVCodecContext* codecCtx{nullptr};
+    AVCodecContext* audioCodecCtx{nullptr};
     AVFormatContext* fmtCtx{nullptr};
     AVStream* stream{nullptr};
+    AVStream* audioStream{nullptr};
+    AVAudioFifo* audioFifo{nullptr};
+    SwrContext* audioSwr{nullptr};
+    std::uint32_t audioSwrInRate{0};
+    std::uint32_t audioSwrInChannels{0};
+    std::int64_t nextAudioPts{0};
 
     std::mutex mtx;
+    std::mutex muxMutex;
+    std::mutex audioMutex;
     std::condition_variable cv;
     std::condition_variable spaceCv;
     std::deque<AVFrame*> queue;
@@ -58,6 +73,13 @@ struct EncodeSession {
 
     void releaseResources() noexcept {
         stopWorker();
+        if (audioSwr != nullptr) {
+            swr_free(&audioSwr);
+        }
+        if (audioFifo != nullptr) {
+            av_audio_fifo_free(audioFifo);
+            audioFifo = nullptr;
+        }
         if (fmtCtx != nullptr) {
             if (fmtCtx->oformat != nullptr &&
                 (fmtCtx->oformat->flags & AVFMT_NOFILE) == 0 &&
@@ -67,6 +89,10 @@ struct EncodeSession {
             avformat_free_context(fmtCtx);
             fmtCtx = nullptr;
             stream = nullptr;
+            audioStream = nullptr;
+        }
+        if (audioCodecCtx != nullptr) {
+            avcodec_free_context(&audioCodecCtx);
         }
         if (codecCtx != nullptr) {
             avcodec_free_context(&codecCtx);
@@ -104,7 +130,11 @@ struct EncodeSession {
             if (pkt->duration <= 0) pkt->duration = 1;
             av_packet_rescale_ts(pkt, codecCtx->time_base, stream->time_base);
             pkt->stream_index = stream->index;
-            const int wrc = av_interleaved_write_frame(fmtCtx, pkt);
+            int wrc = 0;
+            {
+                std::lock_guard<std::mutex> muxLock(muxMutex);
+                wrc = av_interleaved_write_frame(fmtCtx, pkt);
+            }
             av_packet_unref(pkt);
             if (wrc < 0) {
                 av_packet_free(&pkt);
@@ -113,6 +143,92 @@ struct EncodeSession {
             ++packetCount;
         }
         av_packet_free(&pkt);
+    }
+
+    void drainAudioPackets(bool flush) {
+        if (audioCodecCtx == nullptr || audioStream == nullptr) {
+            return;
+        }
+        if (flush) {
+            const int rc = avcodec_send_frame(audioCodecCtx, nullptr);
+            if (rc < 0 && rc != AVERROR_EOF) {
+                throw std::runtime_error("avcodec_send_frame(audio flush) failed: " + avErrStr(rc));
+            }
+        }
+        AVPacket* pkt = av_packet_alloc();
+        if (pkt == nullptr) {
+            throw std::runtime_error("av_packet_alloc(audio) failed");
+        }
+        while (true) {
+            const int rc = avcodec_receive_packet(audioCodecCtx, pkt);
+            if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
+                break;
+            }
+            if (rc < 0) {
+                av_packet_free(&pkt);
+                throw std::runtime_error("avcodec_receive_packet(audio) failed: " + avErrStr(rc));
+            }
+            av_packet_rescale_ts(pkt, audioCodecCtx->time_base, audioStream->time_base);
+            pkt->stream_index = audioStream->index;
+            int wrc = 0;
+            {
+                std::lock_guard<std::mutex> muxLock(muxMutex);
+                wrc = av_interleaved_write_frame(fmtCtx, pkt);
+            }
+            av_packet_unref(pkt);
+            if (wrc < 0) {
+                av_packet_free(&pkt);
+                throw std::runtime_error("av_interleaved_write_frame(audio) failed: " + avErrStr(wrc));
+            }
+        }
+        av_packet_free(&pkt);
+    }
+
+    void encodeAudioFifoChunks(bool flushAll) {
+        if (audioCodecCtx == nullptr || audioFifo == nullptr) {
+            return;
+        }
+        const int frameSize = audioCodecCtx->frame_size > 0 ? audioCodecCtx->frame_size : 1024;
+        while (true) {
+            const int avail = av_audio_fifo_size(audioFifo);
+            if (avail <= 0) {
+                break;
+            }
+            if (!flushAll && avail < frameSize) {
+                break;
+            }
+            const int toRead = std::min(avail, frameSize);
+            AVFrame* aframe = av_frame_alloc();
+            if (aframe == nullptr) {
+                throw std::runtime_error("av_frame_alloc(audio) failed");
+            }
+            aframe->nb_samples = toRead;
+            aframe->format = audioCodecCtx->sample_fmt;
+            aframe->sample_rate = audioCodecCtx->sample_rate;
+            if (av_channel_layout_copy(&aframe->ch_layout, &audioCodecCtx->ch_layout) < 0) {
+                av_frame_free(&aframe);
+                throw std::runtime_error("av_channel_layout_copy(audio) failed");
+            }
+            if (av_frame_get_buffer(aframe, 0) < 0) {
+                av_frame_free(&aframe);
+                throw std::runtime_error("av_frame_get_buffer(audio) failed");
+            }
+            if (av_audio_fifo_read(audioFifo, reinterpret_cast<void**>(aframe->data), toRead) < toRead) {
+                av_frame_free(&aframe);
+                throw std::runtime_error("av_audio_fifo_read failed");
+            }
+            aframe->pts = nextAudioPts;
+            nextAudioPts += toRead;
+            const int rc = avcodec_send_frame(audioCodecCtx, aframe);
+            av_frame_free(&aframe);
+            if (rc < 0) {
+                throw std::runtime_error("avcodec_send_frame(audio) failed: " + avErrStr(rc));
+            }
+            drainAudioPackets(false);
+        }
+        if (flushAll) {
+            drainAudioPackets(true);
+        }
     }
 
     void startWorker() {
@@ -350,6 +466,53 @@ std::uint32_t FfmpegVulkanEncoderContext::createSession(const VideoSessionConfig
         throw std::runtime_error("avcodec_parameters_from_context failed: " + avErrStr(rc));
     }
 
+    if (config.enableAudio) {
+        const AVCodec* audioCodec = avcodec_find_encoder(AV_CODEC_ID_AAC);
+        if (audioCodec == nullptr) {
+            throw std::runtime_error("FfmpegVulkanEncoderContext: AAC audio encoder not found");
+        }
+        sess->audioCodecCtx = avcodec_alloc_context3(audioCodec);
+        if (sess->audioCodecCtx == nullptr) {
+            throw std::runtime_error("avcodec_alloc_context3(audio) failed");
+        }
+        const int targetRate = static_cast<int>(config.audioSampleRate > 0 ? config.audioSampleRate : 48000U);
+        const int targetChannels = static_cast<int>(config.audioChannels > 0 ? config.audioChannels : 2U);
+        sess->audioCodecCtx->sample_rate = targetRate;
+        sess->audioCodecCtx->time_base = AVRational{1, targetRate};
+        sess->audioCodecCtx->bit_rate = static_cast<int64_t>(config.audioBitrate > 0 ? config.audioBitrate : 192000ULL);
+        sess->audioCodecCtx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+        av_channel_layout_default(&sess->audioCodecCtx->ch_layout, targetChannels);
+        if ((sess->fmtCtx->oformat->flags & AVFMT_GLOBALHEADER) != 0) {
+            sess->audioCodecCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        }
+        // FFmpeg 9.1's default AAC NMR coder can stall on sparse mono PCM
+        // at high bitrates. Keep the requested bitrate and use the fast coder for mono.
+        if (targetChannels == 1 && std::string_view(audioCodec->name) == "aac") {
+            rc = av_opt_set(sess->audioCodecCtx->priv_data, "aac_coder", "fast", 0);
+            if (rc < 0) {
+                throw std::runtime_error("Cannot select the mono AAC fast coder: " + avErrStr(rc));
+            }
+        }
+        rc = avcodec_open2(sess->audioCodecCtx, audioCodec, nullptr);
+        if (rc < 0) {
+            throw std::runtime_error("avcodec_open2(aac) failed: " + avErrStr(rc));
+        }
+        sess->audioStream = avformat_new_stream(sess->fmtCtx, nullptr);
+        if (sess->audioStream == nullptr) {
+            throw std::runtime_error("avformat_new_stream(audio) failed");
+        }
+        sess->audioStream->time_base = sess->audioCodecCtx->time_base;
+        rc = avcodec_parameters_from_context(sess->audioStream->codecpar, sess->audioCodecCtx);
+        if (rc < 0) {
+            throw std::runtime_error("avcodec_parameters_from_context(audio) failed: " + avErrStr(rc));
+        }
+        const int fifoCap = std::max(sess->audioCodecCtx->frame_size * 4, 4096);
+        sess->audioFifo = av_audio_fifo_alloc(sess->audioCodecCtx->sample_fmt, targetChannels, fifoCap);
+        if (sess->audioFifo == nullptr) {
+            throw std::runtime_error("av_audio_fifo_alloc failed");
+        }
+    }
+
     if ((sess->fmtCtx->oformat->flags & AVFMT_NOFILE) == 0) {
         rc = avio_open(&sess->fmtCtx->pb, config.outputPath.c_str(), AVIO_FLAG_WRITE);
         if (rc < 0) {
@@ -515,6 +678,10 @@ void FfmpegVulkanEncoderContext::finishSession(std::uint32_t sessionId) {
     if (!sess.workerError.empty()) {
         throw std::runtime_error("Video encoder worker error: " + sess.workerError);
     }
+    if (sess.audioCodecCtx != nullptr) {
+        std::lock_guard<std::mutex> audioLock(sess.audioMutex);
+        sess.encodeAudioFifoChunks(true);
+    }
     const int rc = av_write_trailer(sess.fmtCtx);
     if (rc < 0) {
         throw std::runtime_error("av_write_trailer failed: " + avErrStr(rc));
@@ -535,6 +702,100 @@ std::uint64_t FfmpegVulkanEncoderContext::encodedFrameCount(std::uint32_t sessio
     }
     std::lock_guard<std::mutex> lock(it->second->mtx);
     return it->second->submittedCount;
+}
+
+std::uint32_t FfmpegVulkanEncoderContext::sessionFps(std::uint32_t sessionId) const noexcept {
+    auto it = impl_->sessions.find(sessionId);
+    if (it == impl_->sessions.end()) {
+        return 0;
+    }
+    return it->second->config.fps;
+}
+
+void FfmpegVulkanEncoderContext::submitAudioSamples(std::uint32_t sessionId,
+                                                    const float* interleavedSamples,
+                                                    std::size_t frameCount,
+                                                    std::uint32_t sampleRate,
+                                                    std::uint32_t channels) {
+    if (interleavedSamples == nullptr || frameCount == 0 || sampleRate == 0 || channels == 0) {
+        return;
+    }
+    auto& sess = impl_->getSession(sessionId);
+    if (!sess.config.enableAudio || sess.audioCodecCtx == nullptr || sess.audioFifo == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(sess.mtx);
+        if (sess.finished || sess.stopRequested) {
+            return;
+        }
+    }
+
+    std::lock_guard<std::mutex> audioLock(sess.audioMutex);
+    const int dstRate = sess.audioCodecCtx->sample_rate;
+    const int dstChannels = sess.audioCodecCtx->ch_layout.nb_channels;
+    const int srcRate = static_cast<int>(sampleRate);
+    const int srcChannels = static_cast<int>(channels);
+
+    if (sess.audioSwr == nullptr ||
+        sess.audioSwrInRate != sampleRate ||
+        sess.audioSwrInChannels != channels) {
+        if (sess.audioSwr != nullptr) {
+            swr_free(&sess.audioSwr);
+        }
+        AVChannelLayout inLayout{};
+        av_channel_layout_default(&inLayout, srcChannels);
+        const int rc = swr_alloc_set_opts2(
+            &sess.audioSwr,
+            &sess.audioCodecCtx->ch_layout,
+            sess.audioCodecCtx->sample_fmt,
+            dstRate,
+            &inLayout,
+            AV_SAMPLE_FMT_FLT,
+            srcRate,
+            0,
+            nullptr);
+        av_channel_layout_uninit(&inLayout);
+        if (rc < 0 || sess.audioSwr == nullptr) {
+            throw std::runtime_error("swr_alloc_set_opts2(encoder) failed: " + avErrStr(rc));
+        }
+        if (const int initRc = swr_init(sess.audioSwr); initRc < 0) {
+            swr_free(&sess.audioSwr);
+            throw std::runtime_error("swr_init(encoder) failed: " + avErrStr(initRc));
+        }
+        sess.audioSwrInRate = sampleRate;
+        sess.audioSwrInChannels = channels;
+    }
+
+    const int maxOutSamples = static_cast<int>(swr_get_out_samples(sess.audioSwr, static_cast<int>(frameCount))) + 32;
+    std::vector<std::vector<float>> planarBufs(
+        static_cast<std::size_t>(dstChannels),
+        std::vector<float>(static_cast<std::size_t>(maxOutSamples), 0.0f));
+    std::vector<uint8_t*> outPtrs(static_cast<std::size_t>(dstChannels), nullptr);
+    for (int ch = 0; ch < dstChannels; ++ch) {
+        outPtrs[static_cast<std::size_t>(ch)] =
+            reinterpret_cast<uint8_t*>(planarBufs[static_cast<std::size_t>(ch)].data());
+    }
+    const auto* inPtr = reinterpret_cast<const uint8_t*>(interleavedSamples);
+    const int converted = swr_convert(
+        sess.audioSwr,
+        outPtrs.data(),
+        maxOutSamples,
+        &inPtr,
+        static_cast<int>(frameCount));
+    if (converted < 0) {
+        throw std::runtime_error("swr_convert(encoder) failed: " + avErrStr(converted));
+    }
+    if (converted > 0) {
+        const int newSize = av_audio_fifo_size(sess.audioFifo) + converted;
+        if (av_audio_fifo_realloc(sess.audioFifo, newSize) < 0) {
+            throw std::runtime_error("av_audio_fifo_realloc failed");
+        }
+        if (av_audio_fifo_write(sess.audioFifo, reinterpret_cast<void**>(outPtrs.data()), converted) < converted) {
+            throw std::runtime_error("av_audio_fifo_write failed");
+        }
+        sess.encodeAudioFifoChunks(false);
+    }
 }
 
 } // namespace stucanvas::graphics::ffmpeg_bridge

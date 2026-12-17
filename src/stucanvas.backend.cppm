@@ -1,5 +1,7 @@
 module;
 
+#include "designated_init_only.h"
+
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -37,6 +39,7 @@ enum class Easing : std::uint8_t { Linear, SmoothStep, EaseIn, EaseOut, EaseInOu
 [[nodiscard]] double applyEasing(double progress, Easing easing) noexcept;
 
 struct Clip {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<Clip> designatedInitOnly{};
     std::uint64_t id{};
     FrameTime start{};
     std::int64_t duration{1};

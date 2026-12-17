@@ -1,11 +1,14 @@
 cmake_minimum_required(VERSION 4.0)
 
 set(CMAKE_LINKER_TYPE MOLD CACHE STRING "Required linker")
-project(StuCanvasReborn VERSION 0.1.0 LANGUAGES C CXX)
+project(StuCanvasReborn VERSION 0.1.0 LANGUAGES C CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CUDA_STANDARD 23)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
@@ -168,6 +171,8 @@ target_link_libraries(stucanvas_geometry_backends PRIVATE
     ${OpenCASCADE_FoundationClasses_LIBRARIES}
     ${OpenCASCADE_ModelingData_LIBRARIES}
     ${OpenCASCADE_ModelingAlgorithms_LIBRARIES}
+    TKDESTEP
+    TKXSBase
 )
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -201,7 +206,12 @@ stucanvas_add_slang_stage("src/shaders/scanvas_sdf_lines.slang" vertex vertexMai
 stucanvas_add_slang_stage("src/shaders/scanvas_sdf_lines.slang" fragment fragmentMain scanvas_sdf_lines_frag kScanvasSdfLinesFragSpirv)
 stucanvas_add_slang_stage("src/shaders/scanvas_mesh.slang" vertex vertexMain scanvas_mesh_vert kScanvasMeshVertSpirv)
 stucanvas_add_slang_stage("src/shaders/scanvas_mesh.slang" fragment fragmentMain scanvas_mesh_frag kScanvasMeshFragSpirv)
-stucanvas_add_slang_stage("src/shaders/cycles_resolve.slang" compute computeMain cycles_resolve kCyclesResolveSpirv)
+stucanvas_add_slang_stage("src/shaders/scanvas_path_sample.slang" compute computeMain scanvas_path_sample kScanvasPathSampleSpirv)
+set(VORTEX_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/vortex EXCLUDE_FROM_ALL)
+
+stucanvas_add_slang_stage("src/shaders/scanvas_path_fill.slang" vertex vertexMain scanvas_path_fill_vert kScanvasPathFillVertSpirv)
+stucanvas_add_slang_stage("src/shaders/scanvas_path_fill.slang" fragment fragmentMain scanvas_path_fill_frag kScanvasPathFillFragSpirv)
 
 add_custom_command(
     OUTPUT ${STUCANVAS_BLEND_SPV} ${STUCANVAS_BLEND_HDR}
@@ -225,9 +235,12 @@ add_library(stucanvas_backend
     src/stucanvas.algebra.cpp
     src/stucanvas.backend.cpp
     src/stucanvas.geometry.cpp
+    src/stucanvas.geometry.svgx.cpp
+    src/stucanvas.geometry.vector_path.cpp
     src/stucanvas.art.cpp
     src/stucanvas.svgx.cpp
     src/stucanvas.graphics.cpp
+    src/stucanvas.sound.cpp
     src/stucanvas.physics.cpp
     src/stucanvas.vma_impl.cpp
     src/stucanvas.stb_impl.cpp
@@ -246,6 +259,7 @@ target_sources(stucanvas_backend
             src/stucanvas.art.cppm
             src/stucanvas.svgx.cppm
             src/stucanvas.graphics.cppm
+            src/stucanvas.sound.cppm
             src/stucanvas.physics.cppm
 )
 set_source_files_properties(src/stucanvas.stb_impl.cpp src/stucanvas.vma_impl.cpp PROPERTIES COMPILE_FLAGS "-w")
@@ -297,6 +311,7 @@ target_link_libraries(stucanvas_backend
         TBB::tbb
         cpptrace::cpptrace
         stucanvas_imgui
+        vortex::vortex
     PRIVATE
         stucanvas_geometry_backends
         stucanvas_physics_backends
@@ -324,6 +339,7 @@ target_link_libraries(stucanvas_backend
         webpmux
         avformat
         avcodec
+        swresample
         avutil
         SDL3::SDL3
 )
@@ -356,47 +372,14 @@ if(STUCANVAS_BUILD_TESTS)
     target_link_libraries(stucanvas_backend_tests PRIVATE stucanvas_backend)
     add_test(NAME stucanvas.backend COMMAND stucanvas_backend_tests)
 
-    add_executable(stucanvas_geometry_dag_tests tests/geometry_dag_tests.cpp)
-    target_compile_options(stucanvas_geometry_dag_tests PRIVATE -UNDEBUG)
-    target_link_libraries(stucanvas_geometry_dag_tests PRIVATE stucanvas_backend)
-    foreach(_dag_suite
-            scalars_primitives2d
-            constructions2d
-            primitives_constructions3d
-            plots_parametric_implicit
-            brep_primitives_ops
-            brep_advanced_ops
-            mesh_primitives_ops
-            mesh_processing_booleans
-            volume_vdb_conversions
-            mutations_invalidation_stateless
-            coverage_sentinel)
-        add_test(
-            NAME stucanvas.geometry.dag.${_dag_suite}
-            COMMAND stucanvas_geometry_dag_tests --suite ${_dag_suite})
-    endforeach()
+    add_executable(stucanvas_geometry_tests tests/geometry_tests.cpp)
+    target_compile_options(stucanvas_geometry_tests PRIVATE -UNDEBUG)
+    target_link_libraries(stucanvas_geometry_tests PRIVATE stucanvas_backend)
+    add_test(NAME stucanvas.geometry COMMAND stucanvas_geometry_tests)
 
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
-    add_test(
-        NAME stucanvas.geometry.dag.api_scan
-        COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_geometry_dag_coverage.py" "${CMAKE_CURRENT_SOURCE_DIR}")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    add_executable(stucanvas_designated_initializers_tests tests/designated_initializers_tests.cpp)
+    target_link_libraries(stucanvas_designated_initializers_tests PRIVATE stucanvas_backend)
+    add_test(NAME stucanvas.designated_initializers COMMAND stucanvas_designated_initializers_tests)
 
     add_executable(stucanvas_svgx_write_preview tests/svgx_write_preview.cpp)
     target_link_libraries(stucanvas_svgx_write_preview PRIVATE stucanvas_backend)
@@ -406,43 +389,6 @@ if(STUCANVAS_BUILD_TESTS)
 
     add_executable(stucanvas_riemann_hypothesis_video tests/riemann_hypothesis_video.cpp)
     target_link_libraries(stucanvas_riemann_hypothesis_video PRIVATE stucanvas_backend)
-
-    add_executable(stucanvas_cycles_native_art_tests tests/cycles_native_art_tests.cpp)
-    target_link_libraries(stucanvas_cycles_native_art_tests PRIVATE stucanvas_backend)
-    add_test(NAME stucanvas.cycles.native_art COMMAND stucanvas_cycles_native_art_tests)
-
-    add_executable(stucanvas_cycles_blender_parity_export tests/cycles_blender_parity_export.cpp)
-    target_link_libraries(stucanvas_cycles_blender_parity_export PRIVATE stucanvas_backend)
-    add_executable(stucanvas_cycles_ipc_test_worker tests/cycles_ipc_test_worker.cpp)
-    add_dependencies(stucanvas_cycles_native_art_tests stucanvas_cycles_ipc_test_worker)
-    add_test(NAME stucanvas.cycles.ipc COMMAND stucanvas_cycles_native_art_tests
-        --ipc-test $<TARGET_FILE:stucanvas_cycles_ipc_test_worker>)
-    set_tests_properties(stucanvas.cycles.ipc PROPERTIES TIMEOUT 15)
-
-    add_executable(stucanvas_cycles_graph_wire_tests tests/cycles_graph_wire_tests.cpp)
-    add_test(NAME stucanvas.cycles.graph_wire COMMAND stucanvas_cycles_graph_wire_tests)
-
-    add_executable(stucanvas_cycles_node_acceptance_part1_tests tests/cycles_node_acceptance_part1_tests.cpp)
-    target_link_libraries(stucanvas_cycles_node_acceptance_part1_tests PRIVATE stucanvas_backend)
-    add_test(NAME stucanvas.cycles.node_acceptance_part1 COMMAND stucanvas_cycles_node_acceptance_part1_tests)
-
-    add_executable(stucanvas_cycles_node_acceptance_part2_tests tests/cycles_node_acceptance_part2_tests.cpp)
-    target_link_libraries(stucanvas_cycles_node_acceptance_part2_tests PRIVATE stucanvas_backend)
-    add_test(NAME stucanvas.cycles.node_acceptance_part2 COMMAND stucanvas_cycles_node_acceptance_part2_tests)
-
-    add_executable(stucanvas_cycles_volume_showcase_export tests/cycles_volume_showcase_export.cpp)
-    target_link_libraries(stucanvas_cycles_volume_showcase_export PRIVATE stucanvas_backend)
-
-    add_executable(stucanvas_cycles_glass_morph_preview tests/cycles_glass_morph_preview.cpp)
-    target_link_libraries(stucanvas_cycles_glass_morph_preview PRIVATE stucanvas_backend)
-
-    add_executable(stucanvas_cycles_flow_fire_preview tests/cycles_flow_fire_preview.cpp)
-    target_link_libraries(stucanvas_cycles_flow_fire_preview PRIVATE stucanvas_backend)
-
-    add_executable(stucanvas_cycles_volume_showcase_preview tests/cycles_volume_showcase_preview.cpp)
-    target_link_libraries(stucanvas_cycles_volume_showcase_preview PRIVATE stucanvas_backend)
-
-
 
     add_executable(stucanvas_artistic_sculpt_preview tests/artistic_sculpt_preview.cpp)
     target_link_libraries(stucanvas_artistic_sculpt_preview PRIVATE stucanvas_backend)
@@ -456,6 +402,47 @@ if(STUCANVAS_BUILD_TESTS)
     add_executable(stucanvas_ref_recreation_video tests/ref_recreation_video.cpp)
     target_link_libraries(stucanvas_ref_recreation_video PRIVATE stucanvas_backend)
 
-    add_executable(stucanvas_tokamak_cycles_video tests/tokamak_cycles_video.cpp)
-    target_link_libraries(stucanvas_tokamak_cycles_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_sound_sync_2d_video tests/sound_sync_2d_video.cpp)
+    target_link_libraries(stucanvas_sound_sync_2d_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_ed25519_video tests/ed25519_video.cpp)
+    target_link_libraries(stucanvas_ed25519_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_vortex_astrolabe_preview tests/vortex_astrolabe_preview.cpp)
+    target_link_libraries(stucanvas_vortex_astrolabe_preview PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_vortex_drill_preview tests/vortex_drill_preview.cpp)
+    target_link_libraries(stucanvas_vortex_drill_preview PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_vortex_bushing_preview tests/vortex_bushing_preview.cpp)
+    target_link_libraries(stucanvas_vortex_bushing_preview PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_vortex_pumpjack_preview tests/vortex_pumpjack_preview.cpp)
+    target_link_libraries(stucanvas_vortex_pumpjack_preview PRIVATE stucanvas_backend)
+endif()
+
+option(STUCANVAS_BUILD_VIDEO1 "Build the video1 production renderer" OFF)
+if(STUCANVAS_BUILD_VIDEO1)
+    add_executable(stucanvas_heart_video video1/heart.cpp)
+    target_link_libraries(stucanvas_heart_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_f32_video video1/f32.cpp)
+    target_link_libraries(stucanvas_f32_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_f32_formula_video video1/f32_formula.cpp)
+    target_link_libraries(stucanvas_f32_formula_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_f32_range_video video1/f32_range.cpp)
+    target_link_libraries(stucanvas_f32_range_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_resistance_box_video video1/resistance_box.cpp)
+    target_link_libraries(stucanvas_resistance_box_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_explicit_plot_video video1/explicit_plot.cpp)
+    target_link_libraries(stucanvas_explicit_plot_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_marching_squares_video video1/marching_squares.cpp)
+    target_link_libraries(stucanvas_marching_squares_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_interval_plot_video video1/interval_plot.cpp)
+    target_link_libraries(stucanvas_interval_plot_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_de_video video1/differential_evolution.cpp)
+    target_link_libraries(stucanvas_de_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_turing_machine_video video1/turing_machine.cpp)
+    target_link_libraries(stucanvas_turing_machine_video PRIVATE stucanvas_backend)
+    add_executable(stucanvas_brep_viz_video video1/brep_visualization.cpp)
+    target_link_libraries(stucanvas_brep_viz_video PRIVATE stucanvas_backend)
 endif()

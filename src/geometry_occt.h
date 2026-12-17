@@ -52,15 +52,60 @@ int sc_occt_sweep_circle(double x0, double y0, double z0, double x1, double y1,
 int sc_occt_boolean(std::uint32_t shape_a, std::uint32_t shape_b,
                     std::uint8_t operation, double fuzzy_tolerance,
                     std::uint32_t* out_shape);
+using ScOcctEdgePredicate = bool (*)(std::uint32_t index,
+                                     double x0, double y0, double z0,
+                                     double xm, double ym, double zm,
+                                     double x1, double y1, double z1,
+                                     double length, void* user_data);
+using ScOcctFacePredicate = bool (*)(std::uint32_t index,
+                                     double cx, double cy, double cz,
+                                     double nx, double ny, double nz,
+                                     double area, void* user_data);
+
 int sc_occt_fillet_all(std::uint32_t shape, double radius,
                        std::uint32_t* out_shape);
+int sc_occt_fillet_selected(std::uint32_t shape, double radius,
+                            ScOcctEdgePredicate pred, void* user_data,
+                            std::uint32_t* out_shape);
 int sc_occt_chamfer_all(std::uint32_t shape, double distance,
                         std::uint32_t* out_shape);
+int sc_occt_chamfer_selected(std::uint32_t shape, double distance,
+                             ScOcctEdgePredicate pred, void* user_data,
+                             std::uint32_t* out_shape);
 int sc_occt_draft_face(std::uint32_t shape, std::uint32_t face_index,
                        double angle_radians, double neutral_z,
                        std::uint32_t* out_shape);
+int sc_occt_draft_selected(std::uint32_t shape,
+                           double px, double py, double pz,
+                           double dx, double dy, double dz,
+                           double angle_radians,
+                           ScOcctFacePredicate pred, void* user_data,
+                           std::uint32_t* out_shape);
+int sc_occt_rotate_around_axis(std::uint32_t shape,
+                               double px, double py, double pz,
+                               double dx, double dy, double dz,
+                               double angle_deg,
+                               std::uint32_t* out_shape);
+int sc_occt_array_linear(std::uint32_t shape, std::uint32_t count,
+                         double sx, double sy, double sz,
+                         std::uint32_t* out_shape);
+int sc_occt_array_radial(std::uint32_t shape, std::uint32_t count,
+                         double px, double py, double pz,
+                         double dx, double dy, double dz,
+                         double total_angle_rad,
+                         std::uint32_t* out_shape);
+int sc_occt_helical_sweep(double px, double py, double pz,
+                          double dx, double dy, double dz,
+                          const double* profile_rz, std::uint64_t point_count,
+                          double pitch, double length,
+                          std::uint32_t* out_shape);
+int sc_occt_compound(const std::uint32_t* shapes, std::uint64_t count,
+                     std::uint32_t* out_shape);
 int sc_occt_shell_face(std::uint32_t shape, std::uint32_t face_index,
                        double thickness, std::uint32_t* out_shape);
+int sc_occt_shell_selected(std::uint32_t shape, double thickness,
+                           ScOcctFacePredicate pred, void* user_data,
+                           std::uint32_t* out_shape);
 int sc_occt_transform(std::uint32_t shape, double tx, double ty, double tz,
                       double rx_deg, double ry_deg, double rz_deg,
                       double uniform_scale, std::uint32_t* out_shape);
@@ -85,6 +130,9 @@ int sc_occt_tangent_plane_at_point(std::uint32_t shape, double px, double py, do
                                    double* out_px, double* out_py, double* out_pz,
                                    double* out_nx, double* out_ny, double* out_nz);
 int sc_occt_export_brep(std::uint32_t shape, const char* file_path);
+int sc_occt_import_brep(const char* file_path, std::uint32_t* out_shape);
+int sc_occt_export_step(std::uint32_t shape, const char* file_path);
+int sc_occt_import_step(const char* file_path, std::uint32_t* out_shape);
 
 int sc_occt_parametric_curve_2d(
     double (*eval_x)(double t, void* user),

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{BufReader, BufWriter};
@@ -405,6 +405,63 @@ impl World for StuCanvasTypstWorld {
     }
 }
 
+// Keep Typst's native label and expose it as a standard SVG ID for usvg.
+fn add_typst_label_ids(svg: String) -> Result<String, String> {
+    const LABEL: &str = "data-typst-label";
+    if !svg.contains(LABEL) {
+        return Ok(svg);
+    }
+    let doc = usvg::roxmltree::Document::parse(&svg)
+        .map_err(|err| format!("Could not read Typst SVG labels: {err}"))?;
+    let mut used_ids: HashSet<String> = doc
+        .descendants()
+        .filter_map(|node| node.attribute("id").map(str::to_owned))
+        .collect();
+    let groups = doc.descendants().filter(|node| {
+        node.has_tag_name(("http://www.w3.org/2000/svg", "g")) && !node.has_attribute("id")
+    });
+    let labels: Vec<_> = groups
+        .filter_map(|node| node.attribute_node(LABEL))
+        .filter(|label| !label.value().is_empty())
+        .map(|label| {
+            // SVG IDs cannot contain ASCII whitespace.
+            let id = label.value().replace([' ', '\t', '\n', '\r'], "_");
+            (label.range().end, id)
+        })
+        .collect();
+    let reserved: HashSet<_> = labels.iter().map(|(_, id)| id.as_str()).collect();
+    let mut next_suffix = HashMap::<&str, usize>::new();
+    let mut insertions = Vec::with_capacity(labels.len());
+    for (offset, base) in &labels {
+        let mut id = base.clone();
+        if !used_ids.insert(id.clone()) {
+            let suffix = next_suffix.entry(base).or_insert(2);
+            loop {
+                id = format!("{base}-{suffix}");
+                *suffix += 1;
+                if !reserved.contains(id.as_str()) && used_ids.insert(id.clone()) {
+                    break;
+                }
+            }
+        }
+        let escaped = id.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+        insertions.push((*offset, format!(" id=\"{escaped}\"")));
+    }
+    if insertions.is_empty() {
+        return Ok(svg);
+    }
+    let extra_bytes: usize = insertions.iter().map(|(_, attr)| attr.len()).sum();
+    let mut output = String::with_capacity(svg.len() + extra_bytes);
+    let mut start = 0;
+    for (offset, attr) in insertions {
+        output.push_str(&svg[start..offset]);
+        output.push_str(&attr);
+        start = offset;
+    }
+    output.push_str(&svg[start..]);
+    Ok(output)
+}
+
 pub fn compile_world_to_svg(world: &StuCanvasTypstWorld, page_index: i32) -> Result<String, String> {
     let warned = typst::compile::<PagedDocument>(world);
     let doc = warned.output.map_err(|errs| {
@@ -433,7 +490,7 @@ pub fn compile_world_to_svg(world: &StuCanvasTypstWorld, page_index: i32) -> Res
         }
     };
     comemo::evict(10);
-    res
+    res.and_then(add_typst_label_ids)
 }
 
 #[derive(Clone, Eq, PartialEq, Hash)]

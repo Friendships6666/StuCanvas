@@ -17,6 +17,9 @@ namespace {
 
 using namespace stucanvas::graphics;
 using namespace stucanvas::svgx;
+using stucanvas::geometry::SvgXWriteAnimationConfig;
+using stucanvas::geometry::SvgXWriteEasing;
+using stucanvas::geometry::SvgXWriteOrder;
 
 constexpr double kPi = 3.14159265358979323846;
 
@@ -205,15 +208,25 @@ SvgXDocument buildTypstBanner(const std::string& typstBody,
                               double targetWidthFrac,
                               double posXFrac,
                               double posYFrac) {
-    SvgXDocument raw = createSVGXFromTypstString(
-        typstBody, SvgXRect{0.0, 0.0, canvasW * targetWidthFrac, canvasH});
+    SvgXDocument raw = createSVGXFromTypstString({
+        .typstUtf8 = typstBody,
+        .targetCanvasRect = {.maxX = canvasW * targetWidthFrac, .maxY = canvasH},
+    });
     SvgXDocument out{};
     out.width = canvasW;
     out.height = canvasH;
     out.root.payload = SvgXGroup{};
     if (raw.width > 1.0 && raw.height > 1.0) {
         const double scale = (canvasW * targetWidthFrac) / raw.width;
-        setSvgXNodeTransform(raw.root, SvgXTransform{scale, 0.0, 0.0, scale, canvasW * posXFrac, canvasH * posYFrac});
+        stucanvas::geometry::GeoArtDag placement;
+        const auto source = placement.createSvgX(std::move(raw));
+        const auto placed = placement.createSvgXTransform({
+            .svgxNodeId = source,
+            .transform = {.sx = scale, .sy = scale, .tx = canvasW * posXFrac, .ty = canvasH * posYFrac},
+            .replaceExisting = true,
+        });
+        placement.evaluate();
+        raw = placement.svgx(placed);
         out.root.asGroup().children.push_back(std::move(raw.root));
     }
     return out;

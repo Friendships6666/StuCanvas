@@ -1,9 +1,15 @@
 #include "geometry_occt.h"
 #include "geometry_backends.h"
 
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepLib.hxx>
+#include <BRepOffsetAPI_MakePipeShell.hxx>
+#include <Geom2d_Line.hxx>
+#include <Geom_CylindricalSurface.hxx>
+#include <TopoDS_Compound.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
@@ -33,10 +39,14 @@
 #include <BRepPrimAPI_MakeTorus.hxx>
 #include <BRepPrimAPI_MakeWedge.hxx>
 #include <BRepTools.hxx>
+#include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
+#include <STEPControl_Reader.hxx>
+#include <STEPControl_Writer.hxx>
 #include <GProp_GProps.hxx>
 #include <GeomAPI_PointsToBSpline.hxx>
 #include <GeomAPI_PointsToBSplineSurface.hxx>
+#include <GeomAPI_ProjectPointOnSurf.hxx>
 #include <Geom2dAPI_PointsToBSpline.hxx>
 #include <Geom2dAdaptor_Curve.hxx>
 #include <GCPnts_QuasiUniformDeflection.hxx>
@@ -383,6 +393,42 @@ extern "C" int sc_occt_fillet_all(std::uint32_t shape_id, double radius,
     } catch (...) { return 4; }
 }
 
+extern "C" int sc_occt_fillet_selected(std::uint32_t shape_id, double radius,
+                                        ScOcctEdgePredicate pred, void* user_data,
+                                        std::uint32_t* out_shape) {
+    if (!out_shape || !valid_positive(radius)) return 1;
+    if (!pred) return sc_occt_fillet_all(shape_id, radius, out_shape);
+    try {
+        TopoDS_Shape shape; if (!load_shape(shape_id, shape)) return 2;
+        TopTools_IndexedMapOfShape edgeMap;
+        TopExp::MapShapes(shape, TopAbs_EDGE, edgeMap);
+        BRepFilletAPI_MakeFillet op(shape);
+        int count = 0;
+        for (Standard_Integer i = 1; i <= edgeMap.Extent(); ++i) {
+            const TopoDS_Edge& edge = TopoDS::Edge(edgeMap(i));
+            BRepAdaptor_Curve curve(edge);
+            const double u0 = curve.FirstParameter();
+            const double u1 = curve.LastParameter();
+            const gp_Pnt p0 = curve.Value(u0);
+            const gp_Pnt pm = curve.Value(0.5 * (u0 + u1));
+            const gp_Pnt p1 = curve.Value(u1);
+            GProp_GProps props;
+            BRepGProp::LinearProperties(edge, props);
+            if (pred(static_cast<std::uint32_t>(i - 1),
+                     p0.X(), p0.Y(), p0.Z(),
+                     pm.X(), pm.Y(), pm.Z(),
+                     p1.X(), p1.Y(), p1.Z(),
+                     props.Mass(), user_data)) {
+                op.Add(radius, edge);
+                ++count;
+            }
+        }
+        if (count == 0) return store_shape(shape, out_shape);
+        op.Build(); if (!op.IsDone()) return 3;
+        return store_shape(op.Shape(), out_shape);
+    } catch (...) { return 4; }
+}
+
 extern "C" int sc_occt_chamfer_all(std::uint32_t shape_id, double distance,
                                     std::uint32_t* out_shape) {
     if (!valid_positive(distance)) return 1;
@@ -391,6 +437,42 @@ extern "C" int sc_occt_chamfer_all(std::uint32_t shape_id, double distance,
         BRepFilletAPI_MakeChamfer op(shape);
         for (TopExp_Explorer it(shape, TopAbs_EDGE); it.More(); it.Next())
             op.Add(distance, TopoDS::Edge(it.Current()));
+        op.Build(); if (!op.IsDone()) return 3;
+        return store_shape(op.Shape(), out_shape);
+    } catch (...) { return 4; }
+}
+
+extern "C" int sc_occt_chamfer_selected(std::uint32_t shape_id, double distance,
+                                         ScOcctEdgePredicate pred, void* user_data,
+                                         std::uint32_t* out_shape) {
+    if (!out_shape || !valid_positive(distance)) return 1;
+    if (!pred) return sc_occt_chamfer_all(shape_id, distance, out_shape);
+    try {
+        TopoDS_Shape shape; if (!load_shape(shape_id, shape)) return 2;
+        TopTools_IndexedMapOfShape edgeMap;
+        TopExp::MapShapes(shape, TopAbs_EDGE, edgeMap);
+        BRepFilletAPI_MakeChamfer op(shape);
+        int count = 0;
+        for (Standard_Integer i = 1; i <= edgeMap.Extent(); ++i) {
+            const TopoDS_Edge& edge = TopoDS::Edge(edgeMap(i));
+            BRepAdaptor_Curve curve(edge);
+            const double u0 = curve.FirstParameter();
+            const double u1 = curve.LastParameter();
+            const gp_Pnt p0 = curve.Value(u0);
+            const gp_Pnt pm = curve.Value(0.5 * (u0 + u1));
+            const gp_Pnt p1 = curve.Value(u1);
+            GProp_GProps props;
+            BRepGProp::LinearProperties(edge, props);
+            if (pred(static_cast<std::uint32_t>(i - 1),
+                     p0.X(), p0.Y(), p0.Z(),
+                     pm.X(), pm.Y(), pm.Z(),
+                     p1.X(), p1.Y(), p1.Z(),
+                     props.Mass(), user_data)) {
+                op.Add(distance, edge);
+                ++count;
+            }
+        }
+        if (count == 0) return store_shape(shape, out_shape);
         op.Build(); if (!op.IsDone()) return 3;
         return store_shape(op.Shape(), out_shape);
     } catch (...) { return 4; }
@@ -490,6 +572,190 @@ extern "C" int sc_occt_draft_face(std::uint32_t shape_id, std::uint32_t face_ind
     } catch (...) { return 6; }
 }
 
+extern "C" int sc_occt_draft_selected(std::uint32_t shape_id,
+                                       double px, double py, double pz,
+                                       double dx, double dy, double dz,
+                                       double angle_radians,
+                                       ScOcctFacePredicate pred, void* user_data,
+                                       std::uint32_t* out_shape) {
+    if (!out_shape || !valid_finite(angle_radians) || angle_radians == 0.0) return 1;
+    const double dLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dLen <= 1e-12) return 1;
+    if (!pred) return sc_occt_draft_face(shape_id, 0U, angle_radians, pz, out_shape);
+    try {
+        TopoDS_Shape shape; if (!load_shape(shape_id, shape)) return 2;
+        TopTools_IndexedMapOfShape faceMap;
+        TopExp::MapShapes(shape, TopAbs_FACE, faceMap);
+        BRepOffsetAPI_DraftAngle op(shape);
+        const gp_Dir pullDir(dx / dLen, dy / dLen, dz / dLen);
+        const gp_Pln neutralPln(gp_Pnt(px, py, pz), pullDir);
+        int count = 0;
+        for (Standard_Integer i = 1; i <= faceMap.Extent(); ++i) {
+            const TopoDS_Face& face = TopoDS::Face(faceMap(i));
+            GProp_GProps props;
+            BRepGProp::SurfaceProperties(face, props);
+            const gp_Pnt c = props.CentreOfMass();
+            double uMin = 0.0, uMax = 0.0, vMin = 0.0, vMax = 0.0;
+            BRepTools::UVBounds(face, uMin, uMax, vMin, vMax);
+            BRepGProp_Face fprop(face);
+            gp_Pnt pEval;
+            gp_Vec n(0.0, 0.0, 1.0);
+            fprop.Normal(0.5 * (uMin + uMax), 0.5 * (vMin + vMax), pEval, n);
+            if (n.Magnitude() > 1e-12) n.Normalize();
+            if (pred(static_cast<std::uint32_t>(i - 1),
+                     c.X(), c.Y(), c.Z(),
+                     n.X(), n.Y(), n.Z(),
+                     props.Mass(), user_data)) {
+                op.Add(face, pullDir, angle_radians, neutralPln);
+                if (!op.AddDone()) return 4;
+                ++count;
+            }
+        }
+        if (count == 0) return store_shape(shape, out_shape);
+        op.Build();
+        if (!op.IsDone()) return 5;
+        return store_shape(op.Shape(), out_shape);
+    } catch (...) { return 6; }
+}
+
+extern "C" int sc_occt_rotate_around_axis(std::uint32_t shape_id,
+                                           double px, double py, double pz,
+                                           double dx, double dy, double dz,
+                                           double angle_deg,
+                                           std::uint32_t* out_shape) {
+    if (!out_shape || !valid_finite(angle_deg)) return 1;
+    const double dLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dLen <= 1e-12) return 1;
+    try {
+        TopoDS_Shape shape; if (!load_shape(shape_id, shape)) return 2;
+        gp_Trsf trsf;
+        trsf.SetRotation(gp_Ax1(gp_Pnt(px, py, pz), gp_Dir(dx / dLen, dy / dLen, dz / dLen)),
+                         angle_deg * (3.14159265358979323846 / 180.0));
+        BRepBuilderAPI_Transform op(shape, trsf, Standard_True);
+        if (!op.IsDone()) return 3;
+        return store_shape(op.Shape(), out_shape);
+    } catch (...) { return 4; }
+}
+
+extern "C" int sc_occt_array_linear(std::uint32_t shape_id, std::uint32_t count,
+                                    double sx, double sy, double sz,
+                                    std::uint32_t* out_shape) {
+    if (!out_shape || count == 0U || !valid_point(sx, sy, sz)) return 1;
+    try {
+        TopoDS_Shape shape; if (!load_shape(shape_id, shape)) return 2;
+        TopoDS_Compound comp;
+        BRep_Builder builder;
+        builder.MakeCompound(comp);
+        for (std::uint32_t k = 0; k < count; ++k) {
+            gp_Trsf trsf;
+            trsf.SetTranslation(gp_Vec(sx * k, sy * k, sz * k));
+            BRepBuilderAPI_Transform op(shape, trsf, Standard_True);
+            if (!op.IsDone()) return 3;
+            builder.Add(comp, op.Shape());
+        }
+        return store_shape(comp, out_shape);
+    } catch (...) { return 4; }
+}
+
+extern "C" int sc_occt_array_radial(std::uint32_t shape_id, std::uint32_t count,
+                                    double px, double py, double pz,
+                                    double dx, double dy, double dz,
+                                    double total_angle_rad,
+                                    std::uint32_t* out_shape) {
+    if (!out_shape || count == 0U || !valid_finite(total_angle_rad)) return 1;
+    const double dLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dLen <= 1e-12) return 1;
+    try {
+        TopoDS_Shape shape; if (!load_shape(shape_id, shape)) return 2;
+        const gp_Ax1 ax(gp_Pnt(px, py, pz), gp_Dir(dx / dLen, dy / dLen, dz / dLen));
+        TopoDS_Compound comp;
+        BRep_Builder builder;
+        builder.MakeCompound(comp);
+        for (std::uint32_t k = 0; k < count; ++k) {
+            const double ang = total_angle_rad * static_cast<double>(k) / static_cast<double>(count);
+            gp_Trsf trsf;
+            trsf.SetRotation(ax, ang);
+            BRepBuilderAPI_Transform op(shape, trsf, Standard_True);
+            if (!op.IsDone()) return 3;
+            builder.Add(comp, op.Shape());
+        }
+        return store_shape(comp, out_shape);
+    } catch (...) { return 4; }
+}
+
+extern "C" int sc_occt_helical_sweep(double px, double py, double pz,
+                                     double dx, double dy, double dz,
+                                     const double* profile_rz, std::uint64_t point_count,
+                                     double pitch, double length,
+                                     std::uint32_t* out_shape) {
+    if (!out_shape || !profile_rz || point_count < 3 || !valid_positive(pitch) || !valid_positive(length)) return 1;
+    const double dLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dLen <= 1e-12) return 1;
+    try {
+        const gp_Dir w(dx / dLen, dy / dLen, dz / dLen);
+        const gp_Ax3 ax3(gp_Pnt(px, py, pz), w);
+        const gp_Ax2 ax2(gp_Pnt(px, py, pz), w);
+
+        // Compute mean radius for the guiding cylindrical helix
+        double meanR = 0.0;
+        for (std::uint64_t i = 0; i < point_count; ++i) {
+            meanR += profile_rz[i * 2 + 0];
+        }
+        meanR /= static_cast<double>(point_count);
+        if (!valid_positive(meanR)) return 1;
+
+        constexpr double kTwoPi = 6.28318530717958647692;
+        const double turns = length / pitch;
+        const double uEnd = kTwoPi * turns;
+        const double vEnd = length;
+        Handle(Geom_CylindricalSurface) cyl = new Geom_CylindricalSurface(ax3, meanR);
+        Handle(Geom2d_Line) line2d = new Geom2d_Line(gp_Pnt2d(0.0, 0.0), gp_Dir2d(uEnd, vEnd));
+        const double paramLen = std::hypot(uEnd, vEnd);
+        TopoDS_Edge helixEdge = BRepBuilderAPI_MakeEdge(line2d, cyl, 0.0, paramLen).Edge();
+        BRepLib::BuildCurve3d(helixEdge);
+        TopoDS_Wire spineWire = BRepBuilderAPI_MakeWire(helixEdge).Wire();
+
+        // Build closed profile wire in the local X-Z plane of ax3 (r along XDir, z along Direction)
+        const gp_Vec xDir(ax3.XDirection());
+        const gp_Vec zDir(ax3.Direction());
+        const gp_Pnt origin(px, py, pz);
+        BRepBuilderAPI_MakePolygon poly;
+        for (std::uint64_t i = 0; i < point_count; ++i) {
+            const double r = profile_rz[i * 2 + 0];
+            const double z = profile_rz[i * 2 + 1];
+            if (!valid_finite(r) || !valid_finite(z)) return 1;
+            const gp_Pnt pt = origin.Translated(xDir * r + zDir * z);
+            poly.Add(pt);
+        }
+        poly.Close();
+        if (!poly.IsDone()) return 2;
+
+        BRepOffsetAPI_MakePipeShell pipe(spineWire);
+        pipe.SetMode(gp_Dir(w)); // Frenet/binormal locked to helix axis -> no twisting of thread profile!
+        pipe.Add(poly.Wire(), Standard_False, Standard_True);
+        pipe.Build();
+        if (!pipe.IsDone()) return 3;
+        pipe.MakeSolid();
+        return store_shape(pipe.Shape(), out_shape);
+    } catch (...) { return 4; }
+}
+
+extern "C" int sc_occt_compound(const std::uint32_t* shapes, std::uint64_t count,
+                                std::uint32_t* out_shape) {
+    if (!out_shape || (!shapes && count > 0)) return 1;
+    try {
+        TopoDS_Compound comp;
+        BRep_Builder builder;
+        builder.MakeCompound(comp);
+        for (std::uint64_t i = 0; i < count; ++i) {
+            TopoDS_Shape s;
+            if (!load_shape(shapes[i], s)) return 2;
+            builder.Add(comp, s);
+        }
+        return store_shape(comp, out_shape);
+    } catch (...) { return 3; }
+}
+
 extern "C" int sc_occt_shell_face(std::uint32_t shape_id, std::uint32_t face_index,
                                     double thickness, std::uint32_t* out_shape) {
     if (!out_shape || !valid_positive(thickness)) return 1;
@@ -507,6 +773,44 @@ extern "C" int sc_occt_shell_face(std::uint32_t shape_id, std::uint32_t face_ind
         if (selected.IsNull()) return 3;
         TopTools_ListOfShape closing_faces;
         closing_faces.Append(selected);
+        BRepOffsetAPI_MakeThickSolid op;
+        op.MakeThickSolidByJoin(shape, closing_faces, -thickness, 1e-4);
+        if (!op.IsDone()) return 4;
+        return store_shape(op.Shape(), out_shape);
+    } catch (...) { return 5; }
+}
+
+extern "C" int sc_occt_shell_selected(std::uint32_t shape_id, double thickness,
+                                       ScOcctFacePredicate pred, void* user_data,
+                                       std::uint32_t* out_shape) {
+    if (!out_shape || !valid_positive(thickness)) return 1;
+    if (!pred) return sc_occt_shell_face(shape_id, 0U, thickness, out_shape);
+    try {
+        TopoDS_Shape shape;
+        if (!load_shape(shape_id, shape)) return 2;
+        TopTools_IndexedMapOfShape faceMap;
+        TopExp::MapShapes(shape, TopAbs_FACE, faceMap);
+        TopTools_ListOfShape closing_faces;
+        for (Standard_Integer i = 1; i <= faceMap.Extent(); ++i) {
+            const TopoDS_Face& face = TopoDS::Face(faceMap(i));
+            GProp_GProps props;
+            BRepGProp::SurfaceProperties(face, props);
+            const gp_Pnt c = props.CentreOfMass();
+            double uMin = 0.0, uMax = 0.0, vMin = 0.0, vMax = 0.0;
+            BRepTools::UVBounds(face, uMin, uMax, vMin, vMax);
+            BRepGProp_Face fprop(face);
+            gp_Pnt pEval;
+            gp_Vec n(0.0, 0.0, 1.0);
+            fprop.Normal(0.5 * (uMin + uMax), 0.5 * (vMin + vMax), pEval, n);
+            if (n.Magnitude() > 1e-12) n.Normalize();
+            if (pred(static_cast<std::uint32_t>(i - 1),
+                     c.X(), c.Y(), c.Z(),
+                     n.X(), n.Y(), n.Z(),
+                     props.Mass(), user_data)) {
+                closing_faces.Append(face);
+            }
+        }
+        if (closing_faces.IsEmpty()) return store_shape(shape, out_shape);
         BRepOffsetAPI_MakeThickSolid op;
         op.MakeThickSolidByJoin(shape, closing_faces, -thickness, 1e-4);
         if (!op.IsDone()) return 4;
@@ -579,7 +883,7 @@ extern "C" int sc_occt_pipe_bspline(const double* points_xyz, std::uint64_t poin
         gp_Circ circ(gp_Ax2(p0, gp_Dir(d1)), radius);
         TopoDS_Face profile = BRepBuilderAPI_MakeFace(BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(circ).Edge()).Wire()).Face();
 
-        BRepOffsetAPI_MakePipe pipe(spineWire, profile);
+        BRepOffsetAPI_MakePipe pipe(spineWire, profile, GeomFill_IsDiscreteTrihedron);
         pipe.Build();
         if (!pipe.IsDone()) return 3;
         return store_shape(pipe.Shape(), out_shape);
@@ -737,16 +1041,14 @@ extern "C" int sc_occt_tangent_plane_at_point(std::uint32_t shape_id, double px,
         *out_pz = closest.Z();
 
         gp_Vec normal(0.0, 0.0, 1.0);
-        TopoDS_Shape support = dist.SupportOnShape2(1);
-        if (support.ShapeType() == TopAbs_FACE) {
-            const TopoDS_Face face = TopoDS::Face(support);
+        if (dist.SupportTypeShape2(1) == BRepExtrema_IsInFace) {
+            const TopoDS_Face face = TopoDS::Face(dist.SupportOnShape2(1));
             double u = 0.0, v = 0.0;
             dist.ParOnFaceS2(1, u, v);
             BRepGProp_Face prop(face);
             gp_Pnt pEval;
             prop.Normal(u, v, pEval, normal);
         } else {
-            // Find closest face on shape if support was an edge/vertex
             double bestD2 = 1e300;
             for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More(); exp.Next()) {
                 const TopoDS_Face face = TopoDS::Face(exp.Current());
@@ -754,7 +1056,14 @@ extern "C" int sc_occt_tangent_plane_at_point(std::uint32_t shape_id, double px,
                 if (fdist.IsDone() && fdist.NbSolution() > 0 && fdist.Value() < bestD2) {
                     bestD2 = fdist.Value();
                     double u = 0.0, v = 0.0;
-                    fdist.ParOnFaceS2(1, u, v);
+                    if (fdist.SupportTypeShape2(1) == BRepExtrema_IsInFace) {
+                        fdist.ParOnFaceS2(1, u, v);
+                    } else {
+                        GeomAPI_ProjectPointOnSurf proj(closest, BRep_Tool::Surface(face));
+                        if (proj.NbPoints() > 0) {
+                            proj.LowerDistanceParameters(u, v);
+                        }
+                    }
                     BRepGProp_Face prop(face);
                     gp_Pnt pEval;
                     prop.Normal(u, v, pEval, normal);
@@ -777,6 +1086,40 @@ extern "C" int sc_occt_export_brep(std::uint32_t shape_id, const char* file_path
         if (!load_shape(shape_id, shape)) return 2;
         return BRepTools::Write(shape, file_path) ? 0 : 3;
     } catch (...) { return 4; }
+}
+
+extern "C" int sc_occt_import_brep(const char* file_path, std::uint32_t* out_shape) {
+    if (!out_shape || !file_path || file_path[0] == '\0') return 1;
+    try {
+        TopoDS_Shape shape;
+        BRep_Builder builder;
+        if (!BRepTools::Read(shape, file_path, builder) || shape.IsNull()) return 2;
+        return store_shape(shape, out_shape);
+    } catch (...) { return 3; }
+}
+
+extern "C" int sc_occt_export_step(std::uint32_t shape_id, const char* file_path) {
+    if (!file_path || file_path[0] == '\0') return 1;
+    try {
+        TopoDS_Shape shape;
+        if (!load_shape(shape_id, shape)) return 2;
+        STEPControl_Writer writer;
+        if (writer.Transfer(shape, STEPControl_AsIs) != IFSelect_RetDone) return 3;
+        return (writer.Write(file_path) == IFSelect_RetDone) ? 0 : 4;
+    } catch (...) { return 5; }
+}
+
+extern "C" int sc_occt_import_step(const char* file_path, std::uint32_t* out_shape) {
+    if (!out_shape || !file_path || file_path[0] == '\0') return 1;
+    try {
+        STEPControl_Reader reader;
+        if (reader.ReadFile(file_path) != IFSelect_RetDone) return 2;
+        const Standard_Integer transferred = reader.TransferRoots();
+        if (transferred <= 0) return 3;
+        TopoDS_Shape shape = reader.OneShape();
+        if (shape.IsNull()) return 4;
+        return store_shape(shape, out_shape);
+    } catch (...) { return 5; }
 }
 
 extern "C" void sc_occt_release_shape(std::uint32_t shape_id) {
