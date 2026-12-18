@@ -127,6 +127,17 @@ enum class PlatonicKind : std::uint8_t {
     Icosahedron = 4
 };
 enum class VolumeFieldKind : std::uint8_t { Fog = 0, LevelSet = 1 };
+enum class SvgXAlign : std::uint8_t {
+    Center = 0,
+    TopLeft = 1,
+    TopCenter = 2,
+    TopRight = 3,
+    CenterLeft = 4,
+    CenterRight = 5,
+    BottomLeft = 6,
+    BottomCenter = 7,
+    BottomRight = 8
+};
 enum class BooleanOperation : std::uint8_t { Union, Difference, Intersection };
 enum class MeshBooleanMode : std::uint8_t { FastManifold, RobustCGAL };
 enum class GeometryExportFormat : std::uint8_t { Obj = 0, Stl = 1, Ply = 2, Step = 3, Brep = 4 };
@@ -929,8 +940,20 @@ public:
     [[nodiscard]] static SvgX2d fromRectangle(const Rectangle2d& r, stucanvas::svgx::SvgXColor stroke = {255, 255, 255, 255}, double strokeWidth = 2.0);
     [[nodiscard]] static SvgX2d fromSegment(const Segment2d& s, stucanvas::svgx::SvgXColor stroke = {255, 255, 255, 255}, double strokeWidth = 2.0);
     [[nodiscard]] static SvgX2d fromLineSegments(const LineSegments2d& segs, stucanvas::svgx::SvgXColor stroke = {255, 255, 255, 255}, double strokeWidth = 2.0);
+    [[nodiscard]] static SvgX2d merge(std::span<const SvgX2d> items);
+    [[nodiscard]] static SvgX2d layoutRow(std::span<const SvgX2d> items, double gap = 0.0, SvgXAlign verticalAlign = SvgXAlign::Center);
+    [[nodiscard]] static SvgX2d layoutColumn(std::span<const SvgX2d> items, double gap = 0.0, SvgXAlign horizontalAlign = SvgXAlign::Center);
 
     template <typename Self> [[nodiscard]] SvgX2d transform(this Self&& self, const stucanvas::svgx::SvgXTransform& tx, std::string_view targetId = {}, bool replaceExisting = false) { SvgX2d o = std::forward<Self>(self); o.applyTransformImpl(tx, targetId, replaceExisting); return o; }
+    template <typename Self> [[nodiscard]] SvgX2d translate(this Self&& self, Point2d delta) { return std::forward<Self>(self).transform({.sx = 1.0, .sy = 1.0, .tx = delta.x, .ty = delta.y}); }
+    template <typename Self> [[nodiscard]] SvgX2d scale(this Self&& self, double uniform) { return std::forward<Self>(self).transform({.sx = uniform, .sy = uniform}); }
+    template <typename Self> [[nodiscard]] SvgX2d scale(this Self&& self, Point2d factors) { return std::forward<Self>(self).transform({.sx = factors.x, .sy = factors.y}); }
+    template <typename Self> [[nodiscard]] SvgX2d rotate(this Self&& self, double angleDeg) { return std::forward<Self>(self).rotateAround({0.0, 0.0}, angleDeg); }
+    template <typename Self> [[nodiscard]] SvgX2d rotateAround(this Self&& self, Point2d pivot, double angleDeg) { SvgX2d o = std::forward<Self>(self); o.applyRotateAroundImpl(pivot, angleDeg); return o; }
+    template <typename Self> [[nodiscard]] SvgX2d placeAt(this Self&& self, Point2d target, SvgXAlign anchor = SvgXAlign::Center) { SvgX2d o = std::forward<Self>(self); o.applyPlaceAtImpl(target, anchor); return o; }
+    template <typename Self> [[nodiscard]] SvgX2d fitInto(this Self&& self, const Rectangle2d& rect, SvgXAlign align = SvgXAlign::Center, bool preserveAspect = true) { SvgX2d o = std::forward<Self>(self); o.applyFitIntoImpl(rect, align, preserveAspect); return o; }
+    template <typename Self> [[nodiscard]] SvgX2d alignIn(this Self&& self, const Rectangle2d& container, SvgXAlign align = SvgXAlign::Center, Point2d offset = {}) { SvgX2d o = std::forward<Self>(self); o.applyAlignInImpl(container, align, offset); return o; }
+    template <typename Self> [[nodiscard]] SvgX2d alignTo(this Self&& self, const SvgX2d& other, SvgXAlign selfAnchor, SvgXAlign otherAnchor, Point2d offset = {}) { SvgX2d o = std::forward<Self>(self); o.applyAlignToImpl(other, selfAnchor, otherAnchor, offset); return o; }
     template <typename Self> [[nodiscard]] SvgX2d write(this Self&& self, double progress, const SvgXWriteAnimationConfig& cfg = {}) { SvgX2d o = std::forward<Self>(self); o.applyWriteImpl(progress, cfg); return o; }
     template <typename Self> [[nodiscard]] SvgX2d warp(this Self&& self, const SvgXWarpConfig& cfg) { SvgX2d o = std::forward<Self>(self); o.applyWarpImpl(cfg); return o; }
     template <typename Self> [[nodiscard]] SvgX2d localWarp(this Self&& self, const SvgXLocalWarpConfig& cfg) { SvgX2d o = std::forward<Self>(self); o.applyLocalWarpImpl(cfg); return o; }
@@ -941,6 +964,11 @@ public:
     template <typename Self> [[nodiscard]] SvgX2d morphTo(this Self&& self, const SvgX2d& target, const SvgXMorphConfig& cfg) { SvgX2d o = std::forward<Self>(self); o.applyMorphImpl(target, cfg); return o; }
     template <typename Self> [[nodiscard]] SvgX2d featureMorphTo(this Self&& self, const SvgX2d& target, const SvgXFeatureMorphConfig& cfg) { SvgX2d o = std::forward<Self>(self); o.applyFeatureMorphImpl(target, cfg); return o; }
     template <typename Self> [[nodiscard]] SvgX2d withVectorArt(this Self&& self, std::uint32_t id) { SvgX2d o = std::forward<Self>(self); o.art_.vectorArtId = id; return o; }
+
+    [[nodiscard]] Rectangle2d bounds() const;
+    [[nodiscard]] Point2d size() const;
+    [[nodiscard]] Point2d center() const;
+    [[nodiscard]] Point2d anchorPoint(SvgXAlign align) const;
 
     [[nodiscard]] SvgXFlattenedContours flatten(std::uint32_t curveSubdivisions = 16U, bool expandStrokes = false) const;
     [[nodiscard]] LineSegments2d toLineSegments(std::uint32_t curveSubdivisions = 16U) const;
@@ -954,6 +982,11 @@ public:
 
 private:
     void applyTransformImpl(const stucanvas::svgx::SvgXTransform& tx, std::string_view targetId, bool replaceExisting);
+    void applyRotateAroundImpl(Point2d pivot, double angleDeg);
+    void applyPlaceAtImpl(Point2d target, SvgXAlign anchor);
+    void applyFitIntoImpl(const Rectangle2d& rect, SvgXAlign align, bool preserveAspect);
+    void applyAlignInImpl(const Rectangle2d& container, SvgXAlign align, Point2d offset);
+    void applyAlignToImpl(const SvgX2d& other, SvgXAlign selfAnchor, SvgXAlign otherAnchor, Point2d offset);
     void applyWriteImpl(double progress, const SvgXWriteAnimationConfig& cfg);
     void applyWarpImpl(const SvgXWarpConfig& cfg);
     void applyLocalWarpImpl(const SvgXLocalWarpConfig& cfg);

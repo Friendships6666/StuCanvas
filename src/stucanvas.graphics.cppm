@@ -162,6 +162,7 @@ struct GeometryRenderItem {
     bool castShadows{true};
     bool receiveShadows{true};
     std::vector<float> customUvs{};
+    std::vector<float> customNormals{};
     std::vector<float> customVertexColors{};
     std::vector<stucanvas::geometry::MeshNamedAttribute> customAttributes{};
     std::array<float, 4> objectColor{1.0f, 1.0f, 1.0f, 1.0f};
@@ -179,6 +180,9 @@ struct VortexRenderConfig {
     bool dofEnabled{false};
     float dofFocusDistance{10.0f};
     float dofFStop{2.8f};
+    std::uint32_t volumeBounces{2};
+    std::uint32_t volumeMaxSteps{256};
+    bool volumeHomogeneousShortcut{true};
 };
 
 struct ArtScene3DConfig {
@@ -434,6 +438,7 @@ struct DrawItem {
     bool receiveShadows{true};
     std::uint32_t overrideMaterialId{0};
     std::vector<float> customUvs{};
+    std::vector<float> customNormals{};
     std::vector<float> customVertexColors{};
     std::vector<stucanvas::geometry::MeshNamedAttribute> customAttributes{};
     std::array<float, 4> objectColor{1.0f, 1.0f, 1.0f, 1.0f};

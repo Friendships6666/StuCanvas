@@ -384,6 +384,9 @@ if(STUCANVAS_BUILD_TESTS)
     add_executable(stucanvas_svgx_write_preview tests/svgx_write_preview.cpp)
     target_link_libraries(stucanvas_svgx_write_preview PRIVATE stucanvas_backend)
 
+    add_executable(stucanvas_svgx_js_code_video tests/svgx_js_code_video.cpp)
+    target_link_libraries(stucanvas_svgx_js_code_video PRIVATE stucanvas_backend)
+
     add_executable(stucanvas_typst_implicit_morph_warp_video tests/typst_implicit_morph_warp_video.cpp)
     target_link_libraries(stucanvas_typst_implicit_morph_warp_video PRIVATE stucanvas_backend)
 
@@ -419,6 +422,21 @@ if(STUCANVAS_BUILD_TESTS)
 
     add_executable(stucanvas_vortex_pumpjack_preview tests/vortex_pumpjack_preview.cpp)
     target_link_libraries(stucanvas_vortex_pumpjack_preview PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_vortex_earth_preview tests/vortex_earth_preview.cpp)
+    target_include_directories(stucanvas_vortex_earth_preview PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
+    target_link_libraries(stucanvas_vortex_earth_preview PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_vortex_earth_xian_la_video tests/vortex_earth_xian_la_video.cpp)
+    target_include_directories(stucanvas_vortex_earth_xian_la_video PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
+    target_link_libraries(stucanvas_vortex_earth_xian_la_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_vortex_volume_benchmark tests/vortex_volume_benchmark.cpp)
+    target_link_libraries(stucanvas_vortex_volume_benchmark PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_vortex_gltf_render third_party/vortex/tests/gltf_render_cli.cpp)
+    target_include_directories(stucanvas_vortex_gltf_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
+    target_link_libraries(stucanvas_vortex_gltf_render PRIVATE vortex::vortex)
 endif()
 
 option(STUCANVAS_BUILD_VIDEO1 "Build the video1 production renderer" OFF)
@@ -445,4 +463,13 @@ if(STUCANVAS_BUILD_VIDEO1)
     target_link_libraries(stucanvas_turing_machine_video PRIVATE stucanvas_backend)
     add_executable(stucanvas_brep_viz_video video1/brep_visualization.cpp)
     target_link_libraries(stucanvas_brep_viz_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_rasterization_demo_video video1/rasterization_demo.cpp)
+    target_link_libraries(stucanvas_rasterization_demo_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_graphics_standards_logos_video video1/graphics_standards_logos.cpp)
+    target_link_libraries(stucanvas_graphics_standards_logos_video PRIVATE stucanvas_backend)
+
+    add_executable(stucanvas_vpn_principle_video video1/vpn_principle_8k60.cpp)
+    target_link_libraries(stucanvas_vpn_principle_video PRIVATE stucanvas_backend)
 endif()

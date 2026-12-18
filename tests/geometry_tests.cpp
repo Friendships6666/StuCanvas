@@ -512,6 +512,31 @@ void testAllSvgXAndSCanvasOps() {
     });
     assert(!vp.asset().draws.empty());
 
+    // Layout, Alignment & Bounds APIs
+    const auto bRect = rect.bounds();
+    assert(std::abs((bRect.maximum.x - bRect.minimum.x) - 50.0) < 1e-3);
+    assert(std::abs((bRect.maximum.y - bRect.minimum.y) - 50.0) < 1e-3);
+    assert(std::abs(rect.size().x - 50.0) < 1e-3);
+    assert(std::abs(rect.center().x - 65.0) < 1e-3);
+
+    const SvgX2d moved = rect.translate({100.0, 50.0}).scale(2.0).rotateAround({200.0, 200.0}, 45.0);
+    assert(moved.size().x > 50.0);
+
+    const SvgX2d placed = rect.placeAt({300.0, 200.0}, SvgXAlign::Center);
+    assert(std::abs(placed.center().x - 300.0) < 1e-3 && std::abs(placed.center().y - 200.0) < 1e-3);
+
+    const SvgX2d fitted = rect.fitInto(Rectangle2d{{0.0, 0.0}, {200.0, 100.0}}, SvgXAlign::Center, true);
+    assert(std::abs(fitted.size().y - 100.0) < 1e-3);
+    assert(std::abs(fitted.center().x - 100.0) < 1e-3 && std::abs(fitted.center().y - 50.0) < 1e-3);
+
+    const SvgX2d aligned = rect.alignTo(placed, SvgXAlign::TopLeft, SvgXAlign::BottomRight, {10.0, 5.0});
+    assert(std::abs(aligned.anchorPoint(SvgXAlign::TopLeft).x - (placed.anchorPoint(SvgXAlign::BottomRight).x + 10.0)) < 1e-3);
+
+    const std::array<SvgX2d, 2> rowItems{rect, circle};
+    const SvgX2d row = SvgX2d::layoutRow(rowItems, 20.0, SvgXAlign::Center);
+    const SvgX2d col = SvgX2d::layoutColumn(rowItems, 15.0, SvgXAlign::Center);
+    assert(row.size().x > 100.0 && col.size().y > 100.0);
+
     std::cout << "  [PASS] testAllSvgXAndSCanvasOps\n";
 }
 

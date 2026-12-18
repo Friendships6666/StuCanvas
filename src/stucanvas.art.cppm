@@ -168,6 +168,7 @@ struct OpenPbrMaterialNode {
     bool thinWalled{false};
     bool doubleSided{true};
     bool unlit{false};
+    bool alphaBlend{false};
     float diffuseTransmissionWeight{0.0f};
     std::array<float, 3> diffuseTransmissionColor{1.0f, 1.0f, 1.0f};
 
@@ -379,6 +380,7 @@ struct VolumeMaterialNode {
     float heightFalloff{0.0f};
     float baseHeight{0.0f};
     float multiScatterBoost{0.25f};
+    float phaseRayleighWeight{0.0f};
     bool operator==(const VolumeMaterialNode&) const = default;
 };
 
@@ -593,10 +595,12 @@ struct OpenPbrPrincipledDesc {
     std::array<float, 3> emissive{0.0f, 0.0f, 0.0f};
     float emissiveIntensity{0.0f};
     bool doubleSided{true};
+    bool alphaBlend{false};
     std::uint32_t baseColorMapId{0};
     std::uint32_t roughnessMapId{0};
     std::uint32_t metallicMapId{0};
     std::uint32_t normalMapId{0};
+    std::uint32_t emissiveMapId{0};
 };
 
 struct GlassMaterialDesc {
@@ -626,6 +630,7 @@ struct SmokeVolumeDesc {
     float densityScale{1.8f};
     std::array<float, 4> scatteringColor{0.82f, 0.85f, 0.90f, 1.0f};
     float anisotropy{0.25f};
+    float phaseRayleighWeight{0.0f};
 };
 
 struct FireVolumeDesc {

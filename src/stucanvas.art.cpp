@@ -877,10 +877,12 @@ OpenPbrMaterialNode makeOpenPbrMaterial(OpenPbrPrincipledDesc d) {
     m.emissionColor = d.emissive;
     m.emissionLuminance = std::max(0.0f, d.emissiveIntensity);
     m.doubleSided = d.doubleSided;
+    m.alphaBlend = d.alphaBlend;
     m.baseColorMapId = d.baseColorMapId;
     m.roughnessMapId = d.roughnessMapId;
     m.metallicMapId = d.metallicMapId;
     m.normalMapId = d.normalMapId;
+    m.emissiveMapId = d.emissiveMapId;
     return m;
 }
 
@@ -934,6 +936,7 @@ VolumeMaterialNode makeSmokeVolume(SmokeVolumeDesc desc) {
     v.anisotropy = std::clamp(desc.anisotropy, -0.99f, 0.99f);
     v.emissionStrength = 0.0f;
     v.useBlackbodyTemperature = false;
+    v.phaseRayleighWeight = std::clamp(desc.phaseRayleighWeight, 0.0f, 1.0f);
     return v;
 }
 

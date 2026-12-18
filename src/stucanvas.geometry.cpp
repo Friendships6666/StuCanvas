@@ -2133,6 +2133,205 @@ void SvgX2d::applyTransformImpl(const stucanvas::svgx::SvgXTransform& tx, std::s
     doc_ = detail::applySvgXTransform(doc_, tx, targetId, replaceExisting);
 }
 
+void SvgX2d::applyRotateAroundImpl(Point2d pivot, double angleDeg) {
+    const double rad = angleDeg * kDegToRad;
+    const double c = std::cos(rad);
+    const double s = std::sin(rad);
+    if (std::abs(pivot.x) > 1e-12 || std::abs(pivot.y) > 1e-12) {
+        applyTransformImpl({.sx = 1.0, .sy = 1.0, .tx = -pivot.x, .ty = -pivot.y}, "", false);
+    }
+    applyTransformImpl({.sx = c, .ky = s, .kx = -s, .sy = c}, "", false);
+    if (std::abs(pivot.x) > 1e-12 || std::abs(pivot.y) > 1e-12) {
+        applyTransformImpl({.sx = 1.0, .sy = 1.0, .tx = pivot.x, .ty = pivot.y}, "", false);
+    }
+}
+
+namespace {
+
+Point2d computeAnchorOnRect(const Rectangle2d& r, SvgXAlign align) noexcept {
+    const double cx = 0.5 * (r.minimum.x + r.maximum.x);
+    const double cy = 0.5 * (r.minimum.y + r.maximum.y);
+    switch (align) {
+    case SvgXAlign::TopLeft:      return {r.minimum.x, r.minimum.y};
+    case SvgXAlign::TopCenter:    return {cx, r.minimum.y};
+    case SvgXAlign::TopRight:     return {r.maximum.x, r.minimum.y};
+    case SvgXAlign::CenterLeft:   return {r.minimum.x, cy};
+    case SvgXAlign::CenterRight:  return {r.maximum.x, cy};
+    case SvgXAlign::BottomLeft:   return {r.minimum.x, r.maximum.y};
+    case SvgXAlign::BottomCenter: return {cx, r.maximum.y};
+    case SvgXAlign::BottomRight:  return {r.maximum.x, r.maximum.y};
+    case SvgXAlign::Center:
+    default:                      return {cx, cy};
+    }
+}
+
+} // namespace
+
+Rectangle2d SvgX2d::bounds() const {
+    const auto fc = flatten(8U, false);
+    double minX = 1e30, minY = 1e30, maxX = -1e30, maxY = -1e30;
+    bool any = false;
+    for (const auto& c : fc.contours) {
+        for (const auto& pt : c) {
+            minX = std::min(minX, pt[0]);
+            minY = std::min(minY, pt[1]);
+            maxX = std::max(maxX, pt[0]);
+            maxY = std::max(maxY, pt[1]);
+            any = true;
+        }
+    }
+    if (!any) {
+        return {{0.0, 0.0}, {doc_.width, doc_.height}};
+    }
+    return {{minX, minY}, {maxX, maxY}};
+}
+
+Point2d SvgX2d::size() const {
+    const Rectangle2d b = bounds();
+    return {b.maximum.x - b.minimum.x, b.maximum.y - b.minimum.y};
+}
+
+Point2d SvgX2d::center() const {
+    const Rectangle2d b = bounds();
+    return {0.5 * (b.minimum.x + b.maximum.x), 0.5 * (b.minimum.y + b.maximum.y)};
+}
+
+Point2d SvgX2d::anchorPoint(SvgXAlign align) const {
+    return computeAnchorOnRect(bounds(), align);
+}
+
+void SvgX2d::applyPlaceAtImpl(Point2d target, SvgXAlign anchor) {
+    const Point2d src = anchorPoint(anchor);
+    applyTransformImpl({.sx = 1.0, .sy = 1.0, .tx = target.x - src.x, .ty = target.y - src.y}, "", false);
+}
+
+void SvgX2d::applyFitIntoImpl(const Rectangle2d& rect, SvgXAlign align, bool preserveAspect) {
+    const Rectangle2d b = bounds();
+    const double curW = b.maximum.x - b.minimum.x;
+    const double curH = b.maximum.y - b.minimum.y;
+    const double dstW = std::max(0.0, rect.maximum.x - rect.minimum.x);
+    const double dstH = std::max(0.0, rect.maximum.y - rect.minimum.y);
+    if (curW <= 1e-12 || curH <= 1e-12 || dstW <= 1e-12 || dstH <= 1e-12) {
+        return;
+    }
+    double sx = dstW / curW;
+    double sy = dstH / curH;
+    if (preserveAspect) {
+        const double s = std::min(sx, sy);
+        sx = s;
+        sy = s;
+    }
+    applyTransformImpl({.sx = sx, .sy = sy}, "", false);
+    applyPlaceAtImpl(computeAnchorOnRect(rect, align), align);
+}
+
+void SvgX2d::applyAlignInImpl(const Rectangle2d& container, SvgXAlign align, Point2d offset) {
+    const Point2d target = computeAnchorOnRect(container, align);
+    applyPlaceAtImpl({target.x + offset.x, target.y + offset.y}, align);
+}
+
+void SvgX2d::applyAlignToImpl(const SvgX2d& other, SvgXAlign selfAnchor, SvgXAlign otherAnchor, Point2d offset) {
+    const Point2d target = other.anchorPoint(otherAnchor);
+    applyPlaceAtImpl({target.x + offset.x, target.y + offset.y}, selfAnchor);
+}
+
+SvgX2d SvgX2d::merge(std::span<const SvgX2d> items) {
+    stucanvas::svgx::SvgXDocument doc{};
+    doc.root.payload = stucanvas::svgx::SvgXGroup{};
+    auto& children = doc.root.asGroup().children;
+    double maxW = 0.0;
+    double maxH = 0.0;
+    for (const auto& item : items) {
+        const auto& d = item.document();
+        maxW = std::max(maxW, d.width);
+        maxH = std::max(maxH, d.height);
+        children.push_back(d.root);
+    }
+    SvgX2d out(std::move(doc));
+    const Rectangle2d b = out.bounds();
+    out.doc_.width = std::max(maxW, b.maximum.x);
+    out.doc_.height = std::max(maxH, b.maximum.y);
+    return out;
+}
+
+SvgX2d SvgX2d::layoutRow(std::span<const SvgX2d> items, double gap, SvgXAlign verticalAlign) {
+    if (items.empty()) return {};
+    double maxH = 0.0;
+    std::vector<Rectangle2d> itemBounds;
+    itemBounds.reserve(items.size());
+    for (const auto& item : items) {
+        const Rectangle2d b = item.bounds();
+        itemBounds.push_back(b);
+        maxH = std::max(maxH, b.maximum.y - b.minimum.y);
+    }
+    double cursorX = 0.0;
+    std::vector<SvgX2d> placed;
+    placed.reserve(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const Rectangle2d& b = itemBounds[i];
+        const double w = b.maximum.x - b.minimum.x;
+        const double h = b.maximum.y - b.minimum.y;
+        double targetY = 0.0;
+        switch (verticalAlign) {
+        case SvgXAlign::TopLeft:
+        case SvgXAlign::TopCenter:
+        case SvgXAlign::TopRight:
+            targetY = 0.0;
+            break;
+        case SvgXAlign::BottomLeft:
+        case SvgXAlign::BottomCenter:
+        case SvgXAlign::BottomRight:
+            targetY = maxH - h;
+            break;
+        default:
+            targetY = 0.5 * (maxH - h);
+            break;
+        }
+        placed.push_back(items[i].placeAt({cursorX, targetY}, SvgXAlign::TopLeft));
+        cursorX += w + gap;
+    }
+    return merge(placed);
+}
+
+SvgX2d SvgX2d::layoutColumn(std::span<const SvgX2d> items, double gap, SvgXAlign horizontalAlign) {
+    if (items.empty()) return {};
+    double maxW = 0.0;
+    std::vector<Rectangle2d> itemBounds;
+    itemBounds.reserve(items.size());
+    for (const auto& item : items) {
+        const Rectangle2d b = item.bounds();
+        itemBounds.push_back(b);
+        maxW = std::max(maxW, b.maximum.x - b.minimum.x);
+    }
+    double cursorY = 0.0;
+    std::vector<SvgX2d> placed;
+    placed.reserve(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const Rectangle2d& b = itemBounds[i];
+        const double w = b.maximum.x - b.minimum.x;
+        const double h = b.maximum.y - b.minimum.y;
+        double targetX = 0.0;
+        switch (horizontalAlign) {
+        case SvgXAlign::TopLeft:
+        case SvgXAlign::CenterLeft:
+        case SvgXAlign::BottomLeft:
+            targetX = 0.0;
+            break;
+        case SvgXAlign::TopRight:
+        case SvgXAlign::CenterRight:
+        case SvgXAlign::BottomRight:
+            targetX = maxW - w;
+            break;
+        default:
+            targetX = 0.5 * (maxW - w);
+            break;
+        }
+        placed.push_back(items[i].placeAt({targetX, cursorY}, SvgXAlign::TopLeft));
+        cursorY += h + gap;
+    }
+    return merge(placed);
+}
+
 void SvgX2d::applyWriteImpl(double progress, const SvgXWriteAnimationConfig& cfg) {
     doc_ = detail::applySvgXWriteAnimation(doc_, progress, cfg);
 }
