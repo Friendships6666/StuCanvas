@@ -37,7 +37,7 @@ RenderDims dlssRenderDims(const SceneSettings3D& settings) {
         case DlssQuality::Performance: scale = 0.5; break;
         case DlssQuality::UltraPerformance: scale = 1.0 / 3.0; break;
         case DlssQuality::CustomScale:
-            scale = std::clamp(static_cast<double>(settings.dlss.temporal.customRenderScale), 0.25, 1.0);
+            scale = std::clamp(static_cast<double>(settings.dlss.temporal.customRenderScaleFactor), 0.25, 1.0);
             break;
     }
     auto scaled = [&](std::uint32_t d) -> std::uint32_t {
@@ -52,28 +52,28 @@ RenderDims dlssRenderDims(const SceneSettings3D& settings) {
 SceneSettings3D makeBaseScene(std::uint32_t spp, bool denoise) {
     SceneSettings3D s{};
     s.environment.kind = EnvironmentKind::PhysicalSky;
-    s.environment.skyColor = {0.42f, 0.62f, 0.92f};
-    s.environment.iblIntensity = 0.60f;
+    s.environment.zenithColorLinearRgb = {0.42f, 0.62f, 0.92f};
+    s.environment.environmentIntensityScale = 0.60f;
     s.environment.sunElevationDeg = 28.0f;
     s.environment.sunAzimuthDeg = -38.0f;
-    s.environment.sunIntensity = 1.3f;
+    s.environment.physicalSunRadianceScale = 1.3f;
 
     SceneLight3D key{};
     key.id = 1U;
     key.kind = LightKind::Directional;
-    key.direction = {-0.54, -0.66, -0.52};
-    key.color = {1.0f, 0.95f, 0.86f};
-    key.intensity = 1.5;
+    key.travelDirection = {-0.54, -0.66, -0.52};
+    key.colorLinearRgb = {1.0f, 0.95f, 0.86f};
+    key.intensityInSelectedUnit = 1.5;
     s.lights.push_back(key);
 
     s.integrator.kind = IntegratorKind::PathTracing;
     s.integrator.samplesPerPixel = spp;
-    s.integrator.randomSeed = 1337U;
-    s.integrator.bounces.maxBounces = 4U;
-    s.integrator.bounces.diffuseBounces = 3U;
-    s.integrator.bounces.glossyBounces = 4U;
-    s.integrator.bounces.transmissionBounces = 2U;
-    s.integrator.bounces.volumeBounces = 2U;
+    s.integrator.samplingRandomSeed = 1337U;
+    s.integrator.bounces.maxTotalBounces = 4U;
+    s.integrator.bounces.maxDiffuseBounces = 3U;
+    s.integrator.bounces.maxGlossyBounces = 4U;
+    s.integrator.bounces.maxTransmissionBounces = 2U;
+    s.integrator.bounces.maxVolumeScatterBounces = 2U;
 
     s.denoiser.enabled = denoise;
     s.denoiser.backend = denoise ? DenoiserBackend::OptiX : DenoiserBackend::None;
@@ -87,13 +87,13 @@ void applyDlssBase(SceneSettings3D& s, DlssMode mode, DlssQuality quality) {
     s.dlss.mode = mode;
     s.dlss.quality = quality;
     s.dlss.controls.modelPreset = DlssPreset::TransformerGen2;
-    s.dlss.controls.autoExposure = false;
-    s.dlss.controls.preExposure = 1.0f;
-    s.dlss.controls.showDebugWatermark = false;
-    s.dlss.neuralRendering.neuralStrength = 1.0f;
-    s.dlss.neuralRendering.lockGeometryEdges = true;
-    s.dlss.neuralRendering.feedMaterialBuffers = true;
-    s.dlss.neuralRendering.temporalConsistency = true;
+    s.dlss.controls.autoExposureEnabled = false;
+    s.dlss.controls.preExposureScale = 1.0f;
+    s.dlss.controls.showDebugWatermarkEnabled = false;
+    s.dlss.neuralRendering.neuralRenderingStrength = 1.0f;
+    s.dlss.neuralRendering.lockGeometryEdgesEnabled = true;
+    s.dlss.neuralRendering.feedMaterialBuffersEnabled = true;
+    s.dlss.neuralRendering.temporalConsistencyEnabled = true;
     s.dlss.neuralRendering.precision = NeuralPrecision::FP16;
 }
 
@@ -106,11 +106,11 @@ DrawRequest makeRequest(const ArtStore& art,
     req.height = kHeight;
     req.art = &art;
     req.items = items;
-    req.camera.eye = {cameraOffsetX, 0.85, 3.85};
-    req.camera.target = {0.0, -0.25, 0.0};
-    req.camera.up = {0.0, 1.0, 0.0};
-    req.camera.fovDegrees = 40.0;
-    req.camera.exposureEv = -1.6;
+    req.camera.eyePositionMeters = {cameraOffsetX, 0.85, 3.85};
+    req.camera.targetPositionMeters = {0.0, -0.25, 0.0};
+    req.camera.upDirection = {0.0, 1.0, 0.0};
+    req.camera.verticalFovDegrees = 40.0;
+    req.camera.exposureOffsetEv = -1.6;
     req.sceneSettings = settings;
     return req;
 }
@@ -125,10 +125,10 @@ void resetHistory(GraphicsHub& hub, const ArtStore& art, const std::vector<DrawI
     req.height = 36U;
     req.art = &art;
     req.items = items;
-    req.camera.eye = {0.0, 0.85, 3.85};
-    req.camera.target = {0.0, -0.25, 0.0};
-    req.camera.up = {0.0, 1.0, 0.0};
-    req.camera.fovDegrees = 40.0;
+    req.camera.eyePositionMeters = {0.0, 0.85, 3.85};
+    req.camera.targetPositionMeters = {0.0, -0.25, 0.0};
+    req.camera.upDirection = {0.0, 1.0, 0.0};
+    req.camera.verticalFovDegrees = 40.0;
     req.sceneSettings = s;
     const GpuImageHandle img = hub.cmdDraw(req);
     const std::vector<std::uint8_t> pixels = hub.readbackRgba(img);

@@ -368,16 +368,16 @@ int main(int argc, char** argv) {
     SceneSettings3D sceneSettings{};
     sceneSettings.environment = SceneEnvironment3D{
         .kind = EnvironmentKind::ConstantColor,
-        .skyColor = {0.004f, 0.008f, 0.020f},
-        .iblIntensity = 0.15f,
+        .zenithColorLinearRgb = {0.004f, 0.008f, 0.020f},
+        .environmentIntensityScale = 0.15f,
     };
     sceneSettings.lights = {
         SceneLight3D{
             .id = 1U,
             .kind = LightKind::Directional,
-            .direction = kSunDir,
-            .color = {1.0f, 0.97f, 0.92f},
-            .intensity = 14.0,
+            .travelDirection = kSunDir,
+            .colorLinearRgb = {1.0f, 0.97f, 0.92f},
+            .intensityInSelectedUnit = 14.0,
         },
     };
 
@@ -393,13 +393,13 @@ int main(int argc, char** argv) {
         sceneSettings.denoiser.backend = DenoiserBackend::OptiX;
         // Normal guide is lossless; the diffuse-albedo guide is kept experimental for
         // this scene (opt-in via off_ag) because noisy volume/alpha guides hurt OptiX.
-        sceneSettings.denoiser.guides.useAlbedo = false;
-        sceneSettings.denoiser.guides.useNormal = true;
+        sceneSettings.denoiser.guides.albedoGuideEnabled = false;
+        sceneSettings.denoiser.guides.normalGuideEnabled = true;
         if (dlssMode == "off_ng") {
-            sceneSettings.denoiser.guides.useNormal = false;
+            sceneSettings.denoiser.guides.normalGuideEnabled = false;
         } else if (dlssMode == "off_ag") {
-            sceneSettings.denoiser.guides.useAlbedo = true;
-            sceneSettings.denoiser.guides.useNormal = false;
+            sceneSettings.denoiser.guides.albedoGuideEnabled = true;
+            sceneSettings.denoiser.guides.normalGuideEnabled = false;
         }
     } else if (dlssMode == "sr") {
         if (spp == 0U) spp = 16U;
@@ -409,9 +409,9 @@ int main(int argc, char** argv) {
         sceneSettings.dlss.mode = DlssMode::SuperResolution;
         sceneSettings.dlss.quality = DlssQuality::Performance;
         sceneSettings.dlss.controls.modelPreset = DlssPreset::TransformerGen2;
-        sceneSettings.dlss.controls.autoExposure = false;
-        sceneSettings.dlss.controls.preExposure = 1.0f;
-        sceneSettings.dlss.controls.showDebugWatermark = false;
+        sceneSettings.dlss.controls.autoExposureEnabled = false;
+        sceneSettings.dlss.controls.preExposureScale = 1.0f;
+        sceneSettings.dlss.controls.showDebugWatermarkEnabled = false;
     } else {
         // Default: official NVIDIA DLSS 4.5 Ray Reconstruction (denoise + upscale).
         if (spp == 0U) spp = 8U;
@@ -421,9 +421,9 @@ int main(int argc, char** argv) {
         sceneSettings.dlss.mode = DlssMode::RayReconstruction;
         sceneSettings.dlss.quality = DlssQuality::Performance;
         sceneSettings.dlss.controls.modelPreset = DlssPreset::TransformerGen2;
-        sceneSettings.dlss.controls.autoExposure = false;
-        sceneSettings.dlss.controls.preExposure = 1.0f;
-        sceneSettings.dlss.controls.showDebugWatermark = false;
+        sceneSettings.dlss.controls.autoExposureEnabled = false;
+        sceneSettings.dlss.controls.preExposureScale = 1.0f;
+        sceneSettings.dlss.controls.showDebugWatermarkEnabled = false;
     }
 
     const std::uint32_t totalFrames = std::max(1U, requestedFrames);
@@ -488,11 +488,11 @@ int main(int argc, char** argv) {
         }));
         const auto atmoMat = art.addVolumeMaterial(VolumeMaterialNode{
             .kind = VolumeKind::Heterogeneous,
-            .scatteringColor = {0.0975f, 0.2507f, 0.8008f, 1.0f},
-            .absorptionColor = {0.0f, 0.0f, 0.0f},
-            .densityScale = 2.0f,
-            .anisotropy = 0.0f,
-            .phaseRayleighWeight = 1.0f,
+            .scatteringColorLinearRgb = {0.0975f, 0.2507f, 0.8008f, 1.0f},
+            .absorptionColorLinearRgb = {0.0f, 0.0f, 0.0f},
+            .densityPerMeter = 2.0f,
+            .henyeyGreensteinG = 0.0f,
+            .rayleighPhaseMixWeight = 1.0f,
         });
 
         // Camera animation: close-up over Xi'an -> pull-back over Pacific -> zoom-in to Los Angeles
@@ -528,14 +528,14 @@ int main(int argc, char** argv) {
                 },
             },
             .camera = {
-                .eye = {camX, camY, camZ},
-                .target = {0.0, tgtY, tgtZ},
-                .up = {0.0, 1.0, 0.0},
-                .fovDegrees = fovDeg,
-                .exposureEv = 1.05,
+                .eyePositionMeters = {camX, camY, camZ},
+                .targetPositionMeters = {0.0, tgtY, tgtZ},
+                .upDirection = {0.0, 1.0, 0.0},
+                .verticalFovDegrees = fovDeg,
+                .exposureOffsetEv = 1.05,
             },
-            .rayTraceSamples = spp,
-            .rayTraceMaxBounces = 8,
+            .rayTraceSamplesPerPixelOverride = spp,
+            .rayTraceMaxTotalBouncesOverride = 8,
             .sceneSettings = sceneSettings,
         });
         hub.cmdEncodeVideoFrame(encoder, img, static_cast<std::int64_t>(f));

@@ -363,23 +363,23 @@ struct VolumeMaterialNode {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VolumeMaterialNode> designatedInitOnly{};
     std::uint32_t id{0};
     VolumeKind kind{VolumeKind::Heterogeneous};
-    std::array<float, 4> scatteringColor{0.85f, 0.87f, 0.92f, 1.0f};
-    std::array<float, 3> absorptionColor{0.15f, 0.15f, 0.18f};
-    float densityScale{1.5f};
-    float anisotropy{0.25f};
-    float emissionStrength{0.0f};
-    std::array<float, 3> emissionColor{1.0f, 0.55f, 0.12f};
-    bool useBlackbodyTemperature{false};
-    float blackbodyIntensity{1.0f};
+    std::array<float, 4> scatteringColorLinearRgb{0.85f, 0.87f, 0.92f, 1.0f};
+    std::array<float, 3> absorptionColorLinearRgb{0.15f, 0.15f, 0.18f};
+    float densityPerMeter{1.5f};
+    float henyeyGreensteinG{0.25f};
+    float emissionIntensityScale{0.0f};
+    std::array<float, 3> emissionColorLinearRgb{1.0f, 0.55f, 0.12f};
+    bool blackbodyTemperatureEnabled{false};
+    float blackbodyEmissionScale{1.0f};
     float temperatureScaleKelvin{2800.0f};
     float temperatureOffsetKelvin{800.0f};
-    float noiseStrength{0.0f};
-    float noiseScale{2.0f};
+    float noiseStrength01{0.0f};
+    float noiseFrequencyPerMeter{2.0f};
     std::uint32_t noiseOctaves{3};
-    float heightFalloff{0.0f};
-    float baseHeight{0.0f};
-    float multiScatterBoost{0.25f};
-    float phaseRayleighWeight{0.0f};
+    float heightFalloffPerMeter{0.0f};
+    float baseHeightMeters{0.0f};
+    float multiScatterBoostFactor{0.25f};
+    float rayleighPhaseMixWeight{0.0f};
     bool operator==(const VolumeMaterialNode&) const = default;
 };
 
@@ -677,16 +677,16 @@ struct SubsurfaceWaxDesc {
 
 struct SmokeVolumeDesc {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SmokeVolumeDesc> designatedInitOnly{};
-    float densityScale{1.8f};
-    std::array<float, 4> scatteringColor{0.82f, 0.85f, 0.90f, 1.0f};
-    float anisotropy{0.25f};
-    float phaseRayleighWeight{0.0f};
+    float densityPerMeter{1.8f};
+    std::array<float, 4> scatteringColorLinearRgb{0.82f, 0.85f, 0.90f, 1.0f};
+    float henyeyGreensteinG{0.25f};
+    float rayleighPhaseMixWeight{0.0f};
 };
 
 struct FireVolumeDesc {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<FireVolumeDesc> designatedInitOnly{};
-    float densityScale{1.2f};
-    float blackbodyIntensity{1.4f};
+    float densityPerMeter{1.2f};
+    float blackbodyEmissionScale{1.4f};
     float temperatureScaleKelvin{1800.0f};
 };
 

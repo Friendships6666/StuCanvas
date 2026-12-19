@@ -92,8 +92,8 @@ struct CameraDepthOfField3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<CameraDepthOfField3D> designatedInitOnly{};
     bool enabled{false};
     double focusDistanceMeters{1.0};
-    double fStop{2.8};
-    std::uint32_t apertureBlades{0};
+    double apertureFStop{2.8};
+    std::uint32_t apertureBladeCount{0};
     double bladeRotationRad{0.0};
 };
 
@@ -101,40 +101,40 @@ struct CameraLens3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<CameraLens3D> designatedInitOnly{};
     double focalLengthMm{50.0};
     double sensorWidthMm{36.0};
-    bool usePhysicalFov{false};
-    double radialK1{0.0};
-    double radialK2{0.0};
-    double anamorphicSqueeze{1.0};
-    double vignetting{0.0};
+    bool physicalFovEnabled{false};
+    double radialDistortionK1{0.0};
+    double radialDistortionK2{0.0};
+    double anamorphicSqueezeRatio{1.0};
+    double vignettingStrength{0.0};
 };
 
 struct CameraMotion3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<CameraMotion3D> designatedInitOnly{};
     bool enabled{false};
-    Vec3d endEye{0.0, 0.0, 3.0};
-    Vec3d endTarget{0.0, 0.0, 0.0};
-    Vec3d endUp{0.0, 1.0, 0.0};
-    double rollingShutter{0.0};
+    Vec3d endEyePositionMeters{0.0, 0.0, 3.0};
+    Vec3d endTargetMeters{0.0, 0.0, 0.0};
+    Vec3d endUpDirection{0.0, 1.0, 0.0};
+    double rollingShutterFraction{0.0};
 };
 
 struct Camera3DConfig {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<Camera3DConfig> designatedInitOnly{};
     CameraProjection projection{CameraProjection::Perspective};
-    Vec3d eye{0.0, 0.0, 3.0};
-    Vec3d target{0.0, 0.0, 0.0};
-    Vec3d up{0.0, 1.0, 0.0};
-    double fovDegrees{45.0};
-    double nearPlane{0.05};
-    double farPlane{1000.0};
-    double orthoLeft{-1.0};
-    double orthoRight{1.0};
-    double orthoBottom{-1.0};
-    double orthoTop{1.0};
-    double orthographicHeight{2.0};
-    double exposureAperture{16.0};
+    Vec3d eyePositionMeters{0.0, 0.0, 3.0};
+    Vec3d targetPositionMeters{0.0, 0.0, 0.0};
+    Vec3d upDirection{0.0, 1.0, 0.0};
+    double verticalFovDegrees{45.0};
+    double nearClipPlaneMeters{0.05};
+    double farClipPlaneMeters{1000.0};
+    double orthoLeftMeters{-1.0};
+    double orthoRightMeters{1.0};
+    double orthoBottomMeters{-1.0};
+    double orthoTopMeters{1.0};
+    double orthographicViewHeightMeters{2.0};
+    double exposureApertureFStop{16.0};
     double exposureShutterSpeedSeconds{1.0 / 125.0};
-    double exposureIso{100.0};
-    double exposureEv{0.0};
+    double exposureIsoSensitivity{100.0};
+    double exposureOffsetEv{0.0};
 
     // Extended camera controls aligned with Vortex SceneCamera.
     CameraDepthOfField3D depthOfField{};
@@ -176,26 +176,26 @@ struct SceneLight3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SceneLight3D> designatedInitOnly{};
     std::uint32_t id{0};
     LightKind kind{LightKind::Directional};
-    std::array<double, 3> position{0.0, 5.0, 5.0};
-    std::array<double, 3> direction{-0.5, -1.0, -0.6};
-    std::array<float, 3> color{1.0f, 1.0f, 1.0f};
-    double intensity{1.0};
-    double falloff{10.0};
-    float radius{0.0f};
+    std::array<double, 3> positionMeters{0.0, 5.0, 5.0};
+    std::array<double, 3> travelDirection{-0.5, -1.0, -0.6};
+    std::array<float, 3> colorLinearRgb{1.0f, 1.0f, 1.0f};
+    double intensityInSelectedUnit{1.0};
+    double falloffExponent{10.0};
+    float radiusMeters{0.0f};
     float spotInnerConeRad{0.35f};
     float spotOuterConeRad{0.65f};
-    std::array<float, 2> areaSizeXY{1.0f, 1.0f};
+    std::array<float, 2> areaSizeXyMeters{1.0f, 1.0f};
     bool castShadows{true};
     bool studioSpace{false};
 
     // Extended light controls aligned with Vortex Light.
     LightUnit unit{LightUnit::Radiant};
-    bool useTemperature{false};
+    bool useColorTemperature{false};
     float temperatureKelvin{6500.0f};
-    bool normalizeByArea{true};
+    bool normalizeByAreaEnabled{true};
     std::uint32_t textureId{0};
     std::uint32_t iesId{0};
-    bool enableMis{true};
+    bool misEnabled{true};
     bool visibleToCamera{true};
     bool visibleToDiffuse{true};
     bool visibleToGlossy{true};
@@ -205,11 +205,11 @@ struct SceneLight3D {
     LightAreaShape areaShape{LightAreaShape::Rectangle};
     float areaSpreadAngleDeg{180.0f};
     float directionalAngularDiameterDeg{0.53f};
-    float laserBeamRadius{0.01f};
+    float laserBeamRadiusMeters{0.01f};
     float laserDivergenceDeg{0.0f};
     bool useMotion{false};
-    std::array<double, 3> endPosition{0.0, 5.0, 5.0};
-    std::array<double, 3> endDirection{-0.5, -1.0, -0.6};
+    std::array<double, 3> endPositionMeters{0.0, 5.0, 5.0};
+    std::array<double, 3> endTravelDirection{-0.5, -1.0, -0.6};
 };
 
 enum class EnvironmentKind : std::uint8_t {
@@ -222,40 +222,40 @@ enum class EnvironmentKind : std::uint8_t {
 struct SceneEnvironment3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SceneEnvironment3D> designatedInitOnly{};
     EnvironmentKind kind{EnvironmentKind::ConstantColor};
-    std::array<float, 3> skyColor{0.25f, 0.36f, 0.55f};
-    float skyAlpha{1.0f};
-    std::array<float, 3> horizonColor{0.25f, 0.28f, 0.34f};
-    std::array<float, 3> groundColor{0.12f, 0.11f, 0.10f};
-    std::array<float, 3> ambientColor{0.35f, 0.35f, 0.38f};
-    float iblIntensity{1.0f};
-    float iblRotationRad{0.0f};
+    std::array<float, 3> zenithColorLinearRgb{0.25f, 0.36f, 0.55f};
+    float zenithColorAlpha{1.0f};
+    std::array<float, 3> horizonColorLinearRgb{0.25f, 0.28f, 0.34f};
+    std::array<float, 3> groundColorLinearRgb{0.12f, 0.11f, 0.10f};
+    std::array<float, 3> ambientColorLinearRgb{0.35f, 0.35f, 0.38f};
+    float environmentIntensityScale{1.0f};
+    float environmentRotationYawRad{0.0f};
     std::uint32_t hdriTextureId{0};
     float sunElevationDeg{30.0f};
     float sunAzimuthDeg{0.0f};
-    float sunIntensity{1.0f};
+    float physicalSunRadianceScale{1.0f};
 
     // Extended environment controls aligned with Vortex SceneEnvironment.
-    std::array<float, 3> tint{1.0f, 1.0f, 1.0f};
+    std::array<float, 3> tintLinearRgb{1.0f, 1.0f, 1.0f};
     float hdriUvOffsetU{0.0f};
     float hdriUvOffsetV{0.0f};
-    bool hdriEnableMis{true};
-    float hdriClampMaxLuminance{0.0f};
+    bool hdriMisEnabled{true};
+    float hdriMaxLuminanceClamp{0.0f};
     float sunAngularRadiusDeg{0.53f};
-    float skyTurbidity{2.2f};
-    float skyOzone{0.35f};
-    std::array<float, 3> skyGroundAlbedo{0.2f, 0.2f, 0.2f};
-    bool atmosphereEnabled{false};
-    std::array<float, 3> atmosphereScatterColor{1.0f, 1.0f, 1.0f};
-    std::array<float, 3> atmosphereAbsorptionColor{0.0f, 0.0f, 0.0f};
-    float atmosphereDensity{0.0f};
-    float atmosphereAnisotropy{0.0f};
-    float atmosphereHeightFalloff{0.0f};
-    float atmosphereBaseHeight{0.0f};
+    float skyTurbidityFactor{2.2f};
+    float skyOzoneAbsorptionFactor{0.35f};
+    std::array<float, 3> skyGroundAlbedoLinearRgb{0.2f, 0.2f, 0.2f};
+    bool analyticAtmosphereEnabled{false};
+    std::array<float, 3> analyticAtmosphereScatterColorLinearRgb{1.0f, 1.0f, 1.0f};
+    std::array<float, 3> analyticAtmosphereAbsorptionColorLinearRgb{0.0f, 0.0f, 0.0f};
+    float analyticAtmosphereDensityPerMeter{0.0f};
+    float analyticAtmosphereHenyeyGreensteinG{0.0f};
+    float analyticAtmosphereHeightFalloffPerMeter{0.0f};
+    float analyticAtmosphereBaseHeightMeters{0.0f};
     bool visibleToCamera{true};
     bool visibleToGlossy{true};
     bool visibleToDiffuse{true};
-    bool overrideCameraBg{false};
-    std::array<float, 3> cameraBgColor{0.0f, 0.0f, 0.0f};
+    bool overrideCameraBackgroundEnabled{false};
+    std::array<float, 3> cameraBackgroundColorLinearRgb{0.0f, 0.0f, 0.0f};
 };
 
 enum class IntegratorKind : std::uint8_t {
@@ -275,58 +275,58 @@ enum class SamplerKind : std::uint8_t {
 struct IntegratorBounces3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<IntegratorBounces3D> designatedInitOnly{};
     // StuCanvas keeps the historical 6-bounce default (Vortex SceneIntegrator defaults to 4).
-    std::uint32_t maxBounces{6};
-    std::uint32_t diffuseBounces{4};
-    std::uint32_t glossyBounces{4};
-    std::uint32_t transmissionBounces{4};
-    std::uint32_t volumeBounces{2};
-    std::uint32_t transparentMaxBounces{8};
+    std::uint32_t maxTotalBounces{6};
+    std::uint32_t maxDiffuseBounces{4};
+    std::uint32_t maxGlossyBounces{4};
+    std::uint32_t maxTransmissionBounces{4};
+    std::uint32_t maxVolumeScatterBounces{2};
+    std::uint32_t maxTransparentBounces{8};
 };
 
 struct IntegratorSampling3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<IntegratorSampling3D> designatedInitOnly{};
     SamplerKind sampler{SamplerKind::Sobol};
-    bool adaptiveSampling{false};
-    float adaptiveThreshold{0.01f};
-    std::uint32_t adaptiveMinSamples{16};
-    std::uint32_t rrStartBounce{3};
-    float rrMinSurvival{0.25f};
+    bool adaptiveSamplingEnabled{false};
+    float adaptiveRelativeErrorThreshold{0.01f};
+    std::uint32_t adaptiveMinSamplesPerPixel{16};
+    std::uint32_t russianRouletteStartBounce{3};
+    float russianRouletteMinSurvivalProbability{0.25f};
 };
 
 struct IntegratorClamping3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<IntegratorClamping3D> designatedInitOnly{};
-    float clampDirect{0.0f};
-    float clampIndirect{10.0f};
-    bool enableReflectiveCaustics{true};
-    bool enableRefractiveCaustics{true};
-    float sampleJitter{1.0f};
+    float directRadianceClampMax{0.0f};
+    float indirectRadianceClampMax{10.0f};
+    bool reflectiveCausticsEnabled{true};
+    bool refractiveCausticsEnabled{true};
+    float subpixelJitterScale{1.0f};
 };
 
 struct IntegratorVolume3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<IntegratorVolume3D> designatedInitOnly{};
-    float stepRate{1.0f};
-    std::uint32_t maxSteps{256};
-    bool homogeneousShortcut{true};
-    float nullScatteringBias{0.0f};
+    float stepRateScale{1.0f};
+    std::uint32_t maxIntegrationSteps{256};
+    bool homogeneousAnalyticShortcutEnabled{true};
+    float nullScatteringBiasingFactor{0.0f};
 };
 
 struct IntegratorAcceleration3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<IntegratorAcceleration3D> designatedInitOnly{};
-    bool enableSer{false};
-    bool enableLightTree{false};
-    bool enableRestirDi{false};
-    bool enableRestirGi{false};
-    bool enablePathGuiding{false};
-    bool enableNrc{false};
-    bool enableMegaGeometry{false};
+    bool shaderExecutionReorderingEnabled{false};
+    bool lightTreeEnabled{false};
+    bool restirDiEnabled{false};
+    bool restirGiEnabled{false};
+    bool pathGuidingEnabled{false};
+    bool neuralRadianceCacheEnabled{false};
+    bool megaGeometryEnabled{false};
 };
 
 struct SceneIntegrator3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SceneIntegrator3D> designatedInitOnly{};
     IntegratorKind kind{IntegratorKind::PathTracing};
     std::uint32_t samplesPerPixel{64};
-    std::uint32_t randomSeed{1337};
-    bool animateSeed{false};
+    std::uint32_t samplingRandomSeed{1337};
+    bool animatedSeedPerFrame{false};
     IntegratorBounces3D bounces{};
     IntegratorSampling3D sampling{};
     IntegratorClamping3D clamping{};
@@ -362,45 +362,45 @@ enum class OidnQuality : std::uint8_t {
 
 struct DenoiserGuides3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DenoiserGuides3D> designatedInitOnly{};
-    bool useAlbedo{true};
-    bool useNormal{true};
-    bool useSpecularAlbedo{false};
-    bool prefilterGuides{false};
+    bool albedoGuideEnabled{true};
+    bool normalGuideEnabled{true};
+    bool specularAlbedoGuideEnabled{false};
+    bool guidePrefilterEnabled{false};
 };
 
 struct DenoiserTemporal3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DenoiserTemporal3D> designatedInitOnly{};
     bool enabled{false};
-    bool useMotionVectors{true};
-    bool useFlowTrustworthiness{false};
-    bool usePreviousOutput{true};
-    float historyBlend{0.2f};
+    bool motionVectorsEnabled{true};
+    bool flowTrustworthinessEnabled{false};
+    bool previousOutputEnabled{true};
+    float historyBlendWeight{0.2f};
 };
 
 struct DenoiserOptixSettings3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DenoiserOptixSettings3D> designatedInitOnly{};
     OptixModelKind modelKind{OptixModelKind::Hdr};
     OptixAlphaMode alphaMode{OptixAlphaMode::Copy};
-    bool denoiseAovLayers{false};
-    bool upscale2x{false};
+    bool denoiseAovLayersEnabled{false};
+    bool upscale2xEnabled{false};
 };
 
 struct DenoiserOidnSettings3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DenoiserOidnSettings3D> designatedInitOnly{};
     OidnQuality quality{OidnQuality::High};
-    bool hdr{true};
-    bool cleanAux{true};
-    float inputScale{1.0f};
+    bool hdrInputEnabled{true};
+    bool cleanAuxiliaryImages{true};
+    float inputRadianceScale{1.0f};
 };
 
 struct SceneDenoiser3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SceneDenoiser3D> designatedInitOnly{};
-    // StuCanvas enables the denoiser by default (historical DrawRequest::rayTraceDenoise = true).
+    // StuCanvas enables the denoiser by default (historical DrawRequest::rayTraceDenoiseEnabledOverride = true).
     bool enabled{true};
     DenoiserBackend backend{DenoiserBackend::None};
-    float blendFactor{1.0f};
-    std::uint32_t startSample{0};
-    bool keepNoisyPass{false};
+    float denoisedOutputWeight{1.0f};
+    std::uint32_t startDenoisingAfterSample{0};
+    bool keepNoisyPassEnabled{false};
     DenoiserGuides3D guides{};
     DenoiserTemporal3D temporal{};
     DenoiserOptixSettings3D optix{};
@@ -456,47 +456,47 @@ enum class ReflexMode : std::uint8_t {
 
 struct DlssTemporalInputs3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DlssTemporalInputs3D> designatedInitOnly{};
-    float customRenderScale{1.0f};
-    bool enableSubpixelJitter{true};
-    std::array<float, 2> motionVectorScale{1.0f, 1.0f};
-    bool depthInverted{false};
-    bool jitterMotionVectors{false};
+    float customRenderScaleFactor{1.0f};
+    bool subpixelJitterEnabled{true};
+    std::array<float, 2> motionVectorScaleXy{1.0f, 1.0f};
+    bool depthInvertedEnabled{false};
+    bool jitteredMotionVectorsEnabled{false};
 };
 
 struct DlssRayReconGuides3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DlssRayReconGuides3D> designatedInitOnly{};
-    bool outputDiffuseAlbedo{true};
-    bool outputSpecularAlbedo{true};
-    bool outputNormalsRoughness{true};
-    bool outputSpecularHitDist{true};
-    bool outputMotionVectors{true};
+    bool outputDiffuseAlbedoEnabled{true};
+    bool outputSpecularAlbedoEnabled{true};
+    bool outputNormalsRoughnessEnabled{true};
+    bool outputSpecularHitDistEnabled{true};
+    bool outputMotionVectorsEnabled{true};
 };
 
 struct DlssControls3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DlssControls3D> designatedInitOnly{};
     DlssPreset modelPreset{DlssPreset::Default};
-    bool autoExposure{true};
-    float preExposure{1.0f};
-    bool requireVulkanInterop{false};
-    bool showDebugWatermark{false};
+    bool autoExposureEnabled{true};
+    float preExposureScale{1.0f};
+    bool requireVulkanInteropEnabled{false};
+    bool showDebugWatermarkEnabled{false};
 };
 
 struct DlssNeuralRendering3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DlssNeuralRendering3D> designatedInitOnly{};
-    float neuralStrength{1.0f};
-    bool lockGeometryEdges{true};
-    bool feedMaterialBuffers{true};
-    bool temporalConsistency{true};
+    float neuralRenderingStrength{1.0f};
+    bool lockGeometryEdgesEnabled{true};
+    bool feedMaterialBuffersEnabled{true};
+    bool temporalConsistencyEnabled{true};
     NeuralPrecision precision{NeuralPrecision::FP16};
 };
 
 struct DlssFrameGen3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<DlssFrameGen3D> designatedInitOnly{};
     MultiFrameGenMode mode{MultiFrameGenMode::Off};
-    std::uint32_t targetFps{120};
+    std::uint32_t targetFramesPerSecond{120};
     std::uint32_t frameSubIndex{0};
-    bool enableOpticalFlow{true};
-    ReflexMode reflex{ReflexMode::On};
+    bool opticalFlowEnabled{true};
+    ReflexMode reflexMode{ReflexMode::On};
 };
 
 enum class Dlss5StylePreset : std::uint8_t {
@@ -551,15 +551,15 @@ struct SceneAiGen3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SceneAiGen3D> designatedInitOnly{};
     bool enabled{false};
     AiGenMode mode{AiGenMode::Off};
-    float denoiseStrength{0.35f};
-    float guidanceScale{5.0f};
+    float denoiseStrength01{0.35f};
+    float classifierFreeGuidanceScale{5.0f};
     float depthControlWeight{0.8f};
     float normalControlWeight{0.8f};
     float albedoControlWeight{0.6f};
     std::array<float, 3> styleTint{1.0f, 1.0f, 1.0f};
     float styleContrast{1.0f};
-    std::uint32_t seed{42};
-    bool temporalCoherence{true};
+    std::uint32_t randomSeed{42};
+    bool temporalCoherenceEnabled{true};
 };
 
 struct SceneSettings3D {
@@ -656,9 +656,9 @@ struct ArtScene3DConfig {
 
     // Convenience overrides applied onto sceneSettings during lowering.
     // 0 / nullopt -> keep the value from sceneSettings.
-    std::uint32_t rayTraceSamples{0};
-    std::uint32_t rayTraceMaxBounces{0};
-    std::optional<bool> rayTraceDenoise{};
+    std::uint32_t rayTraceSamplesPerPixelOverride{0};
+    std::uint32_t rayTraceMaxTotalBouncesOverride{0};
+    std::optional<bool> rayTraceDenoiseEnabledOverride{};
 
     // Global per-draw scene settings: environment, lights, integrator, denoiser, DLSS, AI gen.
     SceneSettings3D sceneSettings{};
@@ -857,8 +857,8 @@ struct VectorScene3DConfig {
     Mat4dColMajor viewProjectionMatrixColMajor{Mat4dColMajor::identity()};
     Vec3d cameraPosition{0.0, 2.0, 5.0};
     Vec3d lightDirection{-0.45, -0.80, -0.45};
-    std::array<float, 3> ambientColor{0.25f, 0.30f, 0.42f};
-    float ambientIntensity{1.0f};
+    std::array<float, 3> ambientColorLinearRgb{0.25f, 0.30f, 0.42f};
+    float ambientIntensityScale{1.0f};
     std::vector<VectorLight> lights{};
     std::array<float, 4> clearColor{0.03f, 0.05f, 0.10f, 1.0f};
     std::vector<VectorScene3DItem> items{};
@@ -923,16 +923,16 @@ struct DrawRequest {
     Mat4dColMajor viewProjectionMatrixColMajor{Mat4dColMajor::identity()};
     bool useExplicitViewProjection{false};
     Vec3d lightDirection{-0.45, -0.80, -0.45};
-    std::array<float, 3> ambientColor{0.25f, 0.30f, 0.42f};
-    float ambientIntensity{1.0f};
+    std::array<float, 3> ambientColorLinearRgb{0.25f, 0.30f, 0.42f};
+    float ambientIntensityScale{1.0f};
     std::vector<VectorLight> vectorLights{};
     std::array<float, 4> clearColor{0.03f, 0.05f, 0.10f, 1.0f};
 
     // Convenience overrides applied onto sceneSettings during lowering.
     // 0 / nullopt -> keep the value from sceneSettings.
-    std::uint32_t rayTraceSamples{0};
-    std::uint32_t rayTraceMaxBounces{0};
-    std::optional<bool> rayTraceDenoise{};
+    std::uint32_t rayTraceSamplesPerPixelOverride{0};
+    std::uint32_t rayTraceMaxTotalBouncesOverride{0};
+    std::optional<bool> rayTraceDenoiseEnabledOverride{};
 
     // Global per-draw scene settings: environment, lights, integrator, denoiser, DLSS, AI gen.
     SceneSettings3D sceneSettings{};

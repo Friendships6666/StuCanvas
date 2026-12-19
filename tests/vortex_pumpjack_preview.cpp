@@ -138,18 +138,18 @@ int main(int argc, char** argv) {
     SceneSettings3D sceneSettings{};
     sceneSettings.environment = SceneEnvironment3D{
         .kind = EnvironmentKind::PhysicalSky,
-        .iblIntensity = 0.85f,
+        .environmentIntensityScale = 0.85f,
         .sunElevationDeg = 32.0f,
         .sunAzimuthDeg = 44.0f,
-        .sunIntensity = 1.15f,
+        .physicalSunRadianceScale = 1.15f,
     };
     sceneSettings.lights = {
         SceneLight3D{
             .id = 1U,
             .kind = LightKind::Directional,
-            .direction = {-0.54, -0.66, -0.52},
-            .color = {1.0f, 0.95f, 0.86f},
-            .intensity = 3.4,
+            .travelDirection = {-0.54, -0.66, -0.52},
+            .colorLinearRgb = {1.0f, 0.95f, 0.86f},
+            .intensityInSelectedUnit = 3.4,
         },
     };
 
@@ -378,15 +378,15 @@ int main(int argc, char** argv) {
         .art = &art,
         .items = std::move(items),
         .camera = {
-            .eye = {5.8, 3.2, 7.6},
-            .target = {-0.25, 2.35, 0.0},
-            .up = {0.0, 1.0, 0.0},
-            .fovDegrees = 40.0,
-            .exposureEv = -0.15,
+            .eyePositionMeters = {5.8, 3.2, 7.6},
+            .targetPositionMeters = {-0.25, 2.35, 0.0},
+            .upDirection = {0.0, 1.0, 0.0},
+            .verticalFovDegrees = 40.0,
+            .exposureOffsetEv = -0.15,
         },
-        .rayTraceSamples = 160,
-        .rayTraceMaxBounces = 8,
-        .rayTraceDenoise = true,
+        .rayTraceSamplesPerPixelOverride = 160,
+        .rayTraceMaxTotalBouncesOverride = 8,
+        .rayTraceDenoiseEnabledOverride = true,
         .sceneSettings = sceneSettings,
     });
 

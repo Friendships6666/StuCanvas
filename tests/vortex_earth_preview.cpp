@@ -312,27 +312,27 @@ int main(int argc, char** argv) {
     // the finite 160^3 shell here is normalized to a comparable faint optical depth.
     const auto atmoMat = art.addVolumeMaterial(VolumeMaterialNode{
         .kind = VolumeKind::Heterogeneous,
-        .scatteringColor = {0.0975f, 0.2507f, 0.8008f, 1.0f},
-        .absorptionColor = {0.0f, 0.0f, 0.0f},
-        .densityScale = densityScale,
-        .anisotropy = anisotropy,
-        .phaseRayleighWeight = rayleighWeight,
+        .scatteringColorLinearRgb = {0.0975f, 0.2507f, 0.8008f, 1.0f},
+        .absorptionColorLinearRgb = {0.0f, 0.0f, 0.0f},
+        .densityPerMeter = densityScale,
+        .henyeyGreensteinG = anisotropy,
+        .rayleighPhaseMixWeight = rayleighWeight,
     });
 
     // 3. Deep Space Environment & Crescent Sunlight (global Graphics SceneSettings)
     SceneSettings3D sceneSettings{};
     sceneSettings.environment = SceneEnvironment3D{
         .kind = EnvironmentKind::ConstantColor,
-        .skyColor = {0.0005f, 0.001f, 0.002f},
-        .iblIntensity = 0.01f,
+        .zenithColorLinearRgb = {0.0005f, 0.001f, 0.002f},
+        .environmentIntensityScale = 0.01f,
     };
     sceneSettings.lights = {
         SceneLight3D{
             .id = 1U,
             .kind = LightKind::Directional,
-            .direction = kSunDir,
-            .color = {1.0f, 0.97f, 0.92f},
-            .intensity = 9.0,
+            .travelDirection = kSunDir,
+            .colorLinearRgb = {1.0f, 0.97f, 0.92f},
+            .intensityInSelectedUnit = 9.0,
         },
     };
 
@@ -360,15 +360,15 @@ int main(int argc, char** argv) {
             {.geometry = atmoVol, .castShadows = false},
         },
         .camera = {
-            .eye = {0.0, 0.15, 3.15},
-            .target = {0.0, 0.0, 0.0},
-            .up = {0.0, 1.0, 0.0},
-            .fovDegrees = 42.0,
-            .exposureEv = exposureEv,
+            .eyePositionMeters = {0.0, 0.15, 3.15},
+            .targetPositionMeters = {0.0, 0.0, 0.0},
+            .upDirection = {0.0, 1.0, 0.0},
+            .verticalFovDegrees = 42.0,
+            .exposureOffsetEv = exposureEv,
         },
-        .rayTraceSamples = samples,
-        .rayTraceMaxBounces = 8,
-        .rayTraceDenoise = true,
+        .rayTraceSamplesPerPixelOverride = samples,
+        .rayTraceMaxTotalBouncesOverride = 8,
+        .rayTraceDenoiseEnabledOverride = true,
         .sceneSettings = sceneSettings,
     });
 

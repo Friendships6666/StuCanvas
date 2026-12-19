@@ -144,29 +144,29 @@ int main(int argc, char** argv) {
         .roughness = 0.22f,
     }));
     const auto smokeMat = art.addVolumeMaterial(makeSmokeVolume({
-        .densityScale = 3.6f,
-        .scatteringColor = {0.82f, 0.87f, 0.94f, 1.0f},
-        .anisotropy = 0.35f,
+        .densityPerMeter = 3.6f,
+        .scatteringColorLinearRgb = {0.82f, 0.87f, 0.94f, 1.0f},
+        .henyeyGreensteinG = 0.35f,
     }));
 
     // Global SceneSettings: environment, lights and integrator (Graphics draw configuration).
     SceneSettings3D sceneSettings{};
     sceneSettings.environment = SceneEnvironment3D{
         .kind = EnvironmentKind::ConstantColor,
-        .skyColor = {0.03f, 0.04f, 0.06f},
-        .iblIntensity = 0.25f,
+        .zenithColorLinearRgb = {0.03f, 0.04f, 0.06f},
+        .environmentIntensityScale = 0.25f,
     };
     sceneSettings.lights = {
         SceneLight3D{
             .id = 1U,
             .kind = LightKind::Point,
-            .position = {3.2, 4.2, 2.8},
-            .color = {1.0f, 0.95f, 0.88f},
-            .intensity = 180.0,
-            .radius = 0.35f,
+            .positionMeters = {3.2, 4.2, 2.8},
+            .colorLinearRgb = {1.0f, 0.95f, 0.88f},
+            .intensityInSelectedUnit = 180.0,
+            .radiusMeters = 0.35f,
         },
     };
-    sceneSettings.integrator.bounces.volumeBounces = volumeBounces;
+    sceneSettings.integrator.bounces.maxVolumeScatterBounces = volumeBounces;
 
     const Mesh3d floorMesh = Mesh3d::box({12.0, 0.2, 12.0}, true)
         .translate({0.0, -1.35, 0.0})
@@ -196,10 +196,10 @@ int main(int argc, char** argv) {
         .height = height,
         .art = &art,
         .items = sceneItems,
-        .camera = {.eye = {0.0, 0.85, 3.85}, .target = {0.0, -0.25, 0.0}, .up = {0.0, 1.0, 0.0}, .fovDegrees = 40.0},
-        .rayTraceSamples = 1,
-        .rayTraceMaxBounces = maxBounces,
-        .rayTraceDenoise = !disableDenoise,
+        .camera = {.eyePositionMeters = {0.0, 0.85, 3.85}, .targetPositionMeters = {0.0, -0.25, 0.0}, .upDirection = {0.0, 1.0, 0.0}, .verticalFovDegrees = 40.0},
+        .rayTraceSamplesPerPixelOverride = 1,
+        .rayTraceMaxTotalBouncesOverride = maxBounces,
+        .rayTraceDenoiseEnabledOverride = !disableDenoise,
         .sceneSettings = sceneSettings,
     });
     hub.submitAndReclaim();
@@ -215,14 +215,14 @@ int main(int argc, char** argv) {
         .art = &art,
         .items = sceneItems,
         .camera = {
-            .eye = {0.0, 0.85, 3.85},
-            .target = {0.0, -0.25, 0.0},
-            .up = {0.0, 1.0, 0.0},
-            .fovDegrees = 40.0,
+            .eyePositionMeters = {0.0, 0.85, 3.85},
+            .targetPositionMeters = {0.0, -0.25, 0.0},
+            .upDirection = {0.0, 1.0, 0.0},
+            .verticalFovDegrees = 40.0,
         },
-        .rayTraceSamples = spp,
-        .rayTraceMaxBounces = maxBounces,
-        .rayTraceDenoise = !disableDenoise,
+        .rayTraceSamplesPerPixelOverride = spp,
+        .rayTraceMaxTotalBouncesOverride = maxBounces,
+        .rayTraceDenoiseEnabledOverride = !disableDenoise,
         .sceneSettings = sceneSettings,
     });
     const auto t_queued = std::chrono::steady_clock::now();

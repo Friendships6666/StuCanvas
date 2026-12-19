@@ -199,23 +199,23 @@ int main(int argc, char** argv) {
     dag.modifyArt(plinthPos, floorMat);
 
     dag.setEnvironment(EnvironmentNode{
-        .skyColor = {0.35f, 0.48f, 0.72f},
+        .zenithColorLinearRgb = {0.35f, 0.48f, 0.72f},
         .horizonColor = {0.22f, 0.28f, 0.40f},
         .groundColor = {0.06f, 0.08f, 0.12f},
-        .iblIntensity = 48000.0f,
+        .environmentIntensityScale = 48000.0f,
     });
     static_cast<void>(dag.createLight(LightNode{
         .kind = LightKind::Directional,
-        .direction = {-0.55, -0.85, -0.45},
-        .color = {1.0f, 0.96f, 0.90f},
-        .intensity = 95000.0f,
+        .travelDirection = {-0.55, -0.85, -0.45},
+        .colorLinearRgb = {1.0f, 0.96f, 0.90f},
+        .intensityInSelectedUnit = 95000.0f,
         .castShadows = true,
     }));
     static_cast<void>(dag.createLight(LightNode{
         .kind = LightKind::Point,
-        .position = {2.4, 2.0, -1.8},
-        .color = {0.35f, 0.85f, 1.0f},
-        .intensity = 42000.0f,
+        .positionMeters = {2.4, 2.0, -1.8},
+        .colorLinearRgb = {0.35f, 0.85f, 1.0f},
+        .intensityInSelectedUnit = 42000.0f,
     }));
 
     float camYaw = 0.65f;
@@ -286,13 +286,13 @@ int main(int argc, char** argv) {
         req.height = winH;
         req.dag = &dag;
         req.clearColor = {0.035f, 0.048f, 0.082f, 1.0f};
-        req.camera.eye = {
+        req.camera.eyePositionMeters = {
             static_cast<double>(camDist) * std::cos(camYaw),
             static_cast<double>(camHeight),
             static_cast<double>(camDist) * std::sin(camYaw),
         };
-        req.camera.target = {0.0, 0.05, 0.0};
-        req.camera.fovDegrees = 38.0;
+        req.camera.targetPositionMeters = {0.0, 0.05, 0.0};
+        req.camera.verticalFovDegrees = 38.0;
         req.items = {
             {.nodeId = basePedestal},
             {.nodeId = sculptedBody},

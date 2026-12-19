@@ -80,25 +80,25 @@ void validateVolumeMaterial(VolumeMaterialNode& material) {
     auto atLeast = [](float value, float lo, float fallback) {
         return std::isfinite(value) ? std::max(lo, value) : fallback;
     };
-    material.densityScale = atLeast(material.densityScale, 0.0f, defaults.densityScale);
-    material.anisotropy = std::isnan(material.anisotropy)
-        ? defaults.anisotropy : std::clamp(material.anisotropy, -0.95f, 0.95f);
-    material.emissionStrength = atLeast(material.emissionStrength, 0.0f, defaults.emissionStrength);
-    material.blackbodyIntensity = atLeast(material.blackbodyIntensity, 0.0f, defaults.blackbodyIntensity);
+    material.densityPerMeter = atLeast(material.densityPerMeter, 0.0f, defaults.densityPerMeter);
+    material.henyeyGreensteinG = std::isnan(material.henyeyGreensteinG)
+        ? defaults.henyeyGreensteinG : std::clamp(material.henyeyGreensteinG, -0.95f, 0.95f);
+    material.emissionIntensityScale = atLeast(material.emissionIntensityScale, 0.0f, defaults.emissionIntensityScale);
+    material.blackbodyEmissionScale = atLeast(material.blackbodyEmissionScale, 0.0f, defaults.blackbodyEmissionScale);
     material.temperatureScaleKelvin = atLeast(material.temperatureScaleKelvin, 0.0f, defaults.temperatureScaleKelvin);
     material.temperatureOffsetKelvin = atLeast(material.temperatureOffsetKelvin, 0.0f, defaults.temperatureOffsetKelvin);
-    material.noiseStrength = atLeast(material.noiseStrength, 0.0f, defaults.noiseStrength);
-    material.noiseScale = atLeast(material.noiseScale, 0.01f, defaults.noiseScale);
-    material.multiScatterBoost = atLeast(material.multiScatterBoost, 0.0f, defaults.multiScatterBoost);
+    material.noiseStrength01 = atLeast(material.noiseStrength01, 0.0f, defaults.noiseStrength01);
+    material.noiseFrequencyPerMeter = atLeast(material.noiseFrequencyPerMeter, 0.01f, defaults.noiseFrequencyPerMeter);
+    material.multiScatterBoostFactor = atLeast(material.multiScatterBoostFactor, 0.0f, defaults.multiScatterBoostFactor);
     if (static_cast<std::uint8_t>(material.kind) > static_cast<std::uint8_t>(VolumeKind::Heterogeneous)) {
         material.kind = defaults.kind;
     }
     auto validateColor = [&](auto& color, const auto& fallback) {
         for (std::size_t i = 0; i < color.size(); ++i) color[i] = atLeast(color[i], 0.0f, fallback[i]);
     };
-    validateColor(material.scatteringColor, defaults.scatteringColor);
-    validateColor(material.absorptionColor, defaults.absorptionColor);
-    validateColor(material.emissionColor, defaults.emissionColor);
+    validateColor(material.scatteringColorLinearRgb, defaults.scatteringColorLinearRgb);
+    validateColor(material.absorptionColorLinearRgb, defaults.absorptionColorLinearRgb);
+    validateColor(material.emissionColorLinearRgb, defaults.emissionColorLinearRgb);
 }
 
 } // namespace
@@ -889,27 +889,27 @@ OpenPbrMaterialNode makeSubsurfaceWaxMaterial(SubsurfaceWaxDesc desc) {
 VolumeMaterialNode makeSmokeVolume(SmokeVolumeDesc desc) {
     VolumeMaterialNode v{};
     v.kind = VolumeKind::Heterogeneous;
-    v.scatteringColor = desc.scatteringColor;
-    v.absorptionColor = {0.18f, 0.19f, 0.21f};
-    v.densityScale = std::max(0.0f, desc.densityScale);
-    v.anisotropy = std::clamp(desc.anisotropy, -0.99f, 0.99f);
-    v.emissionStrength = 0.0f;
-    v.useBlackbodyTemperature = false;
-    v.phaseRayleighWeight = std::clamp(desc.phaseRayleighWeight, 0.0f, 1.0f);
+    v.scatteringColorLinearRgb = desc.scatteringColorLinearRgb;
+    v.absorptionColorLinearRgb = {0.18f, 0.19f, 0.21f};
+    v.densityPerMeter = std::max(0.0f, desc.densityPerMeter);
+    v.henyeyGreensteinG = std::clamp(desc.henyeyGreensteinG, -0.99f, 0.99f);
+    v.emissionIntensityScale = 0.0f;
+    v.blackbodyTemperatureEnabled = false;
+    v.rayleighPhaseMixWeight = std::clamp(desc.rayleighPhaseMixWeight, 0.0f, 1.0f);
     return v;
 }
 
 VolumeMaterialNode makeFireVolume(FireVolumeDesc desc) {
     VolumeMaterialNode v{};
     v.kind = VolumeKind::Heterogeneous;
-    v.scatteringColor = {0.55f, 0.55f, 0.58f, 1.0f};
-    v.absorptionColor = {0.20f, 0.18f, 0.16f};
-    v.densityScale = std::max(0.0f, desc.densityScale);
-    v.anisotropy = 0.15f;
-    v.emissionStrength = 0.25f;
-    v.emissionColor = {1.0f, 0.48f, 0.10f};
-    v.useBlackbodyTemperature = true;
-    v.blackbodyIntensity = std::max(0.0f, desc.blackbodyIntensity);
+    v.scatteringColorLinearRgb = {0.55f, 0.55f, 0.58f, 1.0f};
+    v.absorptionColorLinearRgb = {0.20f, 0.18f, 0.16f};
+    v.densityPerMeter = std::max(0.0f, desc.densityPerMeter);
+    v.henyeyGreensteinG = 0.15f;
+    v.emissionIntensityScale = 0.25f;
+    v.emissionColorLinearRgb = {1.0f, 0.48f, 0.10f};
+    v.blackbodyTemperatureEnabled = true;
+    v.blackbodyEmissionScale = std::max(0.0f, desc.blackbodyEmissionScale);
     v.temperatureScaleKelvin = std::max(100.0f, desc.temperatureScaleKelvin);
     return v;
 }

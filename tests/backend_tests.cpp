@@ -706,10 +706,10 @@ int main() {
                 .height = 128,
                 .art = &artStore,
                 .items = {{.geometry = uBoxMat}},
-                .camera = {.eye = {2.4, 1.8, 3.0}, .target = {0.0, 0.0, 0.0}},
-                .rayTraceSamples = 4,
-                .rayTraceMaxBounces = 2,
-                .rayTraceDenoise = false,
+                .camera = {.eyePositionMeters = {2.4, 1.8, 3.0}, .targetPositionMeters = {0.0, 0.0, 0.0}},
+                .rayTraceSamplesPerPixelOverride = 4,
+                .rayTraceMaxTotalBouncesOverride = 2,
+                .rayTraceDenoiseEnabledOverride = false,
             });
             const auto vortexPx = svgHub.readbackRgba(unifiedVortex);
             assert(vortexPx.size() == 128U * 128U * 4U);
@@ -736,7 +736,7 @@ float4 shadeCustom(CustomFragIn input) {
                 .height = 256,
                 .art = &artStore,
                 .items = {{.geometry = uBoxCustom}},
-                .camera = {.eye = {2.4, 1.8, 3.0}, .target = {0.0, 0.0, 0.0}},
+                .camera = {.eyePositionMeters = {2.4, 1.8, 3.0}, .targetPositionMeters = {0.0, 0.0, 0.0}},
             });
             // Second draw hits memory/disk SPIR-V cache
             const auto customImg2 = svgHub.cmdDraw(DrawRequest{
@@ -744,7 +744,7 @@ float4 shadeCustom(CustomFragIn input) {
                 .height = 256,
                 .art = &artStore,
                 .items = {{.geometry = uBoxCustom}},
-                .camera = {.eye = {2.4, 1.8, 3.0}, .target = {0.0, 0.0, 0.0}},
+                .camera = {.eyePositionMeters = {2.4, 1.8, 3.0}, .targetPositionMeters = {0.0, 0.0, 0.0}},
             });
             const auto customPx = svgHub.readbackRgba(customImg2);
             assert(customPx.size() == 256U * 256U * 4U);
@@ -760,7 +760,7 @@ float4 shadeCustom(CustomFragIn input) {
                 .height = 256,
                 .art = &artStore,
                 .items = {{.geometry = uBoxCustom}},
-                .camera = {.eye = {2.4, 1.8, 3.0}, .target = {0.0, 0.0, 0.0}},
+                .camera = {.eyePositionMeters = {2.4, 1.8, 3.0}, .targetPositionMeters = {0.0, 0.0, 0.0}},
             });
             const auto warmPx = warmBinHub.readbackRgba(warmImg);
             assert(warmPx.size() == 256U * 256U * 4U);
@@ -793,7 +793,7 @@ float4 shadeCustom(CustomFragIn input) {
                 .height = 256,
                 .art = &plotArt,
                 .items = {{.geometry = s3.withVectorArt(va)}},
-                .camera = {.eye = {0.0, 0.0, 5.0}, .target = {0.0, 0.0, 0.0}},
+                .camera = {.eyePositionMeters = {0.0, 0.0, 5.0}, .targetPositionMeters = {0.0, 0.0, 0.0}},
             });
             const auto plotPx = svgHub.readbackRgba(plotImg);
             assert(plotPx.size() == 256U * 256U * 4U);
@@ -998,14 +998,14 @@ float4 shadeCustom(CustomFragIn input) {
             .baseColor = {0.95f, 0.82f, 0.78f},
             .enableHairAngelRing = true,
         });
-        const std::uint32_t smokeId = store.addVolumeMaterial(makeSmokeVolume({.densityScale = 2.0f}));
+        const std::uint32_t smokeId = store.addVolumeMaterial(makeSmokeVolume({.densityPerMeter = 2.0f}));
 
         assert(store.findOpenPbrMaterial(sssMatId)->subsurfaceWeight == 0.8f);
         assert(store.findOpenPbrMaterial(glassMatId)->ior == 1.52f);
         assert(store.findOpenPbrMaterial(glassMatId)->dispersionScale == 0.4f);
         assert(store.findOpenPbrMaterial(thinMatId)->thinFilmThicknessNm == 420.0f);
         assert(store.findAnimeMaterial(animeId)->enableHairAngelRing);
-        assert(store.findVolumeMaterial(smokeId)->densityScale == 2.0f);
+        assert(store.findVolumeMaterial(smokeId)->densityPerMeter == 2.0f);
     }
 
     {
