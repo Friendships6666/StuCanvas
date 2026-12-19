@@ -308,7 +308,9 @@ struct IntegratorVolume3D {
 
 struct IntegratorAcceleration3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<IntegratorAcceleration3D> designatedInitOnly{};
-    bool shaderExecutionReorderingEnabled{false};
+    // OptiX Shader Execution Reordering: bit-identical results, ~2x faster
+    // divergent stochastic rays on supported Ada/Blackwell GPUs.
+    bool shaderExecutionReorderingEnabled{true};
     bool lightTreeEnabled{false};
     bool restirDiEnabled{false};
     bool restirGiEnabled{false};

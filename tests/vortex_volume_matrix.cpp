@@ -169,6 +169,8 @@ int main(int argc, char** argv) {
     const std::uint32_t max_bounces = (argc > 7) ? static_cast<std::uint32_t>(std::stoul(argv[7])) : 6U;
     const std::uint32_t volume_bounces = (argc > 8) ? static_cast<std::uint32_t>(std::stoul(argv[8])) : 2U;
     const bool disable_denoise = (argc > 9) && (std::string(argv[9]) == "nodenoise");
+    const bool disable_ser = (argc > 10) && (std::string(argv[10]) == "noser");
+    const bool enable_ser = !disable_ser;
 
     ArtStore art;
     const auto floor_mat = art.addOpenPbrMaterial(makeOpenPbrMaterial({
@@ -272,6 +274,7 @@ int main(int argc, char** argv) {
         },
     };
     scene_settings.integrator.bounces.maxVolumeScatterBounces = volume_bounces;
+    scene_settings.integrator.acceleration.shaderExecutionReorderingEnabled = enable_ser;
 
     GraphicsHub hub;
     const GpuImageHandle warm = hub.cmdDraw(DrawRequest{
