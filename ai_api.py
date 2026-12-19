@@ -322,7 +322,7 @@ geom.evaluate();""",
             "stucanvas::geometry::GeoArtDag",
             "GeoArtDag::modifyArt",
             "stucanvas::art::MaterialNode",
-            "applyThreePointStudioLighting",
+            "applyThreePointStudioLighting(SceneSettings3D&)",
         ],
         "gotchas": [
             "Every 3D node in items must have Art mounted via dag.modifyArt(nodeId, ...); draw() throws if Art is missing or engines are mixed.",
@@ -332,10 +332,11 @@ geom.evaluate();""",
         "recipe": """import stucanvas;
 GraphicsHub hub;
 GeoArtDag dag;
-applyThreePointStudioLighting(dag.art());
+SceneSettings3D sceneSettings{};
+applyThreePointStudioLighting(sceneSettings);
 auto meshId = dag.createBoxMesh3({.size = {1, 1, 1}, .centered = true});
 dag.modifyArt(meshId, ArtPayload{makeCarPaint({0.1f, 0.4f, 0.9f, 1.0f})});
-auto img = hub.draw({.width = 1280, .height = 720, .dag = &dag, .items = {{.nodeId = meshId}}, .camera = {.eye = {2.5, 2.0, 3.0}}});
+auto img = hub.draw({.width = 1280, .height = 720, .dag = &dag, .items = {{.nodeId = meshId}}, .camera = {.eye = {2.5, 2.0, 3.0}}, .sceneSettings = sceneSettings});
 hub.submitAndReclaim();""",
     },
     {

@@ -1,10 +1,10 @@
-import stucanvas;
-
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <string>
 #include <vector>
+
+import stucanvas;
 
 using namespace stucanvas::art;
 using namespace stucanvas::geometry;
@@ -241,36 +241,42 @@ int main(int argc, char** argv) {
         .roughness = 0.50f,
     }));
 
-    // Bright Product Photography Environment & 3-Point Softboxes
-    art.setEnvironment(EnvironmentNode{
+    // Global SceneSettings: bright product photography environment & 3-point softboxes
+    SceneSettings3D sceneSettings{};
+    sceneSettings.environment = SceneEnvironment3D{
         .kind = EnvironmentKind::Procedural,
         .skyColor = {0.95f, 0.96f, 0.98f},
         .iblIntensity = 1.35f,
-    });
-    art.addLight(LightNode{
-        .kind = LightKind::Area,
-        .position = {-2.8f, 3.8f, 3.4f},
-        .direction = {0.46f, -0.68f, -0.57f},
-        .color = {1.0f, 0.99f, 0.98f},
-        .intensity = 38.0f,
-        .areaSizeXY = {3.4f, 3.4f},
-    });
-    art.addLight(LightNode{
-        .kind = LightKind::Area,
-        .position = {3.6f, 2.8f, 2.4f},
-        .direction = {-0.70f, -0.55f, -0.45f},
-        .color = {0.94f, 0.97f, 1.0f},
-        .intensity = 30.0f,
-        .areaSizeXY = {3.2f, 3.2f},
-    });
-    art.addLight(LightNode{
-        .kind = LightKind::Area,
-        .position = {0.0f, 4.5f, -1.6f},
-        .direction = {0.0f, -0.92f, 0.38f},
-        .color = {1.0f, 1.0f, 1.0f},
-        .intensity = 24.0f,
-        .areaSizeXY = {3.8f, 2.6f},
-    });
+    };
+    sceneSettings.lights = {
+        SceneLight3D{
+            .id = 1U,
+            .kind = LightKind::Area,
+            .position = {-2.8, 3.8, 3.4},
+            .direction = {0.46, -0.68, -0.57},
+            .color = {1.0f, 0.99f, 0.98f},
+            .intensity = 38.0,
+            .areaSizeXY = {3.4f, 3.4f},
+        },
+        SceneLight3D{
+            .id = 2U,
+            .kind = LightKind::Area,
+            .position = {3.6, 2.8, 2.4},
+            .direction = {-0.70, -0.55, -0.45},
+            .color = {0.94f, 0.97f, 1.0f},
+            .intensity = 30.0,
+            .areaSizeXY = {3.2f, 3.2f},
+        },
+        SceneLight3D{
+            .id = 3U,
+            .kind = LightKind::Area,
+            .position = {0.0, 4.5, -1.6},
+            .direction = {0.0, -0.92, 0.38},
+            .color = {1.0f, 1.0f, 1.0f},
+            .intensity = 24.0,
+            .areaSizeXY = {3.8f, 2.6f},
+        },
+    };
 
     const Mesh3d floorMesh = Mesh3d::box({26.0, 0.2, 26.0}, true)
         .translate({0.0, -0.95, 0.0})
@@ -344,11 +350,12 @@ int main(int argc, char** argv) {
             .target = {0.05, 0.02, 0.0},
             .up = {0.0, 1.0, 0.0},
             .fovDegrees = 36.0,
+            .exposureEv = 0.55,
         },
         .rayTraceSamples = 128,
         .rayTraceMaxBounces = 8,
         .rayTraceDenoise = true,
-        .vortexConfig = VortexRenderConfig{.exposureEv = 0.55f},
+        .sceneSettings = sceneSettings,
     });
 
     hub.exportPng(img, outputPath);

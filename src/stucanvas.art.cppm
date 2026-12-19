@@ -7,7 +7,6 @@ module;
 #include <cstdint>
 #include <functional>
 #include <optional>
-#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -188,6 +187,32 @@ struct OpenPbrMaterialNode {
     float uvOffsetY{0.0f};
     float uvRotationRad{0.0f};
 
+    // Extended OpenPBR controls aligned with Vortex OpenPbrShader.
+    float coatRoughnessAnisotropy{0.0f};
+    float coatAnisotropyRotation{0.0f};
+    float coatNormalScale{1.0f};
+    float occlusionStrength{1.0f};
+    float thinFilmThicknessMinNm{0.0f};
+    bool alphaMask{false};
+    float alphaCutoff{0.5f};
+    std::uint8_t uvSet{0};
+    std::uint8_t roughnessMapChannel{1};
+    std::uint8_t metallicMapChannel{2};
+    std::uint32_t baseWeightMapId{0};
+    std::uint32_t specularWeightMapId{0};
+    std::uint32_t specularColorMapId{0};
+    std::uint32_t specularAnisotropyMapId{0};
+    std::uint32_t coatWeightMapId{0};
+    std::uint32_t coatRoughnessMapId{0};
+    std::uint32_t fuzzWeightMapId{0};
+    std::uint32_t fuzzColorMapId{0};
+    std::uint32_t fuzzRoughnessMapId{0};
+    std::uint32_t transmissionColorMapId{0};
+    std::uint32_t thinFilmWeightMapId{0};
+    std::uint32_t thinFilmThicknessMapId{0};
+    std::uint32_t diffuseTransmissionWeightMapId{0};
+    std::uint32_t diffuseTransmissionColorMapId{0};
+
     bool operator==(const OpenPbrMaterialNode&) const = default;
 };
 
@@ -231,54 +256,28 @@ struct AnimeMaterialNode {
     bool doubleSided{false};
     std::uint32_t baseColorMapId{0};
     std::uint32_t normalMapId{0};
+
+    // Extended Anime controls aligned with Vortex AnimeShader.
+    float matcapIntensity{0.0f};
+    bool alphaMask{false};
+    float alphaCutoff{0.5f};
+    std::uint8_t uvSet{0};
+    float uvScaleX{1.0f};
+    float uvScaleY{1.0f};
+    float uvOffsetX{0.0f};
+    float uvOffsetY{0.0f};
+    float uvRotationRad{0.0f};
+    std::uint32_t shadowColorMapId{0};
+    std::uint32_t deepShadowColorMapId{0};
+    std::uint32_t thresholdMapId{0};
+    std::uint32_t metalnessMapId{0};
+    std::uint32_t roughnessMapId{0};
+    std::uint32_t emissionColorMapId{0};
+    std::uint32_t rampTextureId{0};
+    std::uint32_t sdfFaceShadowMapId{0};
+    std::uint32_t matcapTextureId{0};
+    std::uint32_t opacityMapId{0};
     bool operator==(const AnimeMaterialNode&) const = default;
-};
-
-enum class LightKind : std::uint8_t {
-    Directional = 0,
-    Point = 1,
-    Spot = 2,
-    Area = 3
-};
-
-struct LightNode {
-    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<LightNode> designatedInitOnly{};
-    std::uint32_t id{0};
-    LightKind kind{LightKind::Directional};
-    std::array<double, 3> position{0.0, 5.0, 5.0};
-    std::array<double, 3> direction{-0.5, -1.0, -0.6};
-    std::array<float, 3> color{1.0f, 1.0f, 1.0f};
-    double intensity{1.0};
-    double falloff{10.0};
-    float radius{0.0f};
-    float spotInnerConeRad{0.35f};
-    float spotOuterConeRad{0.65f};
-    std::array<float, 2> areaSizeXY{1.0f, 1.0f};
-    bool castShadows{true};
-    bool studioSpace{false};
-};
-
-enum class EnvironmentKind : std::uint8_t {
-    ConstantColor = 0,
-    HdriMap = 1,
-    PhysicalSky = 2,
-    Procedural = 3
-};
-
-struct EnvironmentNode {
-    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<EnvironmentNode> designatedInitOnly{};
-    EnvironmentKind kind{EnvironmentKind::ConstantColor};
-    std::array<float, 3> skyColor{0.25f, 0.36f, 0.55f};
-    float skyAlpha{1.0f};
-    std::array<float, 3> horizonColor{0.25f, 0.28f, 0.34f};
-    std::array<float, 3> groundColor{0.12f, 0.11f, 0.10f};
-    std::array<float, 3> ambientColor{0.35f, 0.35f, 0.38f};
-    float iblIntensity{1.0f};
-    float iblRotationRad{0.0f};
-    std::uint32_t hdriTextureId{0};
-    float sunElevationDeg{30.0f};
-    float sunAzimuthDeg{0.0f};
-    float sunIntensity{1.0f};
 };
 
 enum class VectorColorMode : std::uint8_t {
@@ -547,9 +546,6 @@ public:
     [[nodiscard]] std::uint32_t addVectorArt(VectorArtNode vectorArt);
     [[nodiscard]] std::uint32_t addCustomShaderArt(CustomShaderArtNode customArt);
     [[nodiscard]] std::uint32_t addArt(ArtPayload payload);
-    std::uint32_t addLight(LightNode light);
-    void clearLights() noexcept;
-    void setEnvironment(EnvironmentNode env) noexcept;
 
     void bindMaterialToGeometry(std::uint32_t geometryNodeId, std::uint32_t materialId);
     [[nodiscard]] std::uint32_t boundMaterialForGeometry(std::uint32_t geometryNodeId) const noexcept;
@@ -561,22 +557,15 @@ public:
     [[nodiscard]] const VectorArtNode* findVectorArt(std::uint32_t id) const noexcept;
     [[nodiscard]] const CustomShaderArtNode* findCustomShaderArt(std::uint32_t id) const noexcept;
     [[nodiscard]] std::optional<ArtPayload> findArt(std::uint32_t id) const;
-    [[nodiscard]] std::span<const LightNode> lights() const noexcept;
-    [[nodiscard]] const EnvironmentNode& environment() const noexcept;
 
     [[nodiscard]] std::size_t textureCount() const noexcept;
     [[nodiscard]] std::size_t materialCount() const noexcept;
     [[nodiscard]] std::size_t vectorArtCount() const noexcept;
-    [[nodiscard]] std::size_t lightCount() const noexcept;
 
 private:
     struct Impl;
     Impl* impl_{nullptr};
 };
-
-// Lighting Rig Presets
-void applyThreePointStudioLighting(ArtStore& store);
-void applyOutdoorSunLighting(ArtStore& store);
 
 struct OpenPbrPrincipledDesc {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<OpenPbrPrincipledDesc> designatedInitOnly{};
@@ -601,6 +590,67 @@ struct OpenPbrPrincipledDesc {
     std::uint32_t metallicMapId{0};
     std::uint32_t normalMapId{0};
     std::uint32_t emissiveMapId{0};
+
+    // Full OpenPBR coverage (aligned with OpenPbrMaterialNode and Vortex OpenPbrShader).
+    float baseWeight{1.0f};
+    float diffuseRoughness{0.0f};
+    float specularWeight{1.0f};
+    std::array<float, 3> specularColor{1.0f, 1.0f, 1.0f};
+    float anisotropy{0.0f};
+    float anisotropyRotation{0.0f};
+    std::array<float, 3> coatColor{1.0f, 1.0f, 1.0f};
+    float coatDarkening{1.0f};
+    float coatRoughnessAnisotropy{0.0f};
+    float coatAnisotropyRotation{0.0f};
+    float coatNormalScale{1.0f};
+    float fuzzWeight{0.0f};
+    std::array<float, 3> fuzzColor{1.0f, 1.0f, 1.0f};
+    float fuzzRoughness{0.5f};
+    std::array<float, 3> subsurfaceColor{0.8f, 0.8f, 0.8f};
+    float subsurfaceRadius{1.0f};
+    std::array<float, 3> subsurfaceRadiusScale{1.0f, 0.5f, 0.25f};
+    float subsurfaceAnisotropy{0.0f};
+    std::array<float, 3> transmissionColor{1.0f, 1.0f, 1.0f};
+    float transmissionDepth{0.0f};
+    std::array<float, 3> transmissionScatter{0.0f, 0.0f, 0.0f};
+    float transmissionAnisotropy{0.0f};
+    float dispersionAbbeNumber{20.0f};
+    float thinFilmWeight{0.0f};
+    float thinFilmThicknessMinNm{0.0f};
+    float opacity{1.0f};
+    bool thinWalled{false};
+    bool unlit{false};
+    float diffuseTransmissionWeight{0.0f};
+    std::array<float, 3> diffuseTransmissionColor{1.0f, 1.0f, 1.0f};
+    float occlusionStrength{1.0f};
+    bool alphaMask{false};
+    float alphaCutoff{0.5f};
+    float normalScale{1.0f};
+    float uvScaleX{1.0f};
+    float uvScaleY{1.0f};
+    float uvOffsetX{0.0f};
+    float uvOffsetY{0.0f};
+    float uvRotationRad{0.0f};
+    std::uint8_t uvSet{0};
+    std::uint8_t roughnessMapChannel{1};
+    std::uint8_t metallicMapChannel{2};
+    std::uint32_t transmissionMapId{0};
+    std::uint32_t coatNormalMapId{0};
+    std::uint32_t occlusionMapId{0};
+    std::uint32_t baseWeightMapId{0};
+    std::uint32_t specularWeightMapId{0};
+    std::uint32_t specularColorMapId{0};
+    std::uint32_t specularAnisotropyMapId{0};
+    std::uint32_t coatWeightMapId{0};
+    std::uint32_t coatRoughnessMapId{0};
+    std::uint32_t fuzzWeightMapId{0};
+    std::uint32_t fuzzColorMapId{0};
+    std::uint32_t fuzzRoughnessMapId{0};
+    std::uint32_t transmissionColorMapId{0};
+    std::uint32_t thinFilmWeightMapId{0};
+    std::uint32_t thinFilmThicknessMapId{0};
+    std::uint32_t diffuseTransmissionWeightMapId{0};
+    std::uint32_t diffuseTransmissionColorMapId{0};
 };
 
 struct GlassMaterialDesc {

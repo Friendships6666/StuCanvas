@@ -1,16 +1,6 @@
-import stucanvas;
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wsign-conversion"
-#pragma clang diagnostic ignored "-Wimplicit-int-conversion"
-#pragma clang diagnostic ignored "-Wmissing-field-initializers"
-#pragma clang diagnostic ignored "-Wimplicit-int-float-conversion"
-#define STB_IMAGE_IMPLEMENTATION
-#include <stb_image.h>
-#pragma clang diagnostic pop
-
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -18,6 +8,29 @@ import stucanvas;
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wsign-conversion"
+#pragma clang diagnostic ignored "-Wimplicit-int-conversion"
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"
+#pragma clang diagnostic ignored "-Wimplicit-int-float-conversion"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-conversion"
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+import stucanvas;
 
 using namespace stucanvas::art;
 using namespace stucanvas::geometry;
@@ -44,23 +57,19 @@ ImageData loadImageRgba(const std::string& path) {
     return out;
 }
 
-ImageData downsampleHalf(const ImageData& src) {
-    const int nw = std::max(1, src.w / 2);
-    const int nh = std::max(1, src.h / 2);
-    ImageData dst{nw, nh, std::vector<std::uint8_t>(static_cast<std::size_t>(nw) * static_cast<std::size_t>(nh) * 4U)};
-    for (int y = 0; y < nh; ++y) {
-        const int sy = std::min(y * 2, src.h - 1);
-        for (int x = 0; x < nw; ++x) {
-            const int sx = std::min(x * 2, src.w - 1);
-            const std::size_t si = (static_cast<std::size_t>(sy) * static_cast<std::size_t>(src.w) + static_cast<std::size_t>(sx)) * 4U;
-            const std::size_t di = (static_cast<std::size_t>(y) * static_cast<std::size_t>(nw) + static_cast<std::size_t>(x)) * 4U;
-            dst.rgba[di + 0U] = src.rgba[si + 0U];
-            dst.rgba[di + 1U] = src.rgba[si + 1U];
-            dst.rgba[di + 2U] = src.rgba[si + 2U];
-            dst.rgba[di + 3U] = src.rgba[si + 3U];
-        }
-    }
-    return dst;
+inline float earthSrgbToLinear(const float c) {
+    const float v = std::clamp(c, 0.0f, 1.0f);
+    return (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
+}
+
+inline std::uint8_t earthByteFromLinear(const float v) {
+    return static_cast<std::uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+inline std::uint8_t earthSrgbByteFromLinear(const float v) {
+    const float c = std::clamp(v, 0.0f, 1.0f);
+    const float s = (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+    return static_cast<std::uint8_t>(std::clamp(s, 0.0f, 1.0f) * 255.0f + 0.5f);
 }
 
 std::uint32_t uploadTextureRgba8(ArtStore& art,
@@ -105,7 +114,7 @@ double cubicBezierEase(double u, double x1, double y1, double x2, double y2) {
         return 3.0 * it * it * t * y1 + 3.0 * it * t * t * y2 + t * t * t;
     };
     double lo = 0.0, hi = 1.0;
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < 24; ++i) {
         const double mid = 0.5 * (lo + hi);
         if (evalX(mid) < u) lo = mid;
         else hi = mid;
@@ -116,19 +125,6 @@ double cubicBezierEase(double u, double x1, double y1, double x2, double y2) {
 double smoothstep(double edge0, double edge1, double x) {
     const double t = std::clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
-}
-
-std::array<double, 3> rotateYThenZ(double x, double y, double z, double yawDeg, double tiltDeg) {
-    constexpr double kDegToRad = std::numbers::pi_v<double> / 180.0;
-    const double cy = std::cos(yawDeg * kDegToRad);
-    const double sy = std::sin(yawDeg * kDegToRad);
-    const double x1 = x * cy + z * sy;
-    const double y1 = y;
-    const double z1 = -x * sy + z * cy;
-
-    const double cz = std::cos(tiltDeg * kDegToRad);
-    const double sz = std::sin(tiltDeg * kDegToRad);
-    return {x1 * cz - y1 * sz, x1 * sz + y1 * cz, z1};
 }
 
 Mat4dColMajor makeRotationYThenZColMajor(double yawDeg, double tiltDeg) {
@@ -146,36 +142,78 @@ Mat4dColMajor makeRotationYThenZColMajor(double yawDeg, double tiltDeg) {
     return m;
 }
 
-ImageData buildMaskedNightlights(const ImageData& baseNight,
-                                 double yawDeg,
-                                 double tiltDeg,
-                                 const std::array<double, 3>& sunTravelDir) {
-    ImageData out = baseNight;
-    constexpr double kPi = std::numbers::pi_v<double>;
-    const double sx = -sunTravelDir[0];
-    const double sy = -sunTravelDir[1];
-    const double sz = -sunTravelDir[2];
-    const double sLen = std::sqrt(sx * sx + sy * sy + sz * sz);
-    const double lx = sx / sLen, ly = sy / sLen, lz = sz / sLen;
+// Precomputed spherical coordinates for fast per-frame night-light masking.
+struct NightMaskTables {
+    int w{};
+    int h{};
+    std::vector<double> sinLat;
+    std::vector<double> cosLat;
+    std::vector<double> sinLon;
+    std::vector<double> cosLon;
+};
 
+[[maybe_unused]] NightMaskTables makeNightMaskTables(int w, int h) {
+    NightMaskTables t{};
+    t.w = w;
+    t.h = h;
+    t.sinLat.resize(static_cast<std::size_t>(h));
+    t.cosLat.resize(static_cast<std::size_t>(h));
+    t.sinLon.resize(static_cast<std::size_t>(w));
+    t.cosLon.resize(static_cast<std::size_t>(w));
+    constexpr double kPi = std::numbers::pi_v<double>;
+    for (int iy = 0; iy < h; ++iy) {
+        const double lat = ((static_cast<double>(iy) + 0.5) / static_cast<double>(h)) * kPi;
+        t.sinLat[static_cast<std::size_t>(iy)] = std::sin(lat);
+        t.cosLat[static_cast<std::size_t>(iy)] = std::cos(lat);
+    }
+    for (int ix = 0; ix < w; ++ix) {
+        const double lon = (((static_cast<double>(ix) + 0.5) / static_cast<double>(w)) - 0.5) * 2.0 * kPi;
+        t.sinLon[static_cast<std::size_t>(ix)] = std::sin(lon);
+        t.cosLon[static_cast<std::size_t>(ix)] = std::cos(lon);
+    }
+    return t;
+}
+
+[[maybe_unused]] void buildMaskedNightlights(const ImageData& baseNight,
+                            const NightMaskTables& tables,
+                            double yawDeg,
+                            double tiltDeg,
+                            const std::array<double, 3>& sunTravelDir,
+                            ImageData& out) {
+    constexpr double kDegToRad = std::numbers::pi_v<double> / 180.0;
+    const double cy = std::cos(yawDeg * kDegToRad);
+    const double sy = std::sin(yawDeg * kDegToRad);
+    const double cz = std::cos(tiltDeg * kDegToRad);
+    const double sz = std::sin(tiltDeg * kDegToRad);
+    const double sx = -sunTravelDir[0];
+    const double syv = -sunTravelDir[1];
+    const double szv = -sunTravelDir[2];
+    const double sLen = std::sqrt(sx * sx + syv * syv + szv * szv);
+    const double lx = sx / sLen, ly = syv / sLen, lz = szv / sLen;
+
+    out = baseNight;
     for (int iy = 0; iy < out.h; ++iy) {
-        const double v = (static_cast<double>(iy) + 0.5) / static_cast<double>(out.h);
-        const double lat = v * kPi;
-        const double sinLat = std::sin(lat);
-        const double cosLat = std::cos(lat);
+        const double sinLat = tables.sinLat[static_cast<std::size_t>(iy)];
+        const double cosLat = tables.cosLat[static_cast<std::size_t>(iy)];
         for (int ix = 0; ix < out.w; ++ix) {
-            const double u = (static_cast<double>(ix) + 0.5) / static_cast<double>(out.w);
-            const double lon = (u - 0.5) * 2.0 * kPi;
-            const auto nw = rotateYThenZ(sinLat * std::sin(lon), cosLat, sinLat * std::cos(lon), yawDeg, tiltDeg);
-            const double ndotl = nw[0] * lx + nw[1] * ly + nw[2] * lz;
+            const double sinLon = tables.sinLon[static_cast<std::size_t>(ix)];
+            const double cosLon = tables.cosLon[static_cast<std::size_t>(ix)];
+            const double nx = sinLat * sinLon;
+            const double ny = cosLat;
+            const double nz = sinLat * cosLon;
+            // World normal: Rz(tilt) * Ry(yaw) * n
+            const double x1 = nx * cy + nz * sy;
+            const double z1 = -nx * sy + nz * cy;
+            const double xw = x1 * cz - ny * sz;
+            const double yw = x1 * sz + ny * cz;
+            const double ndotl = xw * lx + yw * ly + z1 * lz;
             const double mask = 1.0 - smoothstep(-0.10, 0.06, ndotl);
             const std::size_t idx = (static_cast<std::size_t>(iy) * static_cast<std::size_t>(out.w) + static_cast<std::size_t>(ix)) * 4U;
-            out.rgba[idx + 0U] = static_cast<std::uint8_t>(out.rgba[idx + 0U] * mask);
-            out.rgba[idx + 1U] = static_cast<std::uint8_t>(out.rgba[idx + 1U] * mask);
-            out.rgba[idx + 2U] = static_cast<std::uint8_t>(out.rgba[idx + 2U] * mask);
+            out.rgba[idx + 0U] = static_cast<std::uint8_t>(baseNight.rgba[idx + 0U] * mask);
+            out.rgba[idx + 1U] = static_cast<std::uint8_t>(baseNight.rgba[idx + 1U] * mask);
+            out.rgba[idx + 2U] = static_cast<std::uint8_t>(baseNight.rgba[idx + 2U] * mask);
         }
     }
-    return out;
 }
 
 Mesh3d makeUvSphere(double radius,
@@ -206,7 +244,6 @@ Mesh3d makeUvSphere(double radius,
             const double nx = sinLat * std::sin(lon);
             const double ny = cosLat;
             const double nz = sinLat * std::cos(lon);
-
             positions.push_back(radius * nx);
             positions.push_back(radius * ny);
             positions.push_back(radius * nz);
@@ -274,33 +311,125 @@ Volume3d makeAtmosphereVolume(std::uint32_t dim, double innerR, double outerR) {
 int main(int argc, char** argv) {
     const std::string outVideoPath = (argc > 1)
         ? std::string(argv[1])
-        : std::string("/home/friendships666/StuCanvas-Reborn/vortex_earth_xian_la.mp4");
+        : std::string("/home/friendships666/StuCanvas-Reborn/vortex_earth_xian_la_dlss_2k.mp4");
+    const std::string dlssMode = (argc > 2) ? std::string(argv[2]) : std::string("rr");
+    const std::uint32_t requestedSpp = (argc > 3) ? static_cast<std::uint32_t>(std::stoul(argv[3])) : 0U;
+    const std::uint32_t requestedFrames = (argc > 4) ? static_cast<std::uint32_t>(std::stoul(argv[4])) : 96U;
 
-    constexpr std::uint32_t kWidth = 1920;
-    constexpr std::uint32_t kHeight = 1080;
+    constexpr std::uint32_t kWidth = 2560;
+    constexpr std::uint32_t kHeight = 1440;
     constexpr std::uint32_t kFps = 24;
-    constexpr std::uint32_t kTotalFrames = 96; // 4.0 seconds @ 24fps
 
-    // Geographic coordinates:
-    // Xi'an, China: 34.34 N, 108.94 E -> yaw = -108.94 deg
-    // Los Angeles, USA: 34.05 N, 118.24 W (241.76 E) -> yaw = -241.76 deg (crosses Pacific)
+    // Earth model matches vortex_earth_final2.png (tests/vortex_earth_preview.cpp defaults).
+    constexpr double kEarthTiltDeg = -18.0;
+    constexpr std::array<double, 3> kSunDir = {-0.70, -0.32, 0.64};
+
+    // Geographic targets: Xi'an, China -> Los Angeles, USA (earth yaw that centers each city).
     constexpr double kYawXian = -108.94;
-    constexpr double kYawLA   = -241.76;
-    constexpr double kEarthTiltDeg = -14.0;
-    constexpr std::array<double, 3> kSunDir = {-0.72, -0.32, 0.62};
+    constexpr double kYawLA = -241.76;
 
-    // Load & downsample textures to 2K once in host memory for fast multi-frame upload
-    const auto colorImg = downsampleHalf(loadImageRgba("/tmp/earth_color_4k.png"));
-    const auto roughImg = downsampleHalf(loadImageRgba("/tmp/earth_roughness_4k.png"));
-    const auto cloudImg = downsampleHalf(loadImageRgba("/tmp/earth_clouds_4k.png"));
-    const auto nightBaseImg = downsampleHalf(loadImageRgba("/tmp/earth_nightlights_4k.png"));
+    // Load the 4K Earth textures directly (matching the Cycles reference; the old
+    // nearest-2x2 decimation to 2K was one cause of the blurry surface).
+    // NOTE: /tmp/earth_roughness_4k.png is the land/ocean mask (1 = ocean), NOT a
+    // roughness map. It drives the same material logic as the Blender reference:
+    //   base color = colour * (1 - mask) (ocean black diffuse, land textured)
+    //   roughness  = mapRange(mask, 0..1 -> 1.0..0.1) = 1 - 0.9 * mask
+    //   clouds     : alpha = sRGB-linearised luminance
+    //   nightlights: raw (non-sRGB) texture * Blackbody(3500 K), no geographic mask
+    const ImageData colorSrc = loadImageRgba("/tmp/earth_color_4k.png");
+    const ImageData landOceanSrc = loadImageRgba("/tmp/earth_roughness_4k.png");
+    const ImageData cloudSrc = loadImageRgba("/tmp/earth_clouds_4k.png");
+    const ImageData nightImg = loadImageRgba("/tmp/earth_nightlights_4k.png");
+    ImageData colorImg = colorSrc;
+    ImageData roughImg = landOceanSrc;
+    ImageData cloudImg = cloudSrc;
+    {
+        const std::size_t nPix = static_cast<std::size_t>(colorSrc.w) * static_cast<std::size_t>(colorSrc.h);
+        for (std::size_t i = 0; i < nPix; ++i) {
+            const float mask = static_cast<float>(landOceanSrc.rgba[i * 4U]) / 255.0f;
+            for (std::size_t c = 0; c < 3U; ++c) {
+                const float lin = earthSrgbToLinear(static_cast<float>(colorSrc.rgba[i * 4U + c]) / 255.0f) * (1.0f - mask);
+                colorImg.rgba[i * 4U + c] = earthSrgbByteFromLinear(lin);
+                const std::uint8_t rb = earthByteFromLinear(1.0f - 0.9f * mask);
+                roughImg.rgba[i * 4U + c] = rb;
+                const float cloud_lin = earthSrgbToLinear(static_cast<float>(cloudSrc.rgba[i * 4U]) / 255.0f);
+                cloudImg.rgba[i * 4U + c] = earthByteFromLinear(cloud_lin);
+            }
+        }
+    }
 
-    // Build reusable high-resolution geometry once
+    // Build reusable high-resolution geometry once (Earth model from vortex_earth_final2.png).
     std::vector<float> earthUvs, earthNormals;
     std::vector<float> cloudUvs, cloudNormals;
-    const Mesh3d earthMesh = makeUvSphere(1.0, 384, 192, earthUvs, earthNormals);
-    const Mesh3d cloudMesh = makeUvSphere(1.010, 320, 160, cloudUvs, cloudNormals);
-    const Volume3d atmoVol = makeAtmosphereVolume(96, 1.000, 1.055);
+    const Mesh3d earthMesh = makeUvSphere(1.0, 1024, 512, earthUvs, earthNormals);
+    const Mesh3d cloudMesh = makeUvSphere(1.00314, 768, 384, cloudUvs, cloudNormals);
+    const Volume3d atmoVol = makeAtmosphereVolume(160, 1.000, 1.055);
+
+    SceneSettings3D sceneSettings{};
+    sceneSettings.environment = SceneEnvironment3D{
+        .kind = EnvironmentKind::ConstantColor,
+        .skyColor = {0.004f, 0.008f, 0.020f},
+        .iblIntensity = 0.15f,
+    };
+    sceneSettings.lights = {
+        SceneLight3D{
+            .id = 1U,
+            .kind = LightKind::Directional,
+            .direction = kSunDir,
+            .color = {1.0f, 0.97f, 0.92f},
+            .intensity = 14.0,
+        },
+    };
+
+    std::uint32_t spp = requestedSpp;
+    if (dlssMode == "raw") {
+        // Pure path tracer, no denoiser, no DLSS: raw N-spp reference for unified comparison.
+        if (spp == 0U) spp = 16U;
+        sceneSettings.denoiser.enabled = false;
+        sceneSettings.denoiser.backend = DenoiserBackend::None;
+    } else if (dlssMode == "off" || dlssMode == "off_ng" || dlssMode == "off_ag" || dlssMode == "off_nn") {
+        if (spp == 0U) spp = 16U;
+        sceneSettings.denoiser.enabled = true;
+        sceneSettings.denoiser.backend = DenoiserBackend::OptiX;
+        // Normal guide is lossless; the diffuse-albedo guide is kept experimental for
+        // this scene (opt-in via off_ag) because noisy volume/alpha guides hurt OptiX.
+        sceneSettings.denoiser.guides.useAlbedo = false;
+        sceneSettings.denoiser.guides.useNormal = true;
+        if (dlssMode == "off_ng") {
+            sceneSettings.denoiser.guides.useNormal = false;
+        } else if (dlssMode == "off_ag") {
+            sceneSettings.denoiser.guides.useAlbedo = true;
+            sceneSettings.denoiser.guides.useNormal = false;
+        }
+    } else if (dlssMode == "sr") {
+        if (spp == 0U) spp = 16U;
+        sceneSettings.denoiser.enabled = true;
+        sceneSettings.denoiser.backend = DenoiserBackend::OptiX;
+        sceneSettings.dlss.enabled = true;
+        sceneSettings.dlss.mode = DlssMode::SuperResolution;
+        sceneSettings.dlss.quality = DlssQuality::Performance;
+        sceneSettings.dlss.controls.modelPreset = DlssPreset::TransformerGen2;
+        sceneSettings.dlss.controls.autoExposure = false;
+        sceneSettings.dlss.controls.preExposure = 1.0f;
+        sceneSettings.dlss.controls.showDebugWatermark = false;
+    } else {
+        // Default: official NVIDIA DLSS 4.5 Ray Reconstruction (denoise + upscale).
+        if (spp == 0U) spp = 8U;
+        sceneSettings.denoiser.enabled = false;
+        sceneSettings.denoiser.backend = DenoiserBackend::None;
+        sceneSettings.dlss.enabled = true;
+        sceneSettings.dlss.mode = DlssMode::RayReconstruction;
+        sceneSettings.dlss.quality = DlssQuality::Performance;
+        sceneSettings.dlss.controls.modelPreset = DlssPreset::TransformerGen2;
+        sceneSettings.dlss.controls.autoExposure = false;
+        sceneSettings.dlss.controls.preExposure = 1.0f;
+        sceneSettings.dlss.controls.showDebugWatermark = false;
+    }
+
+    const std::uint32_t totalFrames = std::max(1U, requestedFrames);
+    std::cout << "Earth Xi'an -> Los Angeles video: " << totalFrames << " frames @ " << kFps
+              << "fps, " << kWidth << 'x' << kHeight << ", DLSS=" << dlssMode
+              << ", spp=" << spp << "\n" << std::flush;
 
     GraphicsHub hub;
     const VideoEncoder encoder = hub.createVideoEncoder(VideoEncodeConfig{
@@ -308,13 +437,21 @@ int main(int argc, char** argv) {
         .width = kWidth,
         .height = kHeight,
         .fps = kFps,
-        .bitrate = 18000000,
+        .bitrate = 26000000,
         .gopSize = 30,
         .codec = VideoCodecKind::H264,
     });
 
-    for (std::uint32_t f = 0; f < kTotalFrames; ++f) {
-        const double u = static_cast<double>(f) / static_cast<double>(kTotalFrames - 1U);
+    std::string stillPrefix = outVideoPath;
+    if (stillPrefix.size() > 4U && stillPrefix.substr(stillPrefix.size() - 4U) == ".mp4") {
+        stillPrefix.resize(stillPrefix.size() - 4U);
+    }
+
+    const auto startClock = std::chrono::steady_clock::now();
+    for (std::uint32_t f = 0; f < totalFrames; ++f) {
+        const double u = (totalFrames > 1U)
+            ? static_cast<double>(f) / static_cast<double>(totalFrames - 1U)
+            : 0.0;
         // Bezier S-curve easing for Earth rotation (slow start over Xi'an -> fast cruise -> gentle settle at LA)
         const double easeRot = cubicBezierEase(u, 0.42, 0.0, 0.18, 1.0);
         // Symmetric Bezier bell curve for camera pull-back arc over the Pacific
@@ -323,48 +460,39 @@ int main(int argc, char** argv) {
         const double yawDeg = kYawXian + (kYawLA - kYawXian) * easeRot;
         const double cloudYawDeg = yawDeg + 6.0 * easeRot;
 
-        // Per-frame ArtStore so city lights dynamically follow rotation & mask to night hemisphere
+        const auto frameStart = std::chrono::steady_clock::now();
         ArtStore art;
         const auto colorTexId = uploadTextureRgba8(art, colorImg, true, false);
         const auto roughTexId = uploadTextureRgba8(art, roughImg, false, false);
         const auto cloudTexId = uploadTextureRgba8(art, cloudImg, false, true);
-        const auto nightMasked = buildMaskedNightlights(nightBaseImg, yawDeg, kEarthTiltDeg, kSunDir);
-        const auto nightTexId = uploadTextureRgba8(art, nightMasked, true, false);
+        const auto nightTexId = uploadTextureRgba8(art, nightImg, false, false);
 
         const auto earthMat = art.addOpenPbrMaterial(makeOpenPbrMaterial({
-            .baseColor = {1.0f, 1.06f, 0.94f, 1.0f},
+            .baseColor = {1.0f, 1.0f, 1.0f, 1.0f},
             .metallic = 0.0f,
             .roughness = 1.0f,
-            .ior = 1.36f,
-            .emissive = {1.0f, 0.72f, 0.36f},
-            .emissiveIntensity = 3.2f,
+            .ior = 1.45f,
+            // Blackbody(3500 K) linear RGB; raw nightlights texture drives strength.
+            .emissive = {1.564f, 0.892f, 0.406f},
+            .emissiveIntensity = 1.0f,
             .baseColorMapId = colorTexId,
             .roughnessMapId = roughTexId,
             .emissiveMapId = nightTexId,
         }));
         const auto cloudMat = art.addOpenPbrMaterial(makeOpenPbrMaterial({
-            .baseColor = {1.0f, 1.0f, 1.0f, 1.0f},
+            .baseColor = {0.8f, 0.8f, 0.8f, 1.0f},
             .metallic = 0.0f,
-            .roughness = 0.90f,
+            .roughness = 1.0f,
             .alphaBlend = true,
             .baseColorMapId = cloudTexId,
         }));
-        const auto atmoMat = art.addVolumeMaterial(makeSmokeVolume({
-            .densityScale = 10.0f,
-            .scatteringColor = {0.16f, 0.56f, 1.0f, 1.0f},
-            .anisotropy = 0.45f,
-        }));
-
-        art.setEnvironment(EnvironmentNode{
-            .kind = EnvironmentKind::ConstantColor,
-            .skyColor = {0.0005f, 0.001f, 0.002f},
-            .iblIntensity = 0.01f,
-        });
-        art.addLight(LightNode{
-            .kind = LightKind::Directional,
-            .direction = kSunDir,
-            .color = {1.0f, 0.97f, 0.92f},
-            .intensity = 9.0,
+        const auto atmoMat = art.addVolumeMaterial(VolumeMaterialNode{
+            .kind = VolumeKind::Heterogeneous,
+            .scatteringColor = {0.0975f, 0.2507f, 0.8008f, 1.0f},
+            .absorptionColor = {0.0f, 0.0f, 0.0f},
+            .densityScale = 2.0f,
+            .anisotropy = 0.0f,
+            .phaseRayleighWeight = 1.0f,
         });
 
         // Camera animation: close-up over Xi'an -> pull-back over Pacific -> zoom-in to Los Angeles
@@ -390,14 +518,12 @@ int main(int argc, char** argv) {
                 {
                     .geometry = cloudMesh,
                     .modelMatrixColMajor = makeRotationYThenZColMajor(cloudYawDeg, kEarthTiltDeg),
-                    .castShadows = false,
                     .overrideMaterialId = cloudMat,
                     .customUvs = cloudUvs,
                     .customNormals = cloudNormals,
                 },
                 {
                     .geometry = atmoVol,
-                    .castShadows = false,
                     .overrideMaterialId = atmoMat,
                 },
             },
@@ -406,20 +532,30 @@ int main(int argc, char** argv) {
                 .target = {0.0, tgtY, tgtZ},
                 .up = {0.0, 1.0, 0.0},
                 .fovDegrees = fovDeg,
+                .exposureEv = 1.05,
             },
-            .rayTraceSamples = 16,
-            .rayTraceMaxBounces = 6,
-            .rayTraceDenoise = true,
-            .vortexConfig = VortexRenderConfig{.exposureEv = 0.25f},
+            .rayTraceSamples = spp,
+            .rayTraceMaxBounces = 8,
+            .sceneSettings = sceneSettings,
         });
-
         hub.cmdEncodeVideoFrame(encoder, img, static_cast<std::int64_t>(f));
+        if (f == 0U || f == totalFrames / 2U || f + 1U == totalFrames) {
+            const std::string suffix = (f == 0U) ? "_start" : ((f + 1U == totalFrames) ? "_end" : "_mid");
+            hub.exportPng(img, stillPrefix + suffix + ".png");
+        }
         hub.submitAndReclaim();
-        if (f % 15U == 0U || f + 1U == kTotalFrames) {
-            std::cout << "Frame " << (f + 1U) << "/" << kTotalFrames << " (yaw=" << yawDeg << ")\n" << std::flush;
+        const auto frameEnd = std::chrono::steady_clock::now();
+        const double frameMs = std::chrono::duration<double, std::milli>(frameEnd - frameStart).count();
+        if (f % 8U == 0U || f + 1U == totalFrames) {
+            const double elapsedSec = std::chrono::duration<double>(frameEnd - startClock).count();
+            std::cout << "Frame " << (f + 1U) << "/" << totalFrames
+                      << " (yaw=" << yawDeg << ", " << frameMs << " ms, elapsed " << elapsedSec << " s)\n" << std::flush;
         }
     }
 
-    std::cout << "Rendered Earth Xi'an->LA video to: " << outVideoPath << '\n';
+    const double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - startClock).count();
+    std::cout << "Rendered Earth Xi'an->LA DLSS video to: " << outVideoPath
+              << " (total " << totalSec << " s, avg " << (totalSec * 1000.0 / static_cast<double>(totalFrames))
+              << " ms/frame)\n";
     return 0;
 }

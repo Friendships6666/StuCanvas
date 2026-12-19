@@ -1,12 +1,3 @@
-import stucanvas;
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wconversion"
-#pragma clang diagnostic ignored "-Wshadow"
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#include <openvdb/openvdb.h>
-#pragma clang diagnostic pop
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -14,6 +5,31 @@ import stucanvas;
 #include <iostream>
 #include <string>
 #include <vector>
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wconversion"
+#pragma clang diagnostic ignored "-Wshadow"
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wsign-conversion"
+#pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#endif
+#include <openvdb/openvdb.h>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+import stucanvas;
 
 using namespace stucanvas::art;
 using namespace stucanvas::geometry;
@@ -75,8 +91,8 @@ int main(int argc, char** argv) {
     const std::uint32_t maxBounces = (argc > 6) ? static_cast<std::uint32_t>(std::stoul(argv[6])) : 6U;
     const std::uint32_t volumeBounces = (argc > 7) ? static_cast<std::uint32_t>(std::stoul(argv[7])) : 2U;
     const bool skipVolume = (argc > 8) && (std::string(argv[8]) == "novol");
-    const bool disableDenoise = (argc > 8) && (std::string(argv[8]) == "nodenoise") ||
-                                (argc > 9) && (std::string(argv[9]) == "nodenoise");
+    const bool disableDenoise = ((argc > 8) && (std::string(argv[8]) == "nodenoise")) ||
+                                ((argc > 9) && (std::string(argv[9]) == "nodenoise"));
 
     // 1. Build deterministic billowing 128^3 heterogeneous smoke/cloud plume
     constexpr std::uint32_t kDim = 128;
@@ -133,18 +149,24 @@ int main(int argc, char** argv) {
         .anisotropy = 0.35f,
     }));
 
-    art.setEnvironment(EnvironmentNode{
+    // Global SceneSettings: environment, lights and integrator (Graphics draw configuration).
+    SceneSettings3D sceneSettings{};
+    sceneSettings.environment = SceneEnvironment3D{
         .kind = EnvironmentKind::ConstantColor,
         .skyColor = {0.03f, 0.04f, 0.06f},
         .iblIntensity = 0.25f,
-    });
-    art.addLight(LightNode{
-        .kind = LightKind::Point,
-        .position = {3.2, 4.2, 2.8},
-        .color = {1.0f, 0.95f, 0.88f},
-        .intensity = 180.0,
-        .radius = 0.35f,
-    });
+    };
+    sceneSettings.lights = {
+        SceneLight3D{
+            .id = 1U,
+            .kind = LightKind::Point,
+            .position = {3.2, 4.2, 2.8},
+            .color = {1.0f, 0.95f, 0.88f},
+            .intensity = 180.0,
+            .radius = 0.35f,
+        },
+    };
+    sceneSettings.integrator.bounces.volumeBounces = volumeBounces;
 
     const Mesh3d floorMesh = Mesh3d::box({12.0, 0.2, 12.0}, true)
         .translate({0.0, -1.35, 0.0})
@@ -160,20 +182,25 @@ int main(int argc, char** argv) {
         std::move(density))
         .withMaterial(smokeMat);
 
+    std::vector<DrawItem> sceneItems;
+    sceneItems.push_back(DrawItem{.geometry = floorMesh});
+    sceneItems.push_back(DrawItem{.geometry = orbMesh});
+    if (!skipVolume) {
+        sceneItems.push_back(DrawItem{.geometry = smokeVol});
+    }
+
     GraphicsHub hub;
     // Warmup (initializes OptiX pipeline + Denoiser + NanoVDB cache)
     const GpuImageHandle warm = hub.cmdDraw(DrawRequest{
         .width = width,
         .height = height,
         .art = &art,
-        .items = skipVolume
-            ? std::vector<DrawItem>{{.geometry = floorMesh}, {.geometry = orbMesh}}
-            : std::vector<DrawItem>{{.geometry = floorMesh}, {.geometry = orbMesh}, {.geometry = smokeVol}},
+        .items = sceneItems,
         .camera = {.eye = {0.0, 0.85, 3.85}, .target = {0.0, -0.25, 0.0}, .up = {0.0, 1.0, 0.0}, .fovDegrees = 40.0},
         .rayTraceSamples = 1,
         .rayTraceMaxBounces = maxBounces,
         .rayTraceDenoise = !disableDenoise,
-        .vortexConfig = VortexRenderConfig{.exposureEv = 0.0f, .volumeBounces = volumeBounces},
+        .sceneSettings = sceneSettings,
     });
     hub.submitAndReclaim();
     // Force completion so pipeline/JIT/resource initialization is excluded from timing.
@@ -186,13 +213,7 @@ int main(int argc, char** argv) {
         .width = width,
         .height = height,
         .art = &art,
-        .items = skipVolume
-            ? std::vector<DrawItem>{{.geometry = floorMesh}, {.geometry = orbMesh}}
-            : std::vector<DrawItem>{
-                {.geometry = floorMesh},
-                {.geometry = orbMesh},
-                {.geometry = smokeVol},
-            },
+        .items = sceneItems,
         .camera = {
             .eye = {0.0, 0.85, 3.85},
             .target = {0.0, -0.25, 0.0},
@@ -202,7 +223,7 @@ int main(int argc, char** argv) {
         .rayTraceSamples = spp,
         .rayTraceMaxBounces = maxBounces,
         .rayTraceDenoise = !disableDenoise,
-        .vortexConfig = VortexRenderConfig{.exposureEv = 0.0f, .volumeBounces = volumeBounces},
+        .sceneSettings = sceneSettings,
     });
     const auto t_queued = std::chrono::steady_clock::now();
     const auto rgba = hub.readbackRgba(img);

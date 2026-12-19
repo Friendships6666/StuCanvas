@@ -14,6 +14,13 @@
 #include <vector>
 #include <stuplot/utils/interval.hpp>
 
+#if defined(__GNUC__) && !defined(__clang__)
+// GCC 16 false positive: -Wmaybe-uninitialized fires inside inlined std::vector
+// cleanup paths of module-imported SvgXDocument/SvgXNode defaults
+// (SvgXConvolveMatrix::kernel has a default member initializer).
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+
 import stucanvas;
 
 using namespace stucanvas::backend;
@@ -1144,28 +1151,28 @@ float4 shadeCustom(CustomFragIn input) {
         assert(delayedMix[6U * 2U] > 0.0f);
 
         const auto renderSchedule = [&](int fps) {
-            SoundHub timeline({.outputSampleRate = kRate, .outputChannels = 1,
-                               .enableSdlPlayback = false});
+            SoundHub scheduleHub({.outputSampleRate = kRate, .outputChannels = 1,
+                                  .enableSdlPlayback = false});
             const std::array<float, 8> pulse{0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f};
-            const auto clip = timeline.cmdCreateSoundFromPcm({
+            const auto clip = scheduleHub.cmdCreateSoundFromPcm({
                 .interleavedSamples = pulse, .sampleRate = kRate, .channels = 1,
             });
             // Calls need not be ordered by timestamp, and the same clip can overlap itself.
-            timeline.playSound(clip, {.atTimeSec = 0.9});
-            timeline.playSound(clip, {.atTimeSec = 0.25});
-            timeline.playSound(clip, {.atTimeSec = 0.25});
+            scheduleHub.playSound(clip, {.atTimeSec = 0.9});
+            scheduleHub.playSound(clip, {.atTimeSec = 0.25});
+            scheduleHub.playSound(clip, {.atTimeSec = 0.25});
             std::vector<float> pcm;
             for (int i = 0; i < fps; ++i) {
-                const auto block = timeline.renderStep(1.0 / fps);
+                const auto block = scheduleHub.renderStep(1.0 / fps);
                 pcm.insert(pcm.end(), block.begin(), block.end());
             }
             assert(pcm.size() == kRate);
             assert(pcm[11999] == 0.0f && std::abs(pcm[12000] - 0.5f) < 1e-6f);
             assert(std::abs(pcm[43200] - 0.25f) < 1e-6f);
-            assert(timeline.activeVoiceCount() == 0U);
+            assert(scheduleHub.activeVoiceCount() == 0U);
             bool rejectedPastStart = false;
             try {
-                timeline.playSound(clip, {.atTimeSec = 0.25});
+                scheduleHub.playSound(clip, {.atTimeSec = 0.25});
             } catch (const std::invalid_argument&) {
                 rejectedPastStart = true;
             }

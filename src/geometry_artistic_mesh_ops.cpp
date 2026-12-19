@@ -1429,7 +1429,7 @@ int sc_art_solidify_mesh3(
 
     std::vector<double> pos(vertex_count * 6, 0.0);
     for (std::uint64_t i = 0; i < vertex_count; ++i) {
-        for (int c = 0; c < 3; ++c) {
+        for (std::uint64_t c = 0; c < 3U; ++c) {
             const double p = positions_xyz[i * 3 + c];
             const double n = nrm[i * 3 + c];
             pos[i * 3 + c] = p + n * offA;
@@ -1562,7 +1562,7 @@ int sc_art_split_edges_mesh3(
     pos.reserve(triangle_count * 9);
     idx.reserve(triangle_count * 3);
     for (std::uint64_t t = 0; t < triangle_count; ++t) {
-        for (int k = 0; k < 3; ++k) {
+        for (std::uint64_t k = 0; k < 3U; ++k) {
             const std::uint32_t vi = triangle_indices[t * 3 + k];
             pos.push_back(positions_xyz[vi * 3 + 0]);
             pos.push_back(positions_xyz[vi * 3 + 1]);
@@ -1657,8 +1657,8 @@ int sc_art_warp_twist_radial_mesh3(
     if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) ||
         axis > 2 || !(radius_meters > 0.0) || !std::isfinite(angle_radians)) return 1;
     std::vector<double> pos(positions_xyz, positions_xyz + vertex_count * 3);
-    const std::uint8_t u = (axis + 1) % 3;
-    const std::uint8_t v = (axis + 2) % 3;
+    const std::uint8_t u = static_cast<std::uint8_t>((axis + 1U) % 3U);
+    const std::uint8_t v = static_cast<std::uint8_t>((axis + 2U) % 3U);
     const double center[3]{cx, cy, cz};
     for (std::uint64_t i = 0; i < vertex_count; ++i) {
         const double du = pos[i * 3 + u] - center[u];

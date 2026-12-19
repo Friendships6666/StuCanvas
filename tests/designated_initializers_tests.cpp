@@ -18,12 +18,17 @@ constexpr bool namedOnly = (NamedOnly<Ts> && ...);
 
 static_assert(namedOnly<
     PointStyle, CurveStyle, PlaneStyle, TextureAsset, OpenPbrMaterialNode,
-    AnimeMaterialNode, VolumeMaterialNode, LightNode, EnvironmentNode,
+    AnimeMaterialNode, VolumeMaterialNode,
     OpenPbrPrincipledDesc, GlassMaterialDesc, IridescentMaterialDesc, SubsurfaceWaxDesc,
     SmokeVolumeDesc, FireVolumeDesc,
     SoundFromMemoryDesc, SoundFromPcmDesc, SoundPlayOptions, SoundHubConfig,
     stucanvas::geometry::SvgXWarpConfig,
     stucanvas::graphics::DrawRequest,
+    stucanvas::graphics::Camera3DConfig, stucanvas::graphics::SceneLight3D,
+    stucanvas::graphics::SceneEnvironment3D, stucanvas::graphics::SceneIntegrator3D,
+    stucanvas::graphics::SceneDenoiser3D, stucanvas::graphics::SceneDlss3D,
+    stucanvas::graphics::SceneAiGen3D, stucanvas::graphics::SceneSettings3D,
+    stucanvas::graphics::ArtScene3DConfig,
     stucanvas::physics::RigidBody3DDesc, stucanvas::backend::Clip,
     stucanvas::svgx::SvgXFromTypstDesc, stucanvas::svgx::SvgXFromTypstStringDesc,
     stucanvas::svgx::SvgXFromTypstFileDesc>);
@@ -76,4 +81,20 @@ static_assert(!LegacyMemory<SoundHub> && !SoundInitByCopyingGuard<SoundPlayOptio
 
 } // namespace
 
-int main() {}
+int main() {
+    using namespace stucanvas::graphics;
+    SceneSettings3D studio{};
+    applyThreePointStudioLighting(studio);
+    if (studio.lights.size() != 3U) return 1;
+    if (studio.environment.kind != EnvironmentKind::Procedural) return 2;
+    if (studio.lights[0].kind != LightKind::Directional) return 3;
+    if (studio.lights[1].kind != LightKind::Point) return 4;
+    if (studio.lights[2].kind != LightKind::Spot) return 5;
+
+    SceneSettings3D outdoor{};
+    applyOutdoorSunLighting(outdoor);
+    if (outdoor.lights.size() != 1U) return 6;
+    if (outdoor.environment.kind != EnvironmentKind::PhysicalSky) return 7;
+    if (outdoor.lights[0].kind != LightKind::Directional) return 8;
+    return 0;
+}

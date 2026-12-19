@@ -1,16 +1,5 @@
 module;
 
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
-#include <libavformat/avio.h>
-#include <libavutil/channel_layout.h>
-#include <libavutil/error.h>
-#include <libavutil/mem.h>
-#include <libavutil/opt.h>
-#include <libswresample/swresample.h>
-}
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -26,6 +15,8 @@ extern "C" {
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "ffmpeg_c_headers.h"
 
 module stucanvas.sound;
 

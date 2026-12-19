@@ -434,6 +434,9 @@ if(STUCANVAS_BUILD_TESTS)
     add_executable(stucanvas_vortex_volume_benchmark tests/vortex_volume_benchmark.cpp)
     target_link_libraries(stucanvas_vortex_volume_benchmark PRIVATE stucanvas_backend)
 
+    add_executable(stucanvas_vortex_dlss_benchmark tests/vortex_dlss_benchmark.cpp)
+    target_link_libraries(stucanvas_vortex_dlss_benchmark PRIVATE stucanvas_backend)
+
     add_executable(stucanvas_vortex_gltf_render third_party/vortex/tests/gltf_render_cli.cpp)
     target_include_directories(stucanvas_vortex_gltf_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
     target_link_libraries(stucanvas_vortex_gltf_render PRIVATE vortex::vortex)

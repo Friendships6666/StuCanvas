@@ -37,16 +37,11 @@ module;
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wconversion"
-#pragma clang diagnostic ignored "-Wshadow"
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#include <nanovdb/tools/GridBuilder.h>
-#include <nanovdb/tools/CreateNanoGrid.h>
-#pragma clang diagnostic pop
+#include "nanovdb_tools_impl.h"
 
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
+#include <map>
 #include <imgui_impl_vulkan.h>
 
 #include "include/core/SkAlphaType.h"
@@ -4826,12 +4821,10 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
     pbrCfg.backend = Scene3DBackend::Vortex;
     pbrCfg.camera = request.camera;
     pbrCfg.clearColor = request.clearColor;
+    pbrCfg.sceneSettings = request.sceneSettings;
     pbrCfg.rayTraceSamples = request.rayTraceSamples;
     pbrCfg.rayTraceMaxBounces = request.rayTraceMaxBounces;
     pbrCfg.rayTraceDenoise = request.rayTraceDenoise;
-    if (request.vortexConfig) {
-        pbrCfg.vortexConfig = *request.vortexConfig;
-    }
     pbrCfg.items = std::move(pbrItems);
     return renderGeometryScene3D(request.width, request.height, request.art, pbrCfg);
 }
@@ -4903,48 +4896,220 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
         throw std::runtime_error("GraphicsHub::drawScene3D(Vortex): invalid dimensions");
     }
 
+    const SceneSettings3D& sceneSettings = config.sceneSettings;
+    // Resolve convenience overrides onto the global scene settings.
+    SceneIntegrator3D srcIntegrator = sceneSettings.integrator;
+    if (config.rayTraceSamples > 0U) {
+        srcIntegrator.samplesPerPixel = config.rayTraceSamples;
+    }
+    if (config.rayTraceMaxBounces > 0U) {
+        srcIntegrator.bounces.maxBounces = config.rayTraceMaxBounces;
+    }
+    SceneDenoiser3D srcDenoiser = sceneSettings.denoiser;
+    if (config.rayTraceDenoise.has_value()) {
+        srcDenoiser.enabled = *config.rayTraceDenoise;
+    }
+    if (srcDenoiser.enabled && srcDenoiser.backend == DenoiserBackend::None) {
+        srcDenoiser.backend = DenoiserBackend::OptiX;
+    }
+    if (!srcDenoiser.enabled) {
+        srcDenoiser.backend = DenoiserBackend::None;
+    }
+
     auto scene = std::make_shared<vortex::SceneData>();
     scene->render_settings.width = width;
     scene->render_settings.height = height;
-    scene->render_settings.spp = std::max(1U, config.rayTraceSamples);
-    scene->render_settings.max_bounces = std::max(1U, config.rayTraceMaxBounces);
+    scene->render_settings.spp = std::max(1U, srcIntegrator.samplesPerPixel);
+    scene->render_settings.max_bounces = std::max(1U, srcIntegrator.bounces.maxBounces);
 
-    // Camera
+    // Camera (aligned with Vortex SceneCamera)
     auto& cam = scene->scene_settings.camera;
-    cam.projection = (config.camera.projection == CameraProjection::Orthographic)
-        ? vortex::CameraProjection::Orthographic
-        : vortex::CameraProjection::Perspective;
+    switch (config.camera.projection) {
+        case CameraProjection::Orthographic: cam.projection = vortex::CameraProjection::Orthographic; break;
+        case CameraProjection::Equirectangular: cam.projection = vortex::CameraProjection::Equirectangular; break;
+        case CameraProjection::Fisheye: cam.projection = vortex::CameraProjection::Fisheye; break;
+        case CameraProjection::Perspective:
+        default: cam.projection = vortex::CameraProjection::Perspective; break;
+    }
     cam.position = {static_cast<float>(config.camera.eye.x), static_cast<float>(config.camera.eye.y), static_cast<float>(config.camera.eye.z)};
     cam.target = {static_cast<float>(config.camera.target.x), static_cast<float>(config.camera.target.y), static_cast<float>(config.camera.target.z)};
     cam.up = {static_cast<float>(config.camera.up.x), static_cast<float>(config.camera.up.y), static_cast<float>(config.camera.up.z)};
     cam.vertical_fov = static_cast<float>(config.camera.fovDegrees);
+    cam.orthographic_height = std::max(1.0e-4f, static_cast<float>(config.camera.orthographicHeight));
     cam.near_clip = std::max(1e-4f, static_cast<float>(config.camera.nearPlane));
     cam.far_clip = std::max(cam.near_clip + 1.0f, static_cast<float>(config.camera.farPlane));
-    cam.exposure_ev = config.vortexConfig.exposureEv;
-    cam.depth_of_field.enabled = config.vortexConfig.dofEnabled;
-    cam.depth_of_field.focus_distance = config.vortexConfig.dofFocusDistance;
-    cam.depth_of_field.f_stop = config.vortexConfig.dofFStop;
+    cam.exposure_ev = static_cast<float>(config.camera.exposureEv);
+    cam.depth_of_field.enabled = config.camera.depthOfField.enabled;
+    cam.depth_of_field.focus_distance = std::max(0.0f, static_cast<float>(config.camera.depthOfField.focusDistanceMeters));
+    cam.depth_of_field.f_stop = std::max(0.0f, static_cast<float>(config.camera.depthOfField.fStop));
+    cam.depth_of_field.aperture_blades = config.camera.depthOfField.apertureBlades;
+    cam.depth_of_field.blade_rotation = static_cast<float>(config.camera.depthOfField.bladeRotationRad);
+    cam.lens.focal_length_mm = std::max(1.0e-3f, static_cast<float>(config.camera.lens.focalLengthMm));
+    cam.lens.sensor_width_mm = std::max(1.0e-3f, static_cast<float>(config.camera.lens.sensorWidthMm));
+    cam.lens.use_physical_fov = config.camera.lens.usePhysicalFov;
+    cam.lens.radial_k1 = static_cast<float>(config.camera.lens.radialK1);
+    cam.lens.radial_k2 = static_cast<float>(config.camera.lens.radialK2);
+    cam.lens.anamorphic_squeeze = static_cast<float>(config.camera.lens.anamorphicSqueeze);
+    cam.lens.vignetting = static_cast<float>(config.camera.lens.vignetting);
+    cam.motion.enabled = config.camera.motion.enabled;
+    cam.motion.end_position = {static_cast<float>(config.camera.motion.endEye.x), static_cast<float>(config.camera.motion.endEye.y), static_cast<float>(config.camera.motion.endEye.z)};
+    cam.motion.end_target = {static_cast<float>(config.camera.motion.endTarget.x), static_cast<float>(config.camera.motion.endTarget.y), static_cast<float>(config.camera.motion.endTarget.z)};
+    cam.motion.end_up = {static_cast<float>(config.camera.motion.endUp.x), static_cast<float>(config.camera.motion.endUp.y), static_cast<float>(config.camera.motion.endUp.z)};
+    cam.motion.rolling_shutter = static_cast<float>(config.camera.motion.rollingShutter);
 
-    // Integrator & Denoiser
-    scene->scene_settings.integrator.bounces.max_bounces = std::max(1U, config.rayTraceMaxBounces);
-    scene->scene_settings.integrator.bounces.volume_bounces = config.vortexConfig.volumeBounces;
-    scene->scene_settings.integrator.volume.max_steps = std::max(32U, config.vortexConfig.volumeMaxSteps);
-    scene->scene_settings.integrator.volume.homogeneous_shortcut = config.vortexConfig.volumeHomogeneousShortcut;
-    scene->scene_settings.denoiser.enabled = config.rayTraceDenoise;
-    scene->scene_settings.denoiser.backend = config.rayTraceDenoise
-        ? vortex::DenoiserBackend::OptiX
-        : vortex::DenoiserBackend::None;
+    // Integrator (aligned with Vortex SceneIntegrator)
+    auto& dstInt = scene->scene_settings.integrator;
+    dstInt.kind = static_cast<vortex::IntegratorKind>(srcIntegrator.kind);
+    dstInt.samples_per_pixel = std::max(1U, srcIntegrator.samplesPerPixel);
+    dstInt.random_seed = srcIntegrator.randomSeed;
+    dstInt.animate_seed = srcIntegrator.animateSeed;
+    dstInt.bounces.max_bounces = std::max(1U, srcIntegrator.bounces.maxBounces);
+    dstInt.bounces.diffuse_bounces = srcIntegrator.bounces.diffuseBounces;
+    dstInt.bounces.glossy_bounces = srcIntegrator.bounces.glossyBounces;
+    dstInt.bounces.transmission_bounces = srcIntegrator.bounces.transmissionBounces;
+    dstInt.bounces.volume_bounces = srcIntegrator.bounces.volumeBounces;
+    dstInt.bounces.transparent_max_bounces = srcIntegrator.bounces.transparentMaxBounces;
+    dstInt.sampling.sampler = static_cast<vortex::SamplerKind>(srcIntegrator.sampling.sampler);
+    dstInt.sampling.adaptive_sampling = srcIntegrator.sampling.adaptiveSampling;
+    dstInt.sampling.adaptive_threshold = srcIntegrator.sampling.adaptiveThreshold;
+    dstInt.sampling.adaptive_min_samples = srcIntegrator.sampling.adaptiveMinSamples;
+    dstInt.sampling.rr_start_bounce = srcIntegrator.sampling.rrStartBounce;
+    dstInt.sampling.rr_min_survival = srcIntegrator.sampling.rrMinSurvival;
+    dstInt.clamping.clamp_direct = srcIntegrator.clamping.clampDirect;
+    dstInt.clamping.clamp_indirect = srcIntegrator.clamping.clampIndirect;
+    dstInt.clamping.enable_reflective_caustics = srcIntegrator.clamping.enableReflectiveCaustics;
+    dstInt.clamping.enable_refractive_caustics = srcIntegrator.clamping.enableRefractiveCaustics;
+    dstInt.clamping.sample_jitter = srcIntegrator.clamping.sampleJitter;
+    dstInt.volume.step_rate = srcIntegrator.volume.stepRate;
+    dstInt.volume.max_steps = std::max(32U, srcIntegrator.volume.maxSteps);
+    dstInt.volume.homogeneous_shortcut = srcIntegrator.volume.homogeneousShortcut;
+    dstInt.volume.null_scattering_bias = srcIntegrator.volume.nullScatteringBias;
+    dstInt.acceleration.enable_ser = srcIntegrator.acceleration.enableSer;
+    dstInt.acceleration.enable_light_tree = srcIntegrator.acceleration.enableLightTree;
+    dstInt.acceleration.enable_restir_di = srcIntegrator.acceleration.enableRestirDi;
+    dstInt.acceleration.enable_restir_gi = srcIntegrator.acceleration.enableRestirGi;
+    dstInt.acceleration.enable_path_guiding = srcIntegrator.acceleration.enablePathGuiding;
+    dstInt.acceleration.enable_nrc = srcIntegrator.acceleration.enableNrc;
+    dstInt.acceleration.enable_mega_geometry = srcIntegrator.acceleration.enableMegaGeometry;
+
+    // Denoiser (aligned with Vortex SceneDenoiser)
+    auto& dstDen = scene->scene_settings.denoiser;
+    dstDen.enabled = srcDenoiser.enabled;
+    dstDen.backend = static_cast<vortex::DenoiserBackend>(srcDenoiser.backend);
+    dstDen.blend_factor = srcDenoiser.blendFactor;
+    dstDen.start_sample = srcDenoiser.startSample;
+    dstDen.keep_noisy_pass = srcDenoiser.keepNoisyPass;
+    dstDen.guides.use_albedo = srcDenoiser.guides.useAlbedo;
+    dstDen.guides.use_normal = srcDenoiser.guides.useNormal;
+    dstDen.guides.use_specular_albedo = srcDenoiser.guides.useSpecularAlbedo;
+    dstDen.guides.prefilter_guides = srcDenoiser.guides.prefilterGuides;
+    dstDen.temporal.enabled = srcDenoiser.temporal.enabled;
+    dstDen.temporal.use_motion_vectors = srcDenoiser.temporal.useMotionVectors;
+    dstDen.temporal.use_flow_trustworthiness = srcDenoiser.temporal.useFlowTrustworthiness;
+    dstDen.temporal.use_previous_output = srcDenoiser.temporal.usePreviousOutput;
+    dstDen.temporal.history_blend = srcDenoiser.temporal.historyBlend;
+    dstDen.optix.model_kind = static_cast<vortex::OptixModelKind>(srcDenoiser.optix.modelKind);
+    dstDen.optix.alpha_mode = static_cast<vortex::OptixAlphaMode>(srcDenoiser.optix.alphaMode);
+    dstDen.optix.denoise_aov_layers = srcDenoiser.optix.denoiseAovLayers;
+    dstDen.optix.upscale_2x = srcDenoiser.optix.upscale2x;
+    dstDen.oidn.quality = static_cast<vortex::OidnQuality>(srcDenoiser.oidn.quality);
+    dstDen.oidn.hdr = srcDenoiser.oidn.hdr;
+    dstDen.oidn.clean_aux = srcDenoiser.oidn.cleanAux;
+    dstDen.oidn.input_scale = srcDenoiser.oidn.inputScale;
+
+    // DLSS (aligned with Vortex SceneDlss)
+    const SceneDlss3D& srcDlss = sceneSettings.dlss;
+    auto& dstDlss = scene->scene_settings.dlss;
+    dstDlss.enabled = srcDlss.enabled;
+    dstDlss.mode = static_cast<vortex::DlssMode>(srcDlss.mode);
+    dstDlss.quality = static_cast<vortex::DlssQuality>(srcDlss.quality);
+    dstDlss.temporal.custom_render_scale = srcDlss.temporal.customRenderScale;
+    dstDlss.temporal.enable_subpixel_jitter = srcDlss.temporal.enableSubpixelJitter;
+    dstDlss.temporal.motion_vector_scale = {srcDlss.temporal.motionVectorScale[0], srcDlss.temporal.motionVectorScale[1]};
+    dstDlss.temporal.depth_inverted = srcDlss.temporal.depthInverted;
+    dstDlss.temporal.jitter_motion_vectors = srcDlss.temporal.jitterMotionVectors;
+    dstDlss.ray_recon_guides.output_diffuse_albedo = srcDlss.rayReconGuides.outputDiffuseAlbedo;
+    dstDlss.ray_recon_guides.output_specular_albedo = srcDlss.rayReconGuides.outputSpecularAlbedo;
+    dstDlss.ray_recon_guides.output_normals_roughness = srcDlss.rayReconGuides.outputNormalsRoughness;
+    dstDlss.ray_recon_guides.output_specular_hit_dist = srcDlss.rayReconGuides.outputSpecularHitDist;
+    dstDlss.ray_recon_guides.output_motion_vectors = srcDlss.rayReconGuides.outputMotionVectors;
+    dstDlss.controls.model_preset = static_cast<vortex::DlssPreset>(srcDlss.controls.modelPreset);
+    dstDlss.controls.auto_exposure = srcDlss.controls.autoExposure;
+    dstDlss.controls.pre_exposure = srcDlss.controls.preExposure;
+    dstDlss.controls.require_vulkan_interop = srcDlss.controls.requireVulkanInterop;
+    dstDlss.controls.show_debug_watermark = srcDlss.controls.showDebugWatermark;
+    dstDlss.neural_rendering.neural_strength = srcDlss.neuralRendering.neuralStrength;
+    dstDlss.neural_rendering.lock_geometry_edges = srcDlss.neuralRendering.lockGeometryEdges;
+    dstDlss.neural_rendering.feed_material_buffers = srcDlss.neuralRendering.feedMaterialBuffers;
+    dstDlss.neural_rendering.temporal_consistency = srcDlss.neuralRendering.temporalConsistency;
+    dstDlss.neural_rendering.precision = static_cast<vortex::NeuralPrecision>(srcDlss.neuralRendering.precision);
+    dstDlss.frame_gen.mode = static_cast<vortex::MultiFrameGenMode>(srcDlss.frameGen.mode);
+    dstDlss.frame_gen.target_fps = srcDlss.frameGen.targetFps;
+    dstDlss.frame_gen.frame_sub_index = srcDlss.frameGen.frameSubIndex;
+    dstDlss.frame_gen.enable_optical_flow = srcDlss.frameGen.enableOpticalFlow;
+    dstDlss.frame_gen.reflex = static_cast<vortex::ReflexMode>(srcDlss.frameGen.reflex);
+    dstDlss.guided_neural_3d.style = static_cast<vortex::Dlss5StylePreset>(srcDlss.guidedNeural3d.style);
+    dstDlss.guided_neural_3d.structure_intensity = srcDlss.guidedNeural3d.structureIntensity;
+    dstDlss.guided_neural_3d.tone_intensity = srcDlss.guidedNeural3d.toneIntensity;
+    dstDlss.guided_neural_3d.skin_intensity = srcDlss.guidedNeural3d.skinIntensity;
+    dstDlss.guided_neural_3d.automask_weight = srcDlss.guidedNeural3d.automaskWeight;
+    dstDlss.guided_neural_3d.noise_injection_strength = srcDlss.guidedNeural3d.noiseInjectionStrength;
+    dstDlss.guided_neural_3d.artistic_intent_lock = srcDlss.guidedNeural3d.artisticIntentLock;
+    dstDlss.guided_neural_3d.contact_shadow_boost = srcDlss.guidedNeural3d.contactShadowBoost;
+    dstDlss.guided_neural_3d.micro_detail_synthesis = srcDlss.guidedNeural3d.microDetailSynthesis;
+    dstDlss.guided_neural_3d.enable_semantic_ai_mask = srcDlss.guidedNeural3d.enableSemanticAiMask;
+    dstDlss.guided_neural_3d.use_object_id_semantics = srcDlss.guidedNeural3d.useObjectIdSemantics;
+    dstDlss.guided_neural_3d.semantic_preservation = srcDlss.guidedNeural3d.semanticPreservation;
+    dstDlss.guided_neural_3d.bypass_object_ids = srcDlss.guidedNeural3d.bypassObjectIds;
+
+    // AI generation (aligned with Vortex SceneAiGen)
+    const SceneAiGen3D& srcAiGen = sceneSettings.aiGen;
+    auto& dstAiGen = scene->scene_settings.ai_gen;
+    dstAiGen.enabled = srcAiGen.enabled;
+    dstAiGen.mode = static_cast<vortex::AiGenMode>(srcAiGen.mode);
+    dstAiGen.denoise_strength = srcAiGen.denoiseStrength;
+    dstAiGen.guidance_scale = srcAiGen.guidanceScale;
+    dstAiGen.depth_control_weight = srcAiGen.depthControlWeight;
+    dstAiGen.normal_control_weight = srcAiGen.normalControlWeight;
+    dstAiGen.albedo_control_weight = srcAiGen.albedoControlWeight;
+    dstAiGen.style_tint = {srcAiGen.styleTint[0], srcAiGen.styleTint[1], srcAiGen.styleTint[2]};
+    dstAiGen.style_contrast = srcAiGen.styleContrast;
+    dstAiGen.seed = srcAiGen.seed;
+    dstAiGen.temporal_coherence = srcAiGen.temporalCoherence;
 
     // Environment
-    const auto& srcEnv = art.environment();
+    const auto& srcEnv = sceneSettings.environment;
     auto& dstEnv = scene->scene_settings.environment;
     dstEnv.kind = static_cast<vortex::EnvironmentKind>(srcEnv.kind);
     dstEnv.background_color = {srcEnv.skyColor[0], srcEnv.skyColor[1], srcEnv.skyColor[2]};
-    dstEnv.intensity = std::max(0.1f, srcEnv.iblIntensity);
-    dstEnv.rotation_yaw = srcEnv.iblRotationRad;
+    dstEnv.horizon_color = {srcEnv.horizonColor[0], srcEnv.horizonColor[1], srcEnv.horizonColor[2]};
+    dstEnv.ground_color = {srcEnv.groundColor[0], srcEnv.groundColor[1], srcEnv.groundColor[2]};
+    dstEnv.tint = {srcEnv.tint[0], srcEnv.tint[1], srcEnv.tint[2]};
+    dstEnv.intensity = std::max(0.0f, srcEnv.iblIntensity);
+    // StuCanvas stores radians; Vortex lowering expects degrees for rotation_yaw.
+    dstEnv.rotation_yaw = srcEnv.iblRotationRad * (180.0f / 3.14159265358979323846f);
+    dstEnv.hdri.uv_offset = {srcEnv.hdriUvOffsetU, srcEnv.hdriUvOffsetV};
+    dstEnv.hdri.enable_mis = srcEnv.hdriEnableMis;
+    dstEnv.hdri.clamp_max_luminance = std::max(0.0f, srcEnv.hdriClampMaxLuminance);
     dstEnv.physical_sky.sun_elevation = srcEnv.sunElevationDeg;
     dstEnv.physical_sky.sun_azimuth = srcEnv.sunAzimuthDeg;
+    dstEnv.physical_sky.sun_angular_radius = std::clamp(srcEnv.sunAngularRadiusDeg, 0.0f, 45.0f);
     dstEnv.physical_sky.sun_intensity = srcEnv.sunIntensity;
+    dstEnv.physical_sky.turbidity = srcEnv.skyTurbidity;
+    dstEnv.physical_sky.ozone = srcEnv.skyOzone;
+    dstEnv.physical_sky.ground_albedo = {srcEnv.skyGroundAlbedo[0], srcEnv.skyGroundAlbedo[1], srcEnv.skyGroundAlbedo[2]};
+    dstEnv.atmosphere.enabled = srcEnv.atmosphereEnabled;
+    dstEnv.atmosphere.scatter_color = {srcEnv.atmosphereScatterColor[0], srcEnv.atmosphereScatterColor[1], srcEnv.atmosphereScatterColor[2]};
+    dstEnv.atmosphere.absorption_color = {srcEnv.atmosphereAbsorptionColor[0], srcEnv.atmosphereAbsorptionColor[1], srcEnv.atmosphereAbsorptionColor[2]};
+    dstEnv.atmosphere.density = std::max(0.0f, srcEnv.atmosphereDensity);
+    dstEnv.atmosphere.anisotropy_g = std::clamp(srcEnv.atmosphereAnisotropy, -0.99f, 0.99f);
+    dstEnv.atmosphere.height_falloff = std::max(0.0f, srcEnv.atmosphereHeightFalloff);
+    dstEnv.atmosphere.base_height = srcEnv.atmosphereBaseHeight;
+    dstEnv.visibility.visible_to_camera = srcEnv.visibleToCamera;
+    dstEnv.visibility.visible_to_glossy = srcEnv.visibleToGlossy;
+    dstEnv.visibility.visible_to_diffuse = srcEnv.visibleToDiffuse;
+    dstEnv.visibility.override_camera_bg = srcEnv.overrideCameraBg;
+    dstEnv.visibility.camera_bg_color = {srcEnv.cameraBgColor[0], srcEnv.cameraBgColor[1], srcEnv.cameraBgColor[2]};
 
     // Texture resolver
     std::unordered_map<std::uint32_t, vortex::Id> texIdMap;
@@ -4963,6 +5128,21 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
         vt.color_space = (t->format == stucanvas::art::TextureFormat::Rgba8Srgb)
             ? vortex::ColorSpace::SRGB
             : vortex::ColorSpace::Linear;
+        auto toWrap = [](stucanvas::art::TextureWrap w) {
+            switch (w) {
+                case stucanvas::art::TextureWrap::ClampToEdge: return vortex::WrapMode::Clamp;
+                case stucanvas::art::TextureWrap::MirroredRepeat: return vortex::WrapMode::Mirror;
+                case stucanvas::art::TextureWrap::Repeat:
+                default: return vortex::WrapMode::Repeat;
+            }
+        };
+        vt.wrap_u = toWrap(t->wrapU);
+        vt.wrap_v = toWrap(t->wrapV);
+        // Vortex exposes a single filter; nearest wins if either StuCanvas filter requests it.
+        vt.filter = (t->minFilter == stucanvas::art::TextureFilter::Nearest ||
+                     t->magFilter == stucanvas::art::TextureFilter::Nearest)
+            ? vortex::FilterMode::Nearest
+            : vortex::FilterMode::Linear;
         if (t->format == stucanvas::art::TextureFormat::Float32Rgba) {
             const auto* b = reinterpret_cast<const std::byte*>(t->floatPixels.data());
             vt.pixels.assign(b, b + t->floatPixels.size() * sizeof(float));
@@ -4978,10 +5158,91 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
     if (srcEnv.hdriTextureId != 0U) {
         dstEnv.hdri.texture_id = resolveTex(srcEnv.hdriTextureId);
     }
+    if (sceneSettings.dlss.guidedNeural3d.engineMaskTextureId != 0U) {
+        scene->scene_settings.dlss.guided_neural_3d.engine_mask_texture_id =
+            resolveTex(sceneSettings.dlss.guidedNeural3d.engineMaskTextureId);
+    }
 
-    // ArtProfile resolver
+    auto hasTexture = [&](const std::uint32_t texId) {
+        return texId != 0U && art.findTexture(texId) != nullptr;
+    };
+    auto makeTexBinding = [&](const std::uint32_t texId,
+                              const std::uint8_t channel,
+                              const std::uint8_t uvSet,
+                              const std::array<float, 4>& factor,
+                              const float uvScaleX,
+                              const float uvScaleY,
+                              const float uvOffsetX,
+                              const float uvOffsetY,
+                              const float uvRotationRad) {
+        vortex::TextureBinding tb{};
+        tb.texture_id = resolveTex(texId);
+        tb.channel = channel;
+        tb.uv_set = uvSet;
+        tb.uv_scale = {uvScaleX, uvScaleY};
+        tb.uv_offset = {uvOffsetX, uvOffsetY};
+        tb.uv_rotation = uvRotationRad;
+        tb.factor = {factor[0], factor[1], factor[2], factor[3]};
+        return tb;
+    };
+    const auto bindOpenPbrTex = [&](const std::uint32_t texId,
+                                    const std::uint8_t channel,
+                                    const std::array<float, 4>& factor,
+                                    const stucanvas::art::OpenPbrMaterialNode& om) {
+        return makeTexBinding(texId, channel, om.uvSet, factor,
+                              om.uvScaleX, om.uvScaleY, om.uvOffsetX, om.uvOffsetY, om.uvRotationRad);
+    };
+    const auto scalarFactor = [](const float v) {
+        return std::array<float, 4>{v, v, v, 1.0f};
+    };
+    const auto colorFactor = [](const std::array<float, 3>& c) {
+        return std::array<float, 4>{c[0], c[1], c[2], 1.0f};
+    };
+    // ArtProfile resolver. Surface materials share one profile per art id;
+    // volume profiles are keyed by (art id, density resource, temperature resource)
+    // so the same VolumeMaterial can be reused by multiple Volume3d resources.
     std::unordered_map<std::uint32_t, vortex::Id> artProfileMap;
-    auto resolveArtProfile = [&](std::uint32_t artId) -> vortex::Id {
+    std::map<std::array<std::uint32_t, 3>, vortex::Id> volumeProfileMap;
+    auto resolveArtProfile = [&](std::uint32_t artId,
+                                 vortex::Id volumeResId = 0,
+                                 vortex::Id tempResId = 0) -> vortex::Id {
+        if (const auto* vm = art.findVolumeMaterial(artId)) {
+            const std::array<std::uint32_t, 3> key{
+                artId, static_cast<std::uint32_t>(volumeResId), static_cast<std::uint32_t>(tempResId)};
+            if (auto it = volumeProfileMap.find(key); it != volumeProfileMap.end()) return it->second;
+            const vortex::Id profileId = static_cast<vortex::Id>(scene->art_pool.profiles.size() + 1U);
+            vortex::ArtProfile prof{};
+            prof.id = profileId;
+            vortex::VolumeArtAsset va{};
+            va.id = static_cast<vortex::Id>(scene->art_pool.volumes.size() + 1U);
+            va.kind = (vm->kind == stucanvas::art::VolumeKind::Homogeneous)
+                ? vortex::VolumeKind::Homogeneous
+                : vortex::VolumeKind::Heterogeneous;
+            va.volume_resource_id = volumeResId;
+            va.temperature_resource_id = tempResId;
+            va.scatter_color = {vm->scatteringColor[0], vm->scatteringColor[1], vm->scatteringColor[2]};
+            va.absorption_color = {vm->absorptionColor[0], vm->absorptionColor[1], vm->absorptionColor[2]};
+            va.density = vm->densityScale;
+            va.anisotropy_g = vm->anisotropy;
+            va.phase_rayleigh_weight = vm->phaseRayleighWeight;
+            va.emission_intensity = vm->emissionStrength;
+            va.blackbody_intensity = vm->blackbodyIntensity;
+            va.emission_color = {vm->emissionColor[0], vm->emissionColor[1], vm->emissionColor[2]};
+            va.use_blackbody_temperature = vm->useBlackbodyTemperature;
+            va.temperature_scale = vm->temperatureScaleKelvin;
+            va.temperature_offset = vm->temperatureOffsetKelvin;
+            va.noise_strength = vm->noiseStrength;
+            va.noise_scale = vm->noiseScale;
+            va.noise_octaves = vm->noiseOctaves;
+            va.height_falloff = vm->heightFalloff;
+            va.base_height = vm->baseHeight;
+            va.multi_scatter_boost = vm->multiScatterBoost;
+            scene->art_pool.volumes.push_back(std::move(va));
+            prof.volume_id = scene->art_pool.volumes.back().id;
+            scene->art_pool.profiles.push_back(std::move(prof));
+            volumeProfileMap[key] = profileId;
+            return profileId;
+        }
         if (auto it = artProfileMap.find(artId); it != artProfileMap.end()) return it->second;
         const vortex::Id profileId = static_cast<vortex::Id>(scene->art_pool.profiles.size() + 1U);
         vortex::ArtProfile prof{};
@@ -4989,96 +5250,134 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
 
         if (const auto* om = art.findOpenPbrMaterial(artId)) {
             vortex::OpenPbrShader s{};
-            s.base_weight = om->baseWeight;
-            if (om->baseColorMapId != 0U) {
-                s.base_color = vortex::TextureBinding{.texture_id = resolveTex(om->baseColorMapId), .uv_scale = {om->uvScaleX, om->uvScaleY}, .uv_offset = {om->uvOffsetX, om->uvOffsetY}, .uv_rotation = om->uvRotationRad, .factor = {om->baseColor[0], om->baseColor[1], om->baseColor[2], om->baseColor[3]}};
+            const auto bindFloat = [&](const std::uint32_t texId, const float scalar, const std::uint8_t channel,
+                                       const std::array<float, 4>& factor) -> vortex::FloatParam {
+                return hasTexture(texId)
+                    ? vortex::FloatParam{bindOpenPbrTex(texId, channel, factor, *om)}
+                    : vortex::FloatParam{scalar};
+            };
+            const auto bindVec3 = [&](const std::uint32_t texId, const std::array<float, 3>& color,
+                                      const std::uint8_t channel) -> vortex::Vec3Param {
+                return hasTexture(texId)
+                    ? vortex::Vec3Param{bindOpenPbrTex(texId, channel, colorFactor(color), *om)}
+                    : vortex::Vec3Param{vortex::Vec3{color[0], color[1], color[2]}};
+            };
+            s.base_weight = bindFloat(om->baseWeightMapId, om->baseWeight, 0, scalarFactor(om->baseWeight));
+            if (hasTexture(om->baseColorMapId)) {
+                s.base_color = bindOpenPbrTex(om->baseColorMapId, 0,
+                    {om->baseColor[0], om->baseColor[1], om->baseColor[2], om->baseColor[3]}, *om);
             } else {
                 s.base_color = vortex::Vec3{om->baseColor[0], om->baseColor[1], om->baseColor[2]};
             }
             s.base_diffuse_roughness = om->diffuseRoughness;
-            if (om->metallicMapId != 0U) {
-                s.base_metalness = vortex::TextureBinding{.texture_id = resolveTex(om->metallicMapId), .channel = 2};
-            } else {
-                s.base_metalness = om->metallic;
-            }
-            s.specular_weight = om->specularWeight;
-            s.specular_color = vortex::Vec3{om->specularColor[0], om->specularColor[1], om->specularColor[2]};
-            if (om->roughnessMapId != 0U) {
-                s.specular_roughness = vortex::TextureBinding{.texture_id = resolveTex(om->roughnessMapId), .channel = 1};
-            } else {
-                s.specular_roughness = om->roughness;
-            }
+            s.base_metalness = bindFloat(om->metallicMapId, om->metallic, om->metallicMapChannel,
+                                         scalarFactor(om->metallic));
+            s.specular_weight = bindFloat(om->specularWeightMapId, om->specularWeight, 0,
+                                          scalarFactor(om->specularWeight));
+            s.specular_color = bindVec3(om->specularColorMapId, om->specularColor, 0);
+            s.specular_roughness = bindFloat(om->roughnessMapId, om->roughness, om->roughnessMapChannel,
+                                             scalarFactor(om->roughness));
             s.specular_roughness_anisotropy = om->anisotropy;
             s.specular_anisotropy_rotation = om->anisotropyRotation;
             s.specular_ior = om->ior;
-            s.coat_weight = om->coatWeight;
+            if (hasTexture(om->specularAnisotropyMapId)) {
+                s.specular_anisotropy_map = bindOpenPbrTex(
+                    om->specularAnisotropyMapId, 0, {1.0f, 1.0f, 1.0f, 1.0f}, *om);
+            }
+            s.coat_weight = bindFloat(om->coatWeightMapId, om->coatWeight, 0, scalarFactor(om->coatWeight));
             s.coat_color = vortex::Vec3{om->coatColor[0], om->coatColor[1], om->coatColor[2]};
-            s.coat_roughness = om->coatRoughness;
+            s.coat_roughness = bindFloat(om->coatRoughnessMapId, om->coatRoughness, 0,
+                                         scalarFactor(om->coatRoughness));
+            s.coat_roughness_anisotropy = om->coatRoughnessAnisotropy;
             s.coat_ior = om->coatIor;
             s.coat_darkening = om->coatDarkening;
-            s.fuzz_weight = om->fuzzWeight;
-            s.fuzz_color = vortex::Vec3{om->fuzzColor[0], om->fuzzColor[1], om->fuzzColor[2]};
-            s.fuzz_roughness = om->fuzzRoughness;
+            s.coat_anisotropy_rotation = om->coatAnisotropyRotation;
+            s.fuzz_weight = bindFloat(om->fuzzWeightMapId, om->fuzzWeight, 0, scalarFactor(om->fuzzWeight));
+            s.fuzz_color = bindVec3(om->fuzzColorMapId, om->fuzzColor, 0);
+            s.fuzz_roughness = bindFloat(om->fuzzRoughnessMapId, om->fuzzRoughness, 0,
+                                         scalarFactor(om->fuzzRoughness));
             s.subsurface_weight = om->subsurfaceWeight;
             s.subsurface_color = vortex::Vec3{om->subsurfaceColor[0], om->subsurfaceColor[1], om->subsurfaceColor[2]};
             s.subsurface_radius = om->subsurfaceRadius;
             s.subsurface_radius_scale = vortex::Vec3{om->subsurfaceRadiusScale[0], om->subsurfaceRadiusScale[1], om->subsurfaceRadiusScale[2]};
             s.subsurface_scatter_anisotropy = om->subsurfaceAnisotropy;
-            s.transmission_weight = om->transmissionWeight;
-            s.transmission_color = vortex::Vec3{om->transmissionColor[0], om->transmissionColor[1], om->transmissionColor[2]};
+            s.transmission_weight = bindFloat(om->transmissionMapId, om->transmissionWeight, 0,
+                                              scalarFactor(om->transmissionWeight));
+            s.transmission_color = bindVec3(om->transmissionColorMapId, om->transmissionColor, 0);
             s.transmission_depth = om->transmissionDepth;
             s.transmission_scatter = vortex::Vec3{om->transmissionScatter[0], om->transmissionScatter[1], om->transmissionScatter[2]};
             s.transmission_scatter_anisotropy = om->transmissionAnisotropy;
             s.transmission_dispersion_scale = om->dispersionScale;
             s.transmission_dispersion_abbe_number = om->dispersionAbbeNumber;
-            s.thin_film_weight = om->thinFilmWeight;
+            s.thin_film_weight = bindFloat(om->thinFilmWeightMapId, om->thinFilmWeight, 0,
+                                           scalarFactor(om->thinFilmWeight));
             s.thin_film_thickness = om->thinFilmThicknessNm * 0.001f;
+            s.thin_film_thickness_min = std::max(0.0f, om->thinFilmThicknessMinNm * 0.001f);
             s.thin_film_ior = om->thinFilmIor;
-            s.emission_luminance = om->emissionLuminance;
-            if (om->emissiveMapId != 0U) {
-                s.emission_color = vortex::TextureBinding{
-                    .texture_id = resolveTex(om->emissiveMapId),
-                    .uv_scale = {om->uvScaleX, om->uvScaleY},
-                    .uv_offset = {om->uvOffsetX, om->uvOffsetY},
-                    .uv_rotation = om->uvRotationRad,
-                    .factor = {om->emissionColor[0], om->emissionColor[1], om->emissionColor[2], 1.0f},
-                };
-            } else {
-                s.emission_color = vortex::Vec3{om->emissionColor[0], om->emissionColor[1], om->emissionColor[2]};
+            if (hasTexture(om->thinFilmThicknessMapId)) {
+                s.thin_film_thickness = bindOpenPbrTex(
+                    om->thinFilmThicknessMapId, 0, {0.001f, 0.001f, 0.001f, 1.0f}, *om);
             }
+            s.emission_luminance = om->emissionLuminance;
+            s.emission_color = bindVec3(om->emissiveMapId, om->emissionColor, 0);
             s.geometry_opacity = om->opacity;
             s.geometry_thin_walled = om->thinWalled;
+            s.normal_scale = om->normalScale;
+            s.coat_normal_scale = om->coatNormalScale;
+            s.occlusion_strength = std::clamp(om->occlusionStrength, 0.0f, 1.0f);
+            s.alpha_mode = om->alphaBlend ? vortex::AlphaMode::Blend
+                : (om->alphaMask ? vortex::AlphaMode::Mask : vortex::AlphaMode::Opaque);
+            s.alpha_cutoff = std::clamp(om->alphaCutoff, 0.0f, 1.0f);
             s.double_sided = om->doubleSided;
             s.unlit = om->unlit;
-            s.alpha_mode = om->alphaBlend ? vortex::AlphaMode::Blend : vortex::AlphaMode::Opaque;
-            s.diffuse_transmission_weight = om->diffuseTransmissionWeight;
-            s.diffuse_transmission_color = vortex::Vec3{om->diffuseTransmissionColor[0], om->diffuseTransmissionColor[1], om->diffuseTransmissionColor[2]};
-            if (om->normalMapId != 0U) s.normal_map = vortex::TextureBinding{.texture_id = resolveTex(om->normalMapId)};
-            if (om->coatNormalMapId != 0U) s.coat_normal_map = vortex::TextureBinding{.texture_id = resolveTex(om->coatNormalMapId)};
-            if (om->occlusionMapId != 0U) s.occlusion_map = vortex::TextureBinding{.texture_id = resolveTex(om->occlusionMapId)};
-            s.normal_scale = om->normalScale;
+            s.diffuse_transmission_weight = bindFloat(
+                om->diffuseTransmissionWeightMapId, om->diffuseTransmissionWeight, 0,
+                scalarFactor(om->diffuseTransmissionWeight));
+            s.diffuse_transmission_color = bindVec3(
+                om->diffuseTransmissionColorMapId, om->diffuseTransmissionColor, 0);
+            if (hasTexture(om->normalMapId)) {
+                s.normal_map = bindOpenPbrTex(om->normalMapId, 0, {1.0f, 1.0f, 1.0f, 1.0f}, *om);
+            }
+            if (hasTexture(om->coatNormalMapId)) {
+                s.coat_normal_map = bindOpenPbrTex(om->coatNormalMapId, 0, {1.0f, 1.0f, 1.0f, 1.0f}, *om);
+            }
+            if (hasTexture(om->occlusionMapId)) {
+                s.occlusion_map = bindOpenPbrTex(om->occlusionMapId, 0, {1.0f, 1.0f, 1.0f, 1.0f}, *om);
+            }
 
             const vortex::Id surfId = static_cast<vortex::Id>(scene->art_pool.surfaces.size() + 1U);
             scene->art_pool.surfaces.push_back(vortex::SurfaceShaderAsset{.id = surfId, .surface = std::move(s)});
             prof.surface_id = surfId;
         } else if (const auto* am = art.findAnimeMaterial(artId)) {
             vortex::AnimeShader s{};
-            if (am->baseColorMapId != 0U) {
-                s.base_color = vortex::TextureBinding{.texture_id = resolveTex(am->baseColorMapId), .factor = {am->baseColor[0], am->baseColor[1], am->baseColor[2], 1.0f}};
-            } else {
-                s.base_color = vortex::Vec3{am->baseColor[0], am->baseColor[1], am->baseColor[2]};
-            }
-            s.shadow_color = vortex::Vec3{am->shadowColor[0], am->shadowColor[1], am->shadowColor[2]};
-            s.deep_shadow_color = vortex::Vec3{am->deepShadowColor[0], am->deepShadowColor[1], am->deepShadowColor[2]};
-            s.threshold = am->threshold;
-            s.opacity = am->opacity;
+            const auto bindAnimeTex = [&](const std::uint32_t texId, const std::uint8_t channel,
+                                          const std::array<float, 4>& factor) {
+                return makeTexBinding(texId, channel, am->uvSet, factor,
+                                      am->uvScaleX, am->uvScaleY, am->uvOffsetX, am->uvOffsetY, am->uvRotationRad);
+            };
+            const auto bindAnimeFloat = [&](const std::uint32_t texId, const float scalar,
+                                            const std::array<float, 4>& factor) -> vortex::FloatParam {
+                return hasTexture(texId) ? vortex::FloatParam{bindAnimeTex(texId, 0, factor)}
+                                         : vortex::FloatParam{scalar};
+            };
+            const auto bindAnimeVec3 = [&](const std::uint32_t texId, const std::array<float, 3>& color) -> vortex::Vec3Param {
+                return hasTexture(texId) ? vortex::Vec3Param{bindAnimeTex(texId, 0, colorFactor(color))}
+                                         : vortex::Vec3Param{vortex::Vec3{color[0], color[1], color[2]}};
+            };
+            s.base_color = bindAnimeVec3(am->baseColorMapId, am->baseColor);
+            s.shadow_color = bindAnimeVec3(am->shadowColorMapId, am->shadowColor);
+            s.deep_shadow_color = bindAnimeVec3(am->deepShadowColorMapId, am->deepShadowColor);
+            s.threshold = bindAnimeFloat(am->thresholdMapId, am->threshold, scalarFactor(am->threshold));
+            s.opacity = bindAnimeFloat(am->opacityMapId, am->opacity, scalarFactor(am->opacity));
             s.shadow_softness = am->shadowSoftness;
             s.deep_shadow_threshold = am->deepShadowThreshold;
+            if (hasTexture(am->rampTextureId)) s.ramp_texture = bindAnimeTex(am->rampTextureId, 0, {1, 1, 1, 1});
+            if (hasTexture(am->sdfFaceShadowMapId)) s.sdf_face_shadow_map = bindAnimeTex(am->sdfFaceShadowMapId, 0, {1, 1, 1, 1});
             s.sss_color = {am->sssColor[0], am->sssColor[1], am->sssColor[2]};
             s.sss_width = am->sssWidth;
             s.sss_intensity = am->sssIntensity;
-            s.metalness = am->metalness;
-            s.roughness = am->roughness;
+            s.metalness = bindAnimeFloat(am->metalnessMapId, am->metalness, scalarFactor(am->metalness));
+            s.roughness = bindAnimeFloat(am->roughnessMapId, am->roughness, scalarFactor(am->roughness));
             s.specular_color = {am->specularColor[0], am->specularColor[1], am->specularColor[2]};
             s.specular_intensity = am->specularIntensity;
             s.specular_size = am->specularSize;
@@ -5094,38 +5393,19 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
             s.rim_light_mask = am->rimLightMask;
             s.outline_color = {am->outlineColor[0], am->outlineColor[1], am->outlineColor[2]};
             s.outline_width = am->outlineWidth;
-            s.emission_color = vortex::Vec3{am->emissionColor[0], am->emissionColor[1], am->emissionColor[2]};
+            s.emission_color = bindAnimeVec3(am->emissionColorMapId, am->emissionColor);
             s.emission_intensity = am->emissionIntensity;
+            if (hasTexture(am->matcapTextureId)) s.matcap_texture = bindAnimeTex(am->matcapTextureId, 0, {1, 1, 1, 1});
+            s.matcap_intensity = am->matcapIntensity;
             s.gi_receive_strength = am->giReceiveStrength;
+            s.alpha_mode = am->alphaMask ? vortex::AlphaMode::Mask : vortex::AlphaMode::Opaque;
+            s.alpha_cutoff = std::clamp(am->alphaCutoff, 0.0f, 1.0f);
             s.double_sided = am->doubleSided;
-            if (am->normalMapId != 0U) s.normal_map = vortex::TextureBinding{.texture_id = resolveTex(am->normalMapId)};
+            if (hasTexture(am->normalMapId)) s.normal_map = bindAnimeTex(am->normalMapId, 0, {1, 1, 1, 1});
 
             const vortex::Id surfId = static_cast<vortex::Id>(scene->art_pool.surfaces.size() + 1U);
             scene->art_pool.surfaces.push_back(vortex::SurfaceShaderAsset{.id = surfId, .surface = std::move(s)});
             prof.surface_id = surfId;
-        } else if (const auto* vm = art.findVolumeMaterial(artId)) {
-            vortex::VolumeArtAsset va{};
-            va.id = static_cast<vortex::Id>(scene->art_pool.volumes.size() + 1U);
-            va.kind = (vm->kind == stucanvas::art::VolumeKind::Homogeneous)
-                ? vortex::VolumeKind::Homogeneous
-                : vortex::VolumeKind::Heterogeneous;
-            va.scatter_color = {vm->scatteringColor[0], vm->scatteringColor[1], vm->scatteringColor[2]};
-            va.absorption_color = {vm->absorptionColor[0], vm->absorptionColor[1], vm->absorptionColor[2]};
-            va.density = vm->densityScale;
-            va.anisotropy_g = vm->anisotropy;
-            va.phase_rayleigh_weight = vm->phaseRayleighWeight;
-            va.emission_intensity = vm->emissionStrength;
-            va.emission_color = {vm->emissionColor[0], vm->emissionColor[1], vm->emissionColor[2]};
-            va.use_blackbody_temperature = vm->useBlackbodyTemperature;
-            va.temperature_scale = vm->temperatureScaleKelvin;
-            va.temperature_offset = vm->temperatureOffsetKelvin;
-            va.noise_strength = vm->noiseStrength;
-            va.noise_scale = vm->noiseScale;
-            va.noise_octaves = vm->noiseOctaves;
-            va.height_falloff = vm->heightFalloff;
-            va.base_height = vm->baseHeight;
-            scene->art_pool.volumes.push_back(std::move(va));
-            prof.volume_id = scene->art_pool.volumes.back().id;
         } else {
             const vortex::Id surfId = static_cast<vortex::Id>(scene->art_pool.surfaces.size() + 1U);
             scene->art_pool.surfaces.push_back(vortex::SurfaceShaderAsset{.id = surfId, .surface = vortex::OpenPbrShader{}});
@@ -5166,17 +5446,26 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
             const vortex::Id volResId = va.id;
             scene->resource_pool.volumes.push_back(std::move(va));
 
-            const std::uint32_t matId = (item.overrideMaterialId != 0U) ? item.overrideMaterialId : vol.art().materialId;
-            const vortex::Id profId = resolveArtProfile(matId);
-            for (auto& p : scene->art_pool.profiles) {
-                if (p.id == profId && p.volume_id != 0U) {
-                    for (auto& vat : scene->art_pool.volumes) {
-                        if (vat.id == p.volume_id && vat.volume_resource_id == 0U) {
-                            vat.volume_resource_id = volResId;
-                        }
-                    }
-                }
+            vortex::Id tempResId = 0U;
+            const auto& temp = vol.temperature();
+            if (temp.size() == dens.size() && !temp.empty()) {
+                vortex::VolumeAsset vtemp{};
+                vtemp.id = static_cast<vortex::Id>(scene->resource_pool.volumes.size() + 1U);
+                vtemp.format = vortex::VolumeFormat::DenseGrid;
+                vtemp.bounds_min = {static_cast<float>(bmin.x), static_cast<float>(bmin.y), static_cast<float>(bmin.z)};
+                vtemp.bounds_max = {static_cast<float>(bmax.x), static_cast<float>(bmax.y), static_cast<float>(bmax.z)};
+                vtemp.voxel_size = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
+                vtemp.dim_x = vw;
+                vtemp.dim_y = vh;
+                vtemp.dim_z = vd;
+                vtemp.data.resize(temp.size() * sizeof(float));
+                std::memcpy(vtemp.data.data(), temp.data(), vtemp.data.size());
+                tempResId = vtemp.id;
+                scene->resource_pool.volumes.push_back(std::move(vtemp));
             }
+
+            const std::uint32_t matId = (item.overrideMaterialId != 0U) ? item.overrideMaterialId : vol.art().materialId;
+            const vortex::Id profId = resolveArtProfile(matId, volResId, tempResId);
 
             vortex::RenderInstance inst{};
             inst.id = static_cast<vortex::Id>(scene->binding.instances.size() + 1U);
@@ -5244,7 +5533,7 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
         scene->resource_pool.meshes.push_back(std::move(vm));
 
         const std::uint32_t matId = (item.overrideMaterialId != 0U) ? item.overrideMaterialId : mesh.art().materialId;
-        const vortex::Id profId = resolveArtProfile(matId);
+        const vortex::Id profId = resolveArtProfile(matId, 0U, 0U);
 
         vortex::RenderInstance inst{};
         inst.id = static_cast<vortex::Id>(scene->binding.instances.size() + 1U);
@@ -5265,49 +5554,86 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
     }
 
     // Lights
-    for (const auto& l : art.lights()) {
+    const auto makeLightMatrix = [](const std::array<double, 3>& direction,
+                                    const std::array<double, 3>& position) {
+        vortex::Mat4 mat{};
+        const double dx = direction[0];
+        const double dy = direction[1];
+        const double dz = direction[2];
+        const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const double fx = (len > 1.0e-8) ? (dx / len) : 0.0;
+        const double fy = (len > 1.0e-8) ? (dy / len) : 0.0;
+        const double fz = (len > 1.0e-8) ? (dz / len) : -1.0;
+        const double zx = -fx, zy = -fy, zz = -fz;
+        const double ux = (std::abs(zy) < 0.99) ? 0.0 : 1.0;
+        const double uy = (std::abs(zy) < 0.99) ? 1.0 : 0.0;
+        const double uz = 0.0;
+        double xx = uy * zz - uz * zy;
+        double xy = uz * zx - ux * zz;
+        double xz = ux * zy - uy * zx;
+        const double xLen = std::sqrt(xx * xx + xy * xy + xz * xz);
+        if (xLen > 1.0e-8) { xx /= xLen; xy /= xLen; xz /= xLen; }
+        const double yx = zy * xz - zz * xy;
+        const double yy = zz * xx - zx * xz;
+        const double yz = zx * xy - zy * xx;
+        auto& m = mat.row_major_values;
+        m[0] = static_cast<float>(xx); m[1] = static_cast<float>(yx); m[2]  = static_cast<float>(zx);
+        m[4] = static_cast<float>(xy); m[5] = static_cast<float>(yy); m[6]  = static_cast<float>(zy);
+        m[8] = static_cast<float>(xz); m[9] = static_cast<float>(yz); m[10] = static_cast<float>(zz);
+        m[3]  = static_cast<float>(position[0]);
+        m[7]  = static_cast<float>(position[1]);
+        m[11] = static_cast<float>(position[2]);
+        return mat;
+    };
+    for (const auto& l : sceneSettings.lights) {
         vortex::Light vl{};
         vl.id = static_cast<vortex::Id>(scene->light_pool.lights.size() + 1U);
         vl.color = {l.color[0], l.color[1], l.color[2]};
         vl.intensity = static_cast<float>(l.intensity);
+        vl.unit = static_cast<vortex::LightUnit>(l.unit);
+        vl.use_temperature = l.useTemperature;
+        vl.temperature_kelvin = l.temperatureKelvin;
+        vl.normalize_by_area = l.normalizeByArea;
+        vl.enable_mis = l.enableMis;
+        vl.texture_id = hasTexture(l.textureId) ? resolveTex(l.textureId) : 0U;
+        vl.ies_id = static_cast<vortex::Id>(l.iesId);
+        vl.light_group_aov = l.lightGroupAov;
         vl.visibility.cast_shadow = l.castShadows;
-        // Row-major basis from forward direction (-Z = normalize(l.direction)) + translation
-        {
-            const double dx = l.direction[0];
-            const double dy = l.direction[1];
-            const double dz = l.direction[2];
-            const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
-            const double fx = (len > 1.0e-8) ? (dx / len) : 0.0;
-            const double fy = (len > 1.0e-8) ? (dy / len) : 0.0;
-            const double fz = (len > 1.0e-8) ? (dz / len) : -1.0;
-            const double zx = -fx, zy = -fy, zz = -fz;
-            const double ux = (std::abs(zy) < 0.99) ? 0.0 : 1.0;
-            const double uy = (std::abs(zy) < 0.99) ? 1.0 : 0.0;
-            const double uz = 0.0;
-            double xx = uy * zz - uz * zy;
-            double xy = uz * zx - ux * zz;
-            double xz = ux * zy - uy * zx;
-            const double xLen = std::sqrt(xx * xx + xy * xy + xz * xz);
-            if (xLen > 1.0e-8) { xx /= xLen; xy /= xLen; xz /= xLen; }
-            const double yx = zy * xz - zz * xy;
-            const double yy = zz * xx - zx * xz;
-            const double yz = zx * xy - zy * xx;
-            auto& m = vl.transform_row_major.row_major_values;
-            m[0] = static_cast<float>(xx); m[1] = static_cast<float>(yx); m[2]  = static_cast<float>(zx);
-            m[4] = static_cast<float>(xy); m[5] = static_cast<float>(yy); m[6]  = static_cast<float>(zy);
-            m[8] = static_cast<float>(xz); m[9] = static_cast<float>(yz); m[10] = static_cast<float>(zz);
-            m[3]  = static_cast<float>(l.position[0]);
-            m[7]  = static_cast<float>(l.position[1]);
-            m[11] = static_cast<float>(l.position[2]);
+        vl.visibility.visible_to_camera = l.visibleToCamera;
+        vl.visibility.visible_to_diffuse = l.visibleToDiffuse;
+        vl.visibility.visible_to_glossy = l.visibleToGlossy;
+        vl.visibility.visible_to_transmission = l.visibleToTransmission;
+        vl.visibility.visible_to_volume = l.visibleToVolume;
+        vl.transform_row_major = makeLightMatrix(l.direction, l.position);
+        if (l.useMotion) {
+            vl.end_transform_row_major = makeLightMatrix(l.endDirection, l.endPosition);
         }
-        if (l.kind == stucanvas::art::LightKind::Point) {
+        if (l.kind == LightKind::Point) {
             vl.shape = vortex::PointLight{.radius = l.radius};
-        } else if (l.kind == stucanvas::art::LightKind::Spot) {
-            vl.shape = vortex::SpotLight{.radius = l.radius, .outer_angle = l.spotOuterConeRad * (180.0f / 3.14159265f)};
-        } else if (l.kind == stucanvas::art::LightKind::Area) {
-            vl.shape = vortex::AreaLight{.size_xy = {l.areaSizeXY[0], l.areaSizeXY[1]}};
+        } else if (l.kind == LightKind::Spot) {
+            const float outer_rad = std::max(l.spotOuterConeRad, 1.0e-4f);
+            const float inner_rad = std::clamp(l.spotInnerConeRad, 0.0f, outer_rad);
+            const float inner_blend = std::clamp((outer_rad - inner_rad) / outer_rad, 0.0f, 1.0f);
+            vl.shape = vortex::SpotLight{
+                .radius = l.radius,
+                .outer_angle = outer_rad * (180.0f / 3.14159265f),
+                .inner_blend = inner_blend,
+            };
+        } else if (l.kind == LightKind::Area) {
+            vl.shape = vortex::AreaLight{
+                .shape = static_cast<vortex::AreaShape>(l.areaShape),
+                .size_xy = {l.areaSizeXY[0], l.areaSizeXY[1]},
+                .spread_angle = std::clamp(l.areaSpreadAngleDeg, 1.0f, 180.0f),
+            };
+        } else if (l.kind == LightKind::Laser) {
+            vl.shape = vortex::LaserLight{
+                .beam_radius = l.laserBeamRadius,
+                .divergence_angle = l.laserDivergenceDeg,
+            };
         } else {
-            vl.shape = vortex::DirectionalLight{};
+            vl.shape = vortex::DirectionalLight{
+                .angular_diameter = l.directionalAngularDiameterDeg,
+            };
         }
         scene->light_pool.lights.push_back(std::move(vl));
     }
@@ -7705,6 +8031,74 @@ void GraphicsHub::exportRgbaToPng(std::uint32_t width,
     if (!stb_bridge::writePng(pathStr.c_str(), width, height, rgbaPixels)) {
         throw std::runtime_error("GraphicsHub::exportRgbaToPng: stbi_write_png failed");
     }
+}
+
+void applyThreePointStudioLighting(SceneSettings3D& settings) {
+    settings.lights.clear();
+
+    SceneLight3D key{};
+    key.id = 1U;
+    key.kind = LightKind::Directional;
+    key.direction = {-0.6, -1.0, -0.5};
+    key.color = {1.0f, 0.97f, 0.92f};
+    key.intensity = 115000.0f;
+    key.castShadows = true;
+    key.studioSpace = true;
+    settings.lights.push_back(key);
+
+    SceneLight3D fill{};
+    fill.id = 2U;
+    fill.kind = LightKind::Point;
+    fill.position = {-3.0, 1.8, 2.8};
+    fill.color = {0.55f, 0.78f, 1.0f};
+    fill.intensity = 75000.0f;
+    fill.falloff = 14.0;
+    fill.studioSpace = true;
+    settings.lights.push_back(fill);
+
+    SceneLight3D rim{};
+    rim.id = 3U;
+    rim.kind = LightKind::Spot;
+    rim.position = {2.5, 2.6, -2.8};
+    rim.direction = {-0.6, -0.5, 0.65};
+    rim.color = {1.0f, 0.82f, 0.65f};
+    rim.intensity = 95000.0f;
+    rim.falloff = 16.0;
+    rim.spotInnerConeRad = 0.30f;
+    rim.spotOuterConeRad = 0.72f;
+    rim.studioSpace = true;
+    settings.lights.push_back(rim);
+
+    SceneEnvironment3D env{};
+    env.kind = EnvironmentKind::Procedural;
+    env.skyColor = {0.36f, 0.48f, 0.68f};
+    env.horizonColor = {0.26f, 0.30f, 0.36f};
+    env.groundColor = {0.14f, 0.12f, 0.11f};
+    env.ambientColor = {0.35f, 0.38f, 0.44f};
+    env.iblIntensity = 38000.0f;
+    settings.environment = env;
+}
+
+void applyOutdoorSunLighting(SceneSettings3D& settings) {
+    settings.lights.clear();
+
+    SceneLight3D sun{};
+    sun.id = 1U;
+    sun.kind = LightKind::Directional;
+    sun.direction = {-0.45, -0.88, -0.35};
+    sun.color = {1.0f, 0.95f, 0.86f};
+    sun.intensity = 130000.0f;
+    sun.castShadows = true;
+    settings.lights.push_back(sun);
+
+    SceneEnvironment3D env{};
+    env.kind = EnvironmentKind::PhysicalSky;
+    env.skyColor = {0.42f, 0.66f, 0.98f};
+    env.horizonColor = {0.68f, 0.78f, 0.90f};
+    env.groundColor = {0.22f, 0.20f, 0.16f};
+    env.ambientColor = {0.45f, 0.56f, 0.72f};
+    env.iblIntensity = 45000.0f;
+    settings.environment = env;
 }
 
 } // namespace stucanvas::graphics

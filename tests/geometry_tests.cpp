@@ -1,11 +1,11 @@
-import stucanvas;
-
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <vector>
+
+import stucanvas;
 
 using namespace stucanvas::geometry;
 

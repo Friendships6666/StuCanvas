@@ -1,9 +1,9 @@
-import stucanvas;
-
 #include <cmath>
 #include <iostream>
 #include <string>
 #include <vector>
+
+import stucanvas;
 
 using namespace stucanvas::art;
 using namespace stucanvas::geometry;
@@ -134,20 +134,24 @@ int main(int argc, char** argv) {
     groundNode.uvScaleY = 14.0f;
     const auto groundMat = art.addOpenPbrMaterial(std::move(groundNode));
 
-    // Outdoor Physical Sky + Warm Sunlight
-    art.setEnvironment(EnvironmentNode{
+    // Global SceneSettings: outdoor physical sky + warm sunlight
+    SceneSettings3D sceneSettings{};
+    sceneSettings.environment = SceneEnvironment3D{
         .kind = EnvironmentKind::PhysicalSky,
         .iblIntensity = 0.85f,
         .sunElevationDeg = 32.0f,
         .sunAzimuthDeg = 44.0f,
         .sunIntensity = 1.15f,
-    });
-    art.addLight(LightNode{
-        .kind = LightKind::Directional,
-        .direction = {-0.54f, -0.66f, -0.52f},
-        .color = {1.0f, 0.95f, 0.86f},
-        .intensity = 3.4f,
-    });
+    };
+    sceneSettings.lights = {
+        SceneLight3D{
+            .id = 1U,
+            .kind = LightKind::Directional,
+            .direction = {-0.54, -0.66, -0.52},
+            .color = {1.0f, 0.95f, 0.86f},
+            .intensity = 3.4,
+        },
+    };
 
     std::vector<DrawItem> items;
     auto add = [&](const Mesh3d& m) { items.push_back(DrawItem{.geometry = m}); };
@@ -378,11 +382,12 @@ int main(int argc, char** argv) {
             .target = {-0.25, 2.35, 0.0},
             .up = {0.0, 1.0, 0.0},
             .fovDegrees = 40.0,
+            .exposureEv = -0.15,
         },
         .rayTraceSamples = 160,
         .rayTraceMaxBounces = 8,
         .rayTraceDenoise = true,
-        .vortexConfig = VortexRenderConfig{.exposureEv = -0.15f},
+        .sceneSettings = sceneSettings,
     });
 
     hub.exportPng(img, outputPath);

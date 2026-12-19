@@ -1,14 +1,3 @@
-import stucanvas;
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wsign-conversion"
-#pragma clang diagnostic ignored "-Wimplicit-int-conversion"
-#pragma clang diagnostic ignored "-Wmissing-field-initializers"
-#pragma clang diagnostic ignored "-Wimplicit-int-float-conversion"
-#define STB_IMAGE_IMPLEMENTATION
-#include <stb_image.h>
-#pragma clang diagnostic pop
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,6 +7,29 @@ import stucanvas;
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wsign-conversion"
+#pragma clang diagnostic ignored "-Wimplicit-int-conversion"
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"
+#pragma clang diagnostic ignored "-Wimplicit-int-float-conversion"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-conversion"
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+import stucanvas;
 
 using namespace stucanvas::art;
 using namespace stucanvas::geometry;
@@ -307,18 +319,22 @@ int main(int argc, char** argv) {
         .phaseRayleighWeight = rayleighWeight,
     });
 
-    // 3. Deep Space Environment & Crescent Sunlight
-    art.setEnvironment(EnvironmentNode{
+    // 3. Deep Space Environment & Crescent Sunlight (global Graphics SceneSettings)
+    SceneSettings3D sceneSettings{};
+    sceneSettings.environment = SceneEnvironment3D{
         .kind = EnvironmentKind::ConstantColor,
         .skyColor = {0.0005f, 0.001f, 0.002f},
         .iblIntensity = 0.01f,
-    });
-    art.addLight(LightNode{
-        .kind = LightKind::Directional,
-        .direction = kSunDir,
-        .color = {1.0f, 0.97f, 0.92f},
-        .intensity = 9.0,
-    });
+    };
+    sceneSettings.lights = {
+        SceneLight3D{
+            .id = 1U,
+            .kind = LightKind::Directional,
+            .direction = kSunDir,
+            .color = {1.0f, 0.97f, 0.92f},
+            .intensity = 9.0,
+        },
+    };
 
     // 4. Model Earth Surface (with topographic relief + smooth normals), Cloud Shell, and Volumetric Atmosphere
     std::vector<float> earthUvs, earthNormals;
@@ -348,11 +364,12 @@ int main(int argc, char** argv) {
             .target = {0.0, 0.0, 0.0},
             .up = {0.0, 1.0, 0.0},
             .fovDegrees = 42.0,
+            .exposureEv = exposureEv,
         },
         .rayTraceSamples = samples,
         .rayTraceMaxBounces = 8,
         .rayTraceDenoise = true,
-        .vortexConfig = VortexRenderConfig{.exposureEv = exposureEv},
+        .sceneSettings = sceneSettings,
     });
 
     hub.exportPng(img, outputPath);

@@ -11,7 +11,6 @@ module;
 #include <cstring>
 #include <memory>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
@@ -111,8 +110,6 @@ struct ArtStore::Impl {
     StuCanvas::utils::PinnedVector<VolumeMaterialNode, 1> volumeMaterials;
     StuCanvas::utils::PinnedVector<VectorArtNode, 1> vectorArts;
     StuCanvas::utils::PinnedVector<CustomShaderArtNode, 1> customShaderArts;
-    StuCanvas::utils::PinnedVector<LightNode, 1> lights;
-    EnvironmentNode environment{};
     boost::unordered_flat_map<std::uint32_t, std::uint32_t> geometryBindings;
     boost::unordered_flat_map<std::uint64_t, std::vector<std::uint32_t>> textureBuckets;
 
@@ -597,27 +594,6 @@ std::uint32_t ArtStore::addVolumeMaterial(VolumeMaterialNode material) {
     return impl_->volumeMaterials.back().id;
 }
 
-std::uint32_t ArtStore::addLight(LightNode light) {
-    if (impl_ == nullptr) {
-        throw std::runtime_error("ArtStore::addLight: null store");
-    }
-    light.id = static_cast<std::uint32_t>(impl_->lights.size() + 1U);
-    impl_->lights.push_back(std::move(light));
-    return impl_->lights.back().id;
-}
-
-void ArtStore::clearLights() noexcept {
-    if (impl_ != nullptr) {
-        impl_->lights.clear();
-    }
-}
-
-void ArtStore::setEnvironment(EnvironmentNode env) noexcept {
-    if (impl_ != nullptr) {
-        impl_->environment = env;
-    }
-}
-
 void ArtStore::bindMaterialToGeometry(std::uint32_t geometryNodeId, std::uint32_t materialId) {
     if (impl_ == nullptr || geometryNodeId == 0) {
         return;
@@ -679,28 +655,12 @@ const VolumeMaterialNode* ArtStore::findVolumeMaterial(std::uint32_t id) const n
     return &impl_->volumeMaterials[idx - 1U];
 }
 
-std::span<const LightNode> ArtStore::lights() const noexcept {
-    if (impl_ == nullptr) {
-        return {};
-    }
-    return {impl_->lights.data(), impl_->lights.size()};
-}
-
-const EnvironmentNode& ArtStore::environment() const noexcept {
-    static const EnvironmentNode kDefault{};
-    return impl_ != nullptr ? impl_->environment : kDefault;
-}
-
 std::size_t ArtStore::textureCount() const noexcept {
     return impl_ != nullptr ? impl_->textures.size() : 0U;
 }
 
 std::size_t ArtStore::materialCount() const noexcept {
     return impl_ != nullptr ? (impl_->openPbrMaterials.size() + impl_->animeMaterials.size()) : 0U;
-}
-
-std::size_t ArtStore::lightCount() const noexcept {
-    return impl_ != nullptr ? impl_->lights.size() : 0U;
 }
 
 std::uint32_t ArtStore::addVectorArt(VectorArtNode vectorArt) {
@@ -797,68 +757,6 @@ std::size_t ArtStore::vectorArtCount() const noexcept {
     return impl_ ? impl_->vectorArts.size() : 0U;
 }
 
-void applyThreePointStudioLighting(ArtStore& store) {
-    store.clearLights();
-
-    LightNode key{};
-    key.kind = LightKind::Directional;
-    key.direction = {-0.6, -1.0, -0.5};
-    key.color = {1.0f, 0.97f, 0.92f};
-    key.intensity = 115000.0f;
-    key.castShadows = true;
-    key.studioSpace = true;
-    static_cast<void>(store.addLight(key));
-
-    LightNode fill{};
-    fill.kind = LightKind::Point;
-    fill.position = {-3.0, 1.8, 2.8};
-    fill.color = {0.55f, 0.78f, 1.0f};
-    fill.intensity = 75000.0f;
-    fill.falloff = 14.0;
-    fill.studioSpace = true;
-    static_cast<void>(store.addLight(fill));
-
-    LightNode rim{};
-    rim.kind = LightKind::Spot;
-    rim.position = {2.5, 2.6, -2.8};
-    rim.direction = {-0.6, -0.5, 0.65};
-    rim.color = {1.0f, 0.82f, 0.65f};
-    rim.intensity = 95000.0f;
-    rim.falloff = 16.0;
-    rim.spotInnerConeRad = 0.30f;
-    rim.spotOuterConeRad = 0.72f;
-    rim.studioSpace = true;
-    static_cast<void>(store.addLight(rim));
-
-    EnvironmentNode env{};
-    env.skyColor = {0.36f, 0.48f, 0.68f};
-    env.horizonColor = {0.26f, 0.30f, 0.36f};
-    env.groundColor = {0.14f, 0.12f, 0.11f};
-    env.ambientColor = {0.35f, 0.38f, 0.44f};
-    env.iblIntensity = 38000.0f;
-    store.setEnvironment(env);
-}
-
-void applyOutdoorSunLighting(ArtStore& store) {
-    store.clearLights();
-
-    LightNode sun{};
-    sun.kind = LightKind::Directional;
-    sun.direction = {-0.45, -0.88, -0.35};
-    sun.color = {1.0f, 0.95f, 0.86f};
-    sun.intensity = 130000.0f;
-    sun.castShadows = true;
-    static_cast<void>(store.addLight(sun));
-
-    EnvironmentNode env{};
-    env.skyColor = {0.42f, 0.66f, 0.98f};
-    env.horizonColor = {0.68f, 0.78f, 0.90f};
-    env.groundColor = {0.22f, 0.20f, 0.16f};
-    env.ambientColor = {0.45f, 0.56f, 0.72f};
-    env.iblIntensity = 45000.0f;
-    store.setEnvironment(env);
-}
-
 OpenPbrMaterialNode makeOpenPbrMaterial(OpenPbrPrincipledDesc d) {
     OpenPbrMaterialNode m{};
     m.baseColor = d.baseColor;
@@ -883,6 +781,67 @@ OpenPbrMaterialNode makeOpenPbrMaterial(OpenPbrPrincipledDesc d) {
     m.metallicMapId = d.metallicMapId;
     m.normalMapId = d.normalMapId;
     m.emissiveMapId = d.emissiveMapId;
+    m.baseWeight = std::max(0.0f, d.baseWeight);
+    m.diffuseRoughness = std::clamp(d.diffuseRoughness, 0.0f, 1.0f);
+    m.specularWeight = std::max(0.0f, d.specularWeight);
+    m.specularColor = d.specularColor;
+    m.anisotropy = std::clamp(d.anisotropy, 0.0f, 1.0f);
+    m.anisotropyRotation = d.anisotropyRotation;
+    m.coatColor = d.coatColor;
+    m.coatDarkening = std::clamp(d.coatDarkening, 0.0f, 1.0f);
+    m.coatRoughnessAnisotropy = std::clamp(d.coatRoughnessAnisotropy, 0.0f, 1.0f);
+    m.coatAnisotropyRotation = d.coatAnisotropyRotation;
+    m.coatNormalScale = d.coatNormalScale;
+    m.fuzzWeight = std::clamp(d.fuzzWeight, 0.0f, 1.0f);
+    m.fuzzColor = d.fuzzColor;
+    m.fuzzRoughness = std::clamp(d.fuzzRoughness, 0.0f, 1.0f);
+    m.subsurfaceColor = d.subsurfaceColor;
+    m.subsurfaceRadius = std::max(0.0f, d.subsurfaceRadius);
+    m.subsurfaceRadiusScale = d.subsurfaceRadiusScale;
+    m.subsurfaceAnisotropy = std::clamp(d.subsurfaceAnisotropy, -0.99f, 0.99f);
+    m.transmissionColor = d.transmissionColor;
+    m.transmissionDepth = std::max(0.0f, d.transmissionDepth);
+    m.transmissionScatter = d.transmissionScatter;
+    m.transmissionAnisotropy = std::clamp(d.transmissionAnisotropy, -0.99f, 0.99f);
+    m.dispersionAbbeNumber = std::max(1.0f, d.dispersionAbbeNumber);
+    m.thinFilmWeight = (d.thinFilmWeight > 0.0f)
+        ? std::clamp(d.thinFilmWeight, 0.0f, 1.0f)
+        : ((d.thinFilmThicknessNm > 0.0f) ? 1.0f : 0.0f);
+    m.thinFilmThicknessMinNm = std::max(0.0f, d.thinFilmThicknessMinNm);
+    m.opacity = std::clamp(d.opacity, 0.0f, 1.0f);
+    m.thinWalled = d.thinWalled;
+    m.unlit = d.unlit;
+    m.diffuseTransmissionWeight = std::clamp(d.diffuseTransmissionWeight, 0.0f, 1.0f);
+    m.diffuseTransmissionColor = d.diffuseTransmissionColor;
+    m.occlusionStrength = std::clamp(d.occlusionStrength, 0.0f, 1.0f);
+    m.alphaMask = d.alphaMask;
+    m.alphaCutoff = std::clamp(d.alphaCutoff, 0.0f, 1.0f);
+    m.normalScale = d.normalScale;
+    m.uvScaleX = d.uvScaleX;
+    m.uvScaleY = d.uvScaleY;
+    m.uvOffsetX = d.uvOffsetX;
+    m.uvOffsetY = d.uvOffsetY;
+    m.uvRotationRad = d.uvRotationRad;
+    m.uvSet = d.uvSet;
+    m.roughnessMapChannel = d.roughnessMapChannel;
+    m.metallicMapChannel = d.metallicMapChannel;
+    m.transmissionMapId = d.transmissionMapId;
+    m.coatNormalMapId = d.coatNormalMapId;
+    m.occlusionMapId = d.occlusionMapId;
+    m.baseWeightMapId = d.baseWeightMapId;
+    m.specularWeightMapId = d.specularWeightMapId;
+    m.specularColorMapId = d.specularColorMapId;
+    m.specularAnisotropyMapId = d.specularAnisotropyMapId;
+    m.coatWeightMapId = d.coatWeightMapId;
+    m.coatRoughnessMapId = d.coatRoughnessMapId;
+    m.fuzzWeightMapId = d.fuzzWeightMapId;
+    m.fuzzColorMapId = d.fuzzColorMapId;
+    m.fuzzRoughnessMapId = d.fuzzRoughnessMapId;
+    m.transmissionColorMapId = d.transmissionColorMapId;
+    m.thinFilmWeightMapId = d.thinFilmWeightMapId;
+    m.thinFilmThicknessMapId = d.thinFilmThicknessMapId;
+    m.diffuseTransmissionWeightMapId = d.diffuseTransmissionWeightMapId;
+    m.diffuseTransmissionColorMapId = d.diffuseTransmissionColorMapId;
     return m;
 }
 

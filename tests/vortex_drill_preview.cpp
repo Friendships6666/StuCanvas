@@ -1,10 +1,10 @@
-import stucanvas;
-
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <string>
 #include <vector>
+
+import stucanvas;
 
 using namespace stucanvas::art;
 using namespace stucanvas::geometry;
@@ -187,36 +187,42 @@ int main(int argc, char** argv) {
         .emissiveIntensity = 8.0f,
     }));
 
-    // Studio Lighting & Environment
-    art.setEnvironment(EnvironmentNode{
+    // Global SceneSettings: studio lighting & environment (Graphics draw configuration)
+    SceneSettings3D sceneSettings{};
+    sceneSettings.environment = SceneEnvironment3D{
         .kind = EnvironmentKind::Procedural,
         .skyColor = {0.16f, 0.19f, 0.25f},
         .iblIntensity = 0.85f,
-    });
-    art.addLight(LightNode{
-        .kind = LightKind::Area,
-        .position = {3.2f, 3.6f, 3.4f},
-        .direction = {-0.55f, -0.60f, -0.58f},
-        .color = {1.0f, 0.96f, 0.90f},
-        .intensity = 46.0f,
-        .areaSizeXY = {2.8f, 2.8f},
-    });
-    art.addLight(LightNode{
-        .kind = LightKind::Area,
-        .position = {-3.5f, 2.8f, -2.5f},
-        .direction = {0.68f, -0.48f, 0.55f},
-        .color = {0.62f, 0.82f, 1.0f},
-        .intensity = 34.0f,
-        .areaSizeXY = {3.0f, 3.0f},
-    });
-    art.addLight(LightNode{
-        .kind = LightKind::Area,
-        .position = {0.4f, 4.5f, 0.2f},
-        .direction = {-0.05f, -0.99f, -0.05f},
-        .color = {1.0f, 0.99f, 0.98f},
-        .intensity = 28.0f,
-        .areaSizeXY = {2.4f, 2.4f},
-    });
+    };
+    sceneSettings.lights = {
+        SceneLight3D{
+            .id = 1U,
+            .kind = LightKind::Area,
+            .position = {3.2, 3.6, 3.4},
+            .direction = {-0.55, -0.60, -0.58},
+            .color = {1.0f, 0.96f, 0.90f},
+            .intensity = 46.0,
+            .areaSizeXY = {2.8f, 2.8f},
+        },
+        SceneLight3D{
+            .id = 2U,
+            .kind = LightKind::Area,
+            .position = {-3.5, 2.8, -2.5},
+            .direction = {0.68, -0.48, 0.55},
+            .color = {0.62f, 0.82f, 1.0f},
+            .intensity = 34.0,
+            .areaSizeXY = {3.0f, 3.0f},
+        },
+        SceneLight3D{
+            .id = 3U,
+            .kind = LightKind::Area,
+            .position = {0.4, 4.5, 0.2},
+            .direction = {-0.05, -0.99, -0.05},
+            .color = {1.0f, 0.99f, 0.98f},
+            .intensity = 28.0,
+            .areaSizeXY = {2.4f, 2.4f},
+        },
+    };
 
     // --- FBIP Cordless Drill Modeling (High-Resolution) ---
     const Mesh3d floorMesh = Mesh3d::box({22.0, 0.2, 22.0}, true)
@@ -365,11 +371,12 @@ int main(int argc, char** argv) {
             .target = {0.55, 0.80, 0.0},
             .up = {0.0, 1.0, 0.0},
             .fovDegrees = 36.0,
+            .exposureEv = 0.15,
         },
         .rayTraceSamples = 128,
         .rayTraceMaxBounces = 8,
         .rayTraceDenoise = true,
-        .vortexConfig = VortexRenderConfig{.exposureEv = 0.15f},
+        .sceneSettings = sceneSettings,
     });
 
     hub.exportPng(img, outputPath);
