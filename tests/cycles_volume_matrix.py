@@ -216,7 +216,9 @@ else:
                                     (0.05 * 0.6, 0.05 * 0.6, 0.05 * 0.6), (0.0, 0.0, 0.0), 0.0, "HENYEY_GREENSTEIN")
         bmin, bmax = vortex_bounds_to_blender((-1.2, -1.2, -1.2), (0.2, 1.2, 1.2))
         make_box_volume("OverlapVolumeA", bmin, bmax, mat_a)
-        bmin, bmax = vortex_bounds_to_blender((-0.6, -1.2, -1.2), (1.2, 1.2, 1.2))
+        # Inset in y/z so no faces are coplanar with volume A: Cycles' volume-stack
+        # intersection skips a coincident second face, dropping one volume.
+        bmin, bmax = vortex_bounds_to_blender((-0.6, -1.05, -1.05), (1.2, 1.05, 1.05))
         make_box_volume("OverlapVolumeB", bmin, bmax, mat_b)
     else:
         raise SystemExit(f"Unknown volume matrix case: {case}")
