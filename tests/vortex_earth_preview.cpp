@@ -316,6 +316,7 @@ int main(int argc, char** argv) {
         .absorptionColorLinearRgb = {0.0f, 0.0f, 0.0f},
         .densityPerMeter = densityScale,
         .henyeyGreensteinG = anisotropy,
+        .multiScatterBoostFactor = 0.0f,
         .rayleighPhaseMixWeight = rayleighWeight,
     });
 

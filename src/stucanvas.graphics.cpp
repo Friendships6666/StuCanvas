@@ -5072,10 +5072,21 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
     dstAiGen.depth_control_weight = srcAiGen.depthControlWeight;
     dstAiGen.normal_control_weight = srcAiGen.normalControlWeight;
     dstAiGen.albedo_control_weight = srcAiGen.albedoControlWeight;
-    dstAiGen.style_tint_linear_rgb = {srcAiGen.styleTint[0], srcAiGen.styleTint[1], srcAiGen.styleTint[2]};
+    dstAiGen.style_tint_linear_rgb = {srcAiGen.styleTintLinearRgb[0], srcAiGen.styleTintLinearRgb[1], srcAiGen.styleTintLinearRgb[2]};
     dstAiGen.style_contrast = srcAiGen.styleContrast;
     dstAiGen.random_seed = srcAiGen.randomSeed;
     dstAiGen.temporal_coherence_enabled = srcAiGen.temporalCoherenceEnabled;
+
+    // Anti-aliasing
+    const auto& srcAa = sceneSettings.antiAliasing;
+    auto& dstAa = scene->anti_aliasing;
+    dstAa.mode = static_cast<vortex::AntiAliasingMode>(srcAa.mode);
+    dstAa.pixel_filter_kind = static_cast<vortex::PixelFilterKind>(srcAa.pixelFilterKind);
+    dstAa.filter_width_pixels = std::max(0.25f, srcAa.filterWidthPixels);
+    dstAa.blue_noise_enabled = srcAa.blueNoiseEnabled;
+    dstAa.ray_cones_enabled = srcAa.rayConesEnabled;
+    dstAa.mip_bias = srcAa.mipBias;
+    dstAa.roughness_antialiasing_enabled = srcAa.roughnessAntialiasingEnabled;
 
     // Environment
     const auto& srcEnv = sceneSettings.environment;
@@ -5202,13 +5213,15 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
     // volume profiles are keyed by (art id, density resource, temperature resource)
     // so the same VolumeMaterial can be reused by multiple Volume3d resources.
     std::unordered_map<std::uint32_t, vortex::Id> artProfileMap;
-    std::map<std::array<std::uint32_t, 3>, vortex::Id> volumeProfileMap;
+    std::map<std::array<std::uint32_t, 4>, vortex::Id> volumeProfileMap;
     auto resolveArtProfile = [&](std::uint32_t artId,
                                  vortex::Id volumeResId = 0,
-                                 vortex::Id tempResId = 0) -> vortex::Id {
+                                 vortex::Id tempResId = 0,
+                                 vortex::Id emissionResId = 0) -> vortex::Id {
         if (const auto* vm = art.findVolumeMaterial(artId)) {
-            const std::array<std::uint32_t, 3> key{
-                artId, static_cast<std::uint32_t>(volumeResId), static_cast<std::uint32_t>(tempResId)};
+            const std::array<std::uint32_t, 4> key{
+                artId, static_cast<std::uint32_t>(volumeResId), static_cast<std::uint32_t>(tempResId),
+                static_cast<std::uint32_t>(emissionResId)};
             if (auto it = volumeProfileMap.find(key); it != volumeProfileMap.end()) return it->second;
             const vortex::Id profileId = static_cast<vortex::Id>(scene->art_pool.profiles.size() + 1U);
             vortex::ArtProfile prof{};
@@ -5220,6 +5233,7 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
                 : vortex::VolumeKind::Heterogeneous;
             va.volume_resource_id = volumeResId;
             va.temperature_field_resource_id = tempResId;
+            va.emission_field_resource_id = emissionResId;
             va.scatter_color_linear_rgb = {vm->scatteringColorLinearRgb[0], vm->scatteringColorLinearRgb[1], vm->scatteringColorLinearRgb[2]};
             va.absorption_color_linear_rgb = {vm->absorptionColorLinearRgb[0], vm->absorptionColorLinearRgb[1], vm->absorptionColorLinearRgb[2]};
             va.density_per_meter = vm->densityPerMeter;
@@ -5432,17 +5446,35 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
             const double vz = (bmax.z - bmin.z) / static_cast<double>(vd);
 
             const auto& dens = vol.density();
+            const std::uint32_t matId = (item.overrideMaterialId != 0U) ? item.overrideMaterialId : vol.art().materialId;
+            const auto* volumeMat = art.findVolumeMaterial(matId);
+            const bool homogeneous_volume =
+                volumeMat != nullptr && volumeMat->kind == stucanvas::art::VolumeKind::Homogeneous;
             vortex::VolumeAsset va{};
             va.id = static_cast<vortex::Id>(scene->resource_pool.volumes.size() + 1U);
             va.format = vortex::VolumeFormat::DenseGrid;
             va.bounds_min = {static_cast<float>(bmin.x), static_cast<float>(bmin.y), static_cast<float>(bmin.z)};
             va.bounds_max = {static_cast<float>(bmax.x), static_cast<float>(bmax.y), static_cast<float>(bmax.z)};
-            va.voxel_size = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
-            va.dim_x = vw;
-            va.dim_y = vh;
-            va.dim_z = vd;
-            va.data.resize(dens.size() * sizeof(float));
-            std::memcpy(va.data.data(), dens.data(), va.data.size());
+            if (homogeneous_volume) {
+                // Homogeneous media ignore the density grid; upload only a single
+                // dummy voxel so memory and majorant preparation stay O(1).
+                va.voxel_size = {static_cast<float>(bmax.x - bmin.x),
+                                 static_cast<float>(bmax.y - bmin.y),
+                                 static_cast<float>(bmax.z - bmin.z)};
+                va.dim_x = 1U;
+                va.dim_y = 1U;
+                va.dim_z = 1U;
+                va.data.resize(sizeof(float));
+                const float one = 1.0f;
+                std::memcpy(va.data.data(), &one, sizeof(float));
+            } else {
+                va.voxel_size = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
+                va.dim_x = vw;
+                va.dim_y = vh;
+                va.dim_z = vd;
+                va.data.resize(dens.size() * sizeof(float));
+                std::memcpy(va.data.data(), dens.data(), va.data.size());
+            }
             const vortex::Id volResId = va.id;
             scene->resource_pool.volumes.push_back(std::move(va));
 
@@ -5464,8 +5496,25 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
                 scene->resource_pool.volumes.push_back(std::move(vtemp));
             }
 
-            const std::uint32_t matId = (item.overrideMaterialId != 0U) ? item.overrideMaterialId : vol.art().materialId;
-            const vortex::Id profId = resolveArtProfile(matId, volResId, tempResId);
+            vortex::Id flameResId = 0U;
+            const auto& flame = vol.flame();
+            if (flame.size() == dens.size() && !flame.empty()) {
+                vortex::VolumeAsset vflame{};
+                vflame.id = static_cast<vortex::Id>(scene->resource_pool.volumes.size() + 1U);
+                vflame.format = vortex::VolumeFormat::DenseGrid;
+                vflame.bounds_min = {static_cast<float>(bmin.x), static_cast<float>(bmin.y), static_cast<float>(bmin.z)};
+                vflame.bounds_max = {static_cast<float>(bmax.x), static_cast<float>(bmax.y), static_cast<float>(bmax.z)};
+                vflame.voxel_size = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
+                vflame.dim_x = vw;
+                vflame.dim_y = vh;
+                vflame.dim_z = vd;
+                vflame.data.resize(flame.size() * sizeof(float));
+                std::memcpy(vflame.data.data(), flame.data(), vflame.data.size());
+                flameResId = vflame.id;
+                scene->resource_pool.volumes.push_back(std::move(vflame));
+            }
+
+            const vortex::Id profId = resolveArtProfile(matId, volResId, tempResId, flameResId);
 
             vortex::RenderInstance inst{};
             inst.id = static_cast<vortex::Id>(scene->binding.instances.size() + 1U);
@@ -5478,6 +5527,12 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
                 static_cast<float>(mc[3]), static_cast<float>(mc[7]), static_cast<float>(mc[11]), static_cast<float>(mc[15]),
             }};
             inst.visibility.cast_shadow = item.castShadows;
+            inst.visibility.visible_to_camera = item.visibleToCamera;
+            inst.visibility.visible_to_diffuse = item.visibleToDiffuse;
+            inst.visibility.visible_to_glossy = item.visibleToGlossy;
+            inst.visibility.visible_to_transmission = item.visibleToTransmission;
+            inst.visibility.visible_to_volume = item.visibleToVolume;
+            inst.visibility.is_shadow_catcher = item.isShadowCatcher;
             scene->binding.instances.push_back(std::move(inst));
             continue;
         }
@@ -5549,6 +5604,12 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
             static_cast<float>(mc[3]), static_cast<float>(mc[7]), static_cast<float>(mc[11]), static_cast<float>(mc[15]),
         }};
         inst.visibility.cast_shadow = item.castShadows;
+        inst.visibility.visible_to_camera = item.visibleToCamera;
+        inst.visibility.visible_to_diffuse = item.visibleToDiffuse;
+        inst.visibility.visible_to_glossy = item.visibleToGlossy;
+        inst.visibility.visible_to_transmission = item.visibleToTransmission;
+        inst.visibility.visible_to_volume = item.visibleToVolume;
+        inst.visibility.is_shadow_catcher = item.isShadowCatcher;
         inst.object_id_aov = item.objectPassId;
         scene->binding.instances.push_back(std::move(inst));
     }
@@ -8043,7 +8104,6 @@ void applyThreePointStudioLighting(SceneSettings3D& settings) {
     key.colorLinearRgb = {1.0f, 0.97f, 0.92f};
     key.intensityInSelectedUnit = 115000.0f;
     key.castShadows = true;
-    key.studioSpace = true;
     settings.lights.push_back(key);
 
     SceneLight3D fill{};
@@ -8052,8 +8112,6 @@ void applyThreePointStudioLighting(SceneSettings3D& settings) {
     fill.positionMeters = {-3.0, 1.8, 2.8};
     fill.colorLinearRgb = {0.55f, 0.78f, 1.0f};
     fill.intensityInSelectedUnit = 75000.0f;
-    fill.falloffExponent = 14.0;
-    fill.studioSpace = true;
     settings.lights.push_back(fill);
 
     SceneLight3D rim{};
@@ -8063,10 +8121,8 @@ void applyThreePointStudioLighting(SceneSettings3D& settings) {
     rim.travelDirection = {-0.6, -0.5, 0.65};
     rim.colorLinearRgb = {1.0f, 0.82f, 0.65f};
     rim.intensityInSelectedUnit = 95000.0f;
-    rim.falloffExponent = 16.0;
     rim.spotInnerConeRad = 0.30f;
     rim.spotOuterConeRad = 0.72f;
-    rim.studioSpace = true;
     settings.lights.push_back(rim);
 
     SceneEnvironment3D env{};
@@ -8074,7 +8130,6 @@ void applyThreePointStudioLighting(SceneSettings3D& settings) {
     env.zenithColorLinearRgb = {0.36f, 0.48f, 0.68f};
     env.horizonColorLinearRgb = {0.26f, 0.30f, 0.36f};
     env.groundColorLinearRgb = {0.14f, 0.12f, 0.11f};
-    env.ambientColorLinearRgb = {0.35f, 0.38f, 0.44f};
     env.environmentIntensityScale = 38000.0f;
     settings.environment = env;
 }
@@ -8096,7 +8151,6 @@ void applyOutdoorSunLighting(SceneSettings3D& settings) {
     env.zenithColorLinearRgb = {0.42f, 0.66f, 0.98f};
     env.horizonColorLinearRgb = {0.68f, 0.78f, 0.90f};
     env.groundColorLinearRgb = {0.22f, 0.20f, 0.16f};
-    env.ambientColorLinearRgb = {0.45f, 0.56f, 0.72f};
     env.environmentIntensityScale = 45000.0f;
     settings.environment = env;
 }

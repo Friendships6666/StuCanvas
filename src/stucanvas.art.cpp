@@ -890,11 +890,21 @@ VolumeMaterialNode makeSmokeVolume(SmokeVolumeDesc desc) {
     VolumeMaterialNode v{};
     v.kind = VolumeKind::Heterogeneous;
     v.scatteringColorLinearRgb = desc.scatteringColorLinearRgb;
-    v.absorptionColorLinearRgb = {0.18f, 0.19f, 0.21f};
+    v.absorptionColorLinearRgb = desc.absorptionColorLinearRgb;
     v.densityPerMeter = std::max(0.0f, desc.densityPerMeter);
     v.henyeyGreensteinG = std::clamp(desc.henyeyGreensteinG, -0.99f, 0.99f);
-    v.emissionIntensityScale = 0.0f;
-    v.blackbodyTemperatureEnabled = false;
+    v.emissionIntensityScale = std::max(0.0f, desc.emissionIntensityScale);
+    v.emissionColorLinearRgb = desc.emissionColorLinearRgb;
+    v.blackbodyTemperatureEnabled = desc.blackbodyTemperatureEnabled;
+    v.blackbodyEmissionScale = std::max(0.0f, desc.blackbodyEmissionScale);
+    v.temperatureScaleKelvin = std::max(0.0f, desc.temperatureScaleKelvin);
+    v.temperatureOffsetKelvin = std::max(0.0f, desc.temperatureOffsetKelvin);
+    v.noiseStrength01 = std::clamp(desc.noiseStrength01, 0.0f, 1.0f);
+    v.noiseFrequencyPerMeter = std::max(0.01f, desc.noiseFrequencyPerMeter);
+    v.noiseOctaves = desc.noiseOctaves;
+    v.heightFalloffPerMeter = std::max(0.0f, desc.heightFalloffPerMeter);
+    v.baseHeightMeters = desc.baseHeightMeters;
+    v.multiScatterBoostFactor = std::clamp(desc.multiScatterBoostFactor, 0.0f, 1.0f);
     v.rayleighPhaseMixWeight = std::clamp(desc.rayleighPhaseMixWeight, 0.0f, 1.0f);
     return v;
 }
@@ -902,15 +912,23 @@ VolumeMaterialNode makeSmokeVolume(SmokeVolumeDesc desc) {
 VolumeMaterialNode makeFireVolume(FireVolumeDesc desc) {
     VolumeMaterialNode v{};
     v.kind = VolumeKind::Heterogeneous;
-    v.scatteringColorLinearRgb = {0.55f, 0.55f, 0.58f, 1.0f};
-    v.absorptionColorLinearRgb = {0.20f, 0.18f, 0.16f};
+    v.scatteringColorLinearRgb = desc.scatteringColorLinearRgb;
+    v.absorptionColorLinearRgb = desc.absorptionColorLinearRgb;
     v.densityPerMeter = std::max(0.0f, desc.densityPerMeter);
-    v.henyeyGreensteinG = 0.15f;
-    v.emissionIntensityScale = 0.25f;
-    v.emissionColorLinearRgb = {1.0f, 0.48f, 0.10f};
-    v.blackbodyTemperatureEnabled = true;
+    v.henyeyGreensteinG = std::clamp(desc.henyeyGreensteinG, -0.99f, 0.99f);
+    v.emissionIntensityScale = std::max(0.0f, desc.emissionIntensityScale);
+    v.emissionColorLinearRgb = desc.emissionColorLinearRgb;
+    v.blackbodyTemperatureEnabled = desc.blackbodyTemperatureEnabled;
     v.blackbodyEmissionScale = std::max(0.0f, desc.blackbodyEmissionScale);
     v.temperatureScaleKelvin = std::max(100.0f, desc.temperatureScaleKelvin);
+    v.temperatureOffsetKelvin = std::max(0.0f, desc.temperatureOffsetKelvin);
+    v.noiseStrength01 = std::clamp(desc.noiseStrength01, 0.0f, 1.0f);
+    v.noiseFrequencyPerMeter = std::max(0.01f, desc.noiseFrequencyPerMeter);
+    v.noiseOctaves = desc.noiseOctaves;
+    v.heightFalloffPerMeter = std::max(0.0f, desc.heightFalloffPerMeter);
+    v.baseHeightMeters = desc.baseHeightMeters;
+    v.multiScatterBoostFactor = std::clamp(desc.multiScatterBoostFactor, 0.0f, 1.0f);
+    v.rayleighPhaseMixWeight = std::clamp(desc.rayleighPhaseMixWeight, 0.0f, 1.0f);
     return v;
 }
 

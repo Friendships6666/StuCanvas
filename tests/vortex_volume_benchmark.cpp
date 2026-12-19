@@ -147,6 +147,7 @@ int main(int argc, char** argv) {
         .densityPerMeter = 3.6f,
         .scatteringColorLinearRgb = {0.82f, 0.87f, 0.94f, 1.0f},
         .henyeyGreensteinG = 0.35f,
+        .multiScatterBoostFactor = 0.0f,
     }));
 
     // Global SceneSettings: environment, lights and integrator (Graphics draw configuration).

@@ -434,6 +434,9 @@ if(STUCANVAS_BUILD_TESTS)
     add_executable(stucanvas_vortex_volume_benchmark tests/vortex_volume_benchmark.cpp)
     target_link_libraries(stucanvas_vortex_volume_benchmark PRIVATE stucanvas_backend)
 
+    add_executable(stucanvas_vortex_volume_matrix tests/vortex_volume_matrix.cpp)
+    target_link_libraries(stucanvas_vortex_volume_matrix PRIVATE stucanvas_backend)
+
     add_executable(stucanvas_vortex_dlss_benchmark tests/vortex_dlss_benchmark.cpp)
     target_link_libraries(stucanvas_vortex_dlss_benchmark PRIVATE stucanvas_backend)
 

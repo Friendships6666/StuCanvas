@@ -180,13 +180,11 @@ struct SceneLight3D {
     std::array<double, 3> travelDirection{-0.5, -1.0, -0.6};
     std::array<float, 3> colorLinearRgb{1.0f, 1.0f, 1.0f};
     double intensityInSelectedUnit{1.0};
-    double falloffExponent{10.0};
     float radiusMeters{0.0f};
     float spotInnerConeRad{0.35f};
     float spotOuterConeRad{0.65f};
     std::array<float, 2> areaSizeXyMeters{1.0f, 1.0f};
     bool castShadows{true};
-    bool studioSpace{false};
 
     // Extended light controls aligned with Vortex Light.
     LightUnit unit{LightUnit::Radiant};
@@ -223,10 +221,8 @@ struct SceneEnvironment3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SceneEnvironment3D> designatedInitOnly{};
     EnvironmentKind kind{EnvironmentKind::ConstantColor};
     std::array<float, 3> zenithColorLinearRgb{0.25f, 0.36f, 0.55f};
-    float zenithColorAlpha{1.0f};
     std::array<float, 3> horizonColorLinearRgb{0.25f, 0.28f, 0.34f};
     std::array<float, 3> groundColorLinearRgb{0.12f, 0.11f, 0.10f};
-    std::array<float, 3> ambientColorLinearRgb{0.35f, 0.35f, 0.38f};
     float environmentIntensityScale{1.0f};
     float environmentRotationYawRad{0.0f};
     std::uint32_t hdriTextureId{0};
@@ -556,10 +552,34 @@ struct SceneAiGen3D {
     float depthControlWeight{0.8f};
     float normalControlWeight{0.8f};
     float albedoControlWeight{0.6f};
-    std::array<float, 3> styleTint{1.0f, 1.0f, 1.0f};
+    std::array<float, 3> styleTintLinearRgb{1.0f, 1.0f, 1.0f};
     float styleContrast{1.0f};
     std::uint32_t randomSeed{42};
     bool temporalCoherenceEnabled{true};
+};
+
+enum class AntiAliasingMode3D : std::uint8_t {
+    Off = 0,
+    SubpixelFis = 1,
+    ModernHybrid = 2
+};
+
+enum class PixelFilterKind3D : std::uint8_t {
+    Box = 0,
+    Gaussian = 1,
+    Mitchell = 2,
+    BlackmanHarris = 3
+};
+
+struct AntiAliasingSettings3D {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<AntiAliasingSettings3D> designatedInitOnly{};
+    AntiAliasingMode3D mode{AntiAliasingMode3D::ModernHybrid};
+    PixelFilterKind3D pixelFilterKind{PixelFilterKind3D::BlackmanHarris};
+    float filterWidthPixels{1.5f};
+    bool blueNoiseEnabled{true};
+    bool rayConesEnabled{true};
+    float mipBias{0.0f};
+    bool roughnessAntialiasingEnabled{true};
 };
 
 struct SceneSettings3D {
@@ -570,6 +590,7 @@ struct SceneSettings3D {
     SceneDenoiser3D denoiser{};
     SceneDlss3D dlss{};
     SceneAiGen3D aiGen{};
+    AntiAliasingSettings3D antiAliasing{};
 };
 
 // Lighting rig presets operating on global Graphics scene settings.
@@ -633,6 +654,13 @@ struct GeometryRenderItem {
     RenderPayloadFormat formatHint{RenderPayloadFormat::Auto};
     bool castShadows{true};
     bool receiveShadows{true};
+    // Visibility controls aligned with Vortex RenderInstanceVisibility.
+    bool visibleToCamera{true};
+    bool visibleToDiffuse{true};
+    bool visibleToGlossy{true};
+    bool visibleToTransmission{true};
+    bool visibleToVolume{true};
+    bool isShadowCatcher{false};
     std::vector<float> customUvs{};
     std::vector<float> customNormals{};
     std::vector<float> customVertexColors{};

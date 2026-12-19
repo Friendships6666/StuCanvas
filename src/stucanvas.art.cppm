@@ -681,6 +681,20 @@ struct SmokeVolumeDesc {
     std::array<float, 4> scatteringColorLinearRgb{0.82f, 0.85f, 0.90f, 1.0f};
     float henyeyGreensteinG{0.25f};
     float rayleighPhaseMixWeight{0.0f};
+    // Full VolumeMaterialNode coverage: no hidden defaults in the preset factory.
+    std::array<float, 3> absorptionColorLinearRgb{0.18f, 0.19f, 0.21f};
+    float emissionIntensityScale{0.0f};
+    std::array<float, 3> emissionColorLinearRgb{1.0f, 0.55f, 0.12f};
+    bool blackbodyTemperatureEnabled{false};
+    float blackbodyEmissionScale{1.0f};
+    float temperatureScaleKelvin{2800.0f};
+    float temperatureOffsetKelvin{800.0f};
+    float noiseStrength01{0.0f};
+    float noiseFrequencyPerMeter{2.0f};
+    std::uint32_t noiseOctaves{3};
+    float heightFalloffPerMeter{0.0f};
+    float baseHeightMeters{0.0f};
+    float multiScatterBoostFactor{0.25f};
 };
 
 struct FireVolumeDesc {
@@ -688,6 +702,20 @@ struct FireVolumeDesc {
     float densityPerMeter{1.2f};
     float blackbodyEmissionScale{1.4f};
     float temperatureScaleKelvin{1800.0f};
+    std::array<float, 4> scatteringColorLinearRgb{0.55f, 0.55f, 0.58f, 1.0f};
+    std::array<float, 3> absorptionColorLinearRgb{0.20f, 0.18f, 0.16f};
+    float henyeyGreensteinG{0.15f};
+    float rayleighPhaseMixWeight{0.0f};
+    float emissionIntensityScale{0.25f};
+    std::array<float, 3> emissionColorLinearRgb{1.0f, 0.48f, 0.10f};
+    bool blackbodyTemperatureEnabled{true};
+    float temperatureOffsetKelvin{800.0f};
+    float noiseStrength01{0.0f};
+    float noiseFrequencyPerMeter{2.0f};
+    std::uint32_t noiseOctaves{3};
+    float heightFalloffPerMeter{0.0f};
+    float baseHeightMeters{0.0f};
+    float multiScatterBoostFactor{0.25f};
 };
 
 // Vortex-aligned OpenPBR, Anime & Volume Presets
