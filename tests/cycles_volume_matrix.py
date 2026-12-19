@@ -169,16 +169,22 @@ sphere.data.materials.append(make_surface_mat("OrbMat", (0.85, 0.35, 0.18), 0.15
 
 FULL_MIN = (-1.2, -1.2, -1.2)
 FULL_MAX = (1.2, 1.2, 1.2)
-if case == "smoke" or case == "smoke_back" or case == "rayleigh_smoke":
+if case == "smoke" or case == "smoke_back" or case == "rayleigh_smoke" or case == "emission_smoke":
     bpy.ops.object.volume_import(filepath=vdb_path)
     vol_obj = bpy.context.active_object
     vol_obj.name = "Smoke"
     vol_obj.rotation_euler = (math.radians(90.0), 0.0, 0.0)
     g = -0.4 if case == "smoke_back" else 0.35
     phase = "RAYLEIGH" if case == "rayleigh_smoke" else "HENYEY_GREENSTEIN"
-    scatter = (0.82 * 3.6, 0.87 * 3.6, 0.94 * 3.6)
-    absorb = (0.18 * 3.6, 0.19 * 3.6, 0.21 * 3.6)
-    mat = make_coeff_material("SmokeMat", scatter, absorb, (0.0, 0.0, 0.0), g, phase,
+    if case == "emission_smoke":
+        scatter = (0.2, 0.2, 0.2)
+        absorb = (0.05, 0.05, 0.05)
+        emission = (1.0 * 2.0, 0.45 * 2.0, 0.12 * 2.0)
+    else:
+        scatter = (0.82 * 3.6, 0.87 * 3.6, 0.94 * 3.6)
+        absorb = (0.18 * 3.6, 0.19 * 3.6, 0.21 * 3.6)
+        emission = (0.0, 0.0, 0.0)
+    mat = make_coeff_material("SmokeMat", scatter, absorb, emission, g, phase,
                               density_attr="density", density_scale=1.0)
     vol_obj.data.materials.append(mat)
     print("volume object", vol_obj.name, "dims", tuple(vol_obj.dimensions))

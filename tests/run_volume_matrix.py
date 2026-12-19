@@ -17,7 +17,7 @@ out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "exports" / "volume
 out_dir.mkdir(parents=True, exist_ok=True)
 vdb = out_dir / "smoke.vdb"
 
-cases = ["smoke", "smoke_back", "rayleigh_smoke", "homogeneous_fog",
+cases = ["smoke", "smoke_back", "rayleigh_smoke", "emission_smoke", "homogeneous_fog",
          "pure_absorption", "emission", "rayleigh", "overlap"]
 res_x, res_y, spp, volume_bounces = "960", "540", "32", "2"
 

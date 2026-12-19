@@ -209,14 +209,20 @@ int main(int argc, char** argv) {
 
     Volume3d smoke_volume{};
     std::uint32_t smoke_mat_id = 0U;
-    if (case_name == "smoke" || case_name == "smoke_back" || case_name == "rayleigh_smoke") {
+    if (case_name == "smoke" || case_name == "smoke_back" || case_name == "rayleigh_smoke" || case_name == "emission_smoke") {
         std::vector<float> vdb_density;
         std::vector<float> density = make_smoke_density(vdb_density);
         write_vdb(out_vdb, vdb_density);
+        const bool emission_case = (case_name == "emission_smoke");
         const float g = (case_name == "smoke_back") ? -0.4f : 0.35f;
         const float rayleigh = (case_name == "rayleigh_smoke") ? 1.0f : 0.0f;
         smoke_mat_id = art.addVolumeMaterial(make_volume_material(
-            VolumeKind::Heterogeneous, {0.82f, 0.87f, 0.94f}, {0.18f, 0.19f, 0.21f}, 3.6f, g, rayleigh));
+            VolumeKind::Heterogeneous,
+            emission_case ? std::array<float, 3>{0.2f, 0.2f, 0.2f} : std::array<float, 3>{0.82f, 0.87f, 0.94f},
+            emission_case ? std::array<float, 3>{0.05f, 0.05f, 0.05f} : std::array<float, 3>{0.18f, 0.19f, 0.21f},
+            emission_case ? 1.0f : 3.6f, g, rayleigh,
+            emission_case ? std::array<float, 3>{1.0f, 0.45f, 0.12f} : std::array<float, 3>{0.0f, 0.0f, 0.0f},
+            emission_case ? 2.0f : 0.0f));
         smoke_volume = Volume3d::grid(128U, 128U, 128U, full_min, full_max, VolumeFieldKind::Fog, std::move(density))
                            .withMaterial(smoke_mat_id);
         items.push_back(DrawItem{.geometry = smoke_volume});
