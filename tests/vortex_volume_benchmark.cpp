@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
             .kind = LightKind::Point,
             .positionMeters = {3.2, 4.2, 2.8},
             .colorLinearRgb = {1.0f, 0.95f, 0.88f},
-            .intensityInSelectedUnit = 180.0,
+            .intensityInSelectedUnit = 1800.0f / (4.0f * 3.14159265358979323846f),
             .radiusMeters = 0.35f,
         },
     };

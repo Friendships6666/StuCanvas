@@ -54,7 +54,10 @@ with report.open("w") as f:
     f.write("# Vortex vs Cycles volume matrix\n\n")
     f.write(f"Resolution {res_x}x{res_y}, {spp} spp, volume bounces {volume_bounces}, AgX, OptiX denoise.\n")
     f.write("Cycles scenes are built via the Blender Python API using the Cycles Volume Coefficients node\n")
-    f.write("with explicit scatter/absorption/emission coefficients (and the VDB `density` attribute for heterogeneous media).\n\n")
+    f.write("with explicit scatter/absorption/emission coefficients (and the VDB `density` attribute for heterogeneous media).\n")
+    f.write("Both engines use Blender 5.x AgX Base sRGB color management; the Cycles 1800 W point light matches\n")
+    f.write("Vortex's 1800/(4 pi) W/sr intensity. Cycles adds one to its volume bounce limit internally, so the\n")
+    f.write("same `volume_bounces` value allows the same number of volume scatter vertices in both engines.\n\n")
     f.write("| Case | Vortex ms | Cycles ms | MAE | PSNR (dB) | Windowed SSIM | Lum ratio Cycles/Vortex |\n")
     f.write("|---|---:|---:|---:|---:|---:|---:|\n")
     for case, v_ms, c_ms, mae, psnr, ssim, lum in rows:

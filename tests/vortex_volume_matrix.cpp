@@ -254,7 +254,9 @@ int main(int argc, char** argv) {
                             make_volume_material(VolumeKind::Homogeneous, {0.80f, 0.20f, 0.20f}, {0.05f, 0.05f, 0.05f}, 0.5f, 0.0f, 0.0f))) {
             return 1;
         }
-        if (!add_box_volume({-0.6, -1.2, -1.2}, {1.2, 1.2, 1.2}, VolumeKind::Homogeneous,
+        // Inset in y/z so no faces are coplanar with volume A (avoids Cycles'
+        // volume-stack intersection dropping a coincident second face).
+        if (!add_box_volume({-0.6, -1.05, -1.05}, {1.2, 1.05, 1.05}, VolumeKind::Homogeneous,
                             make_volume_material(VolumeKind::Homogeneous, {0.20f, 0.30f, 0.90f}, {0.05f, 0.05f, 0.05f}, 0.6f, 0.0f, 0.0f))) {
             return 1;
         }
@@ -275,7 +277,7 @@ int main(int argc, char** argv) {
             .kind = LightKind::Point,
             .positionMeters = {3.2, 4.2, 2.8},
             .colorLinearRgb = {1.0f, 0.95f, 0.88f},
-            .intensityInSelectedUnit = 180.0,
+            .intensityInSelectedUnit = 1800.0f / (4.0f * 3.14159265358979323846f),
             .radiusMeters = 0.35f,
         },
     };
