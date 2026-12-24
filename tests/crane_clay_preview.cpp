@@ -46,7 +46,7 @@ Mat4dColMajor strutPose(Vec3F64 a, Vec3F64 b, double radius) noexcept {
 
 int main(int argc, char** argv) {
     using namespace stucanvas::art;
-    using namespace stucanvas::geometry;
+    using namespace stucanvas::modeling;
     using namespace stucanvas::graphics;
 
     bool smoke = false;

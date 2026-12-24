@@ -23,10 +23,14 @@ rust/ffi_backend/target/
 *.ptx
 *.ptx.zst
 
-# Third-party checkouts, prebuilts & proprietary SDKs (e.g. OptiX)
+# Third-party checkouts, prebuilts & proprietary SDKs (e.g. NVIDIA OptiX, NGX/DLSS, Flow)
+# Note: third_party/vortex is tracked as a git submodule; all other third_party/
+# directories and proprietary NVIDIA SDKs are strictly excluded from distribution.
 third_party/
+!third_party/vortex
 
-# Generated media outputs & logs
+# Generated media outputs, benchmark renders, CAD exports & logs
+output/
 export/
 exports/
 *.mp4
@@ -34,6 +38,13 @@ exports/
 *.avi
 *.webm
 *.log
+/vortex_*.png
+/blender_*.png
+/cycles_*.png
+/volume_*.png
+/svgx_*.png
+/*.step
+/*.brep
 
 # Internal development notes/records (keep explicitly maintained docs)
 *.md

@@ -1,43 +1,55 @@
 # Building StuCanvas-Reborn
 
-The source build targets Linux x86-64. Install the system development packages in [DEPENDENCIES.md](DEPENDENCIES.md) first. Run the commands below as the same user, or use the same `CARGO_HOME` throughout.
+StuCanvas-Reborn targets Linux x86-64 and supports both **Clang (C++23 modules)** and **GCC (C++23 modules)** out of the box.
 
-## Bootstrap and build
+## 1. Prerequisites & Open-Source Third-Party Bootstrap
 
-```sh
-./scripts/setup_third_party.sh --skip-cycles --skip-nvflow-runtime
-cmake --preset clang-release
-cmake --build --preset clang-release --parallel 6
-ctest --preset clang-release -E '^stucanvas\.cycles\.(native_art|node_acceptance_part[12])$'
-```
-
-The exclusion above is for builds without a real Cycles worker and compatible GPU driver. If both are available, run `ctest --preset clang-release` for the full suite.
-
-The bootstrap needs network access on a fresh checkout. It checks out pinned source repositories, downloads Slang and GN as needed, builds Skia, and runs `cargo fetch --locked`. The two skip flags omit optional runtime builds; Flow headers are still needed to compile the physics backend. Without those runtime artifacts, hardware-dependent Cycles or Flow demonstrations cannot run.
-
-Use `gcc-release` for GCC verification. Both release presets enable Rust FFI, tests and LTO. For an incremental Clang build without LTO:
+Install the system packages listed in [DEPENDENCIES.md](DEPENDENCIES.md), then run:
 
 ```sh
-cmake --preset clang-release -B build-clang-dev -DSTUCANVAS_ENABLE_LTO=OFF
-cmake --build build-clang-dev --parallel 6
-ctest --test-dir build-clang-dev --output-on-failure
+./scripts/setup_third_party.sh
 ```
 
-Use `-DSTUCANVAS_USE_PREBUILT_PHYSICS=OFF` on a fresh build directory to force source builds of Jolt, Box2D and IPC Toolkit. IPC Toolkit's first configure can fetch CPM dependencies even though CMake builds the Rust FFI offline. The bootstrap does not deliver prebuilt physics archives; use only archives built with compatible CPU flags, headers and C++ ABI.
+> **NVIDIA SDK Policy**: No proprietary NVIDIA SDKs (OptiX, NGX/DLSS, CUDA) are distributed with this repository. Supply local paths via `-DVORTEX_OPTIX_INCLUDE_DIR=...` and optionally `-DVORTEX_NGX_SDK_DIR=...` when building with local NVIDIA hardware.
 
-## Rust cache
+## 2. Build & Test (Clang and GCC)
 
-SvgX parsing and Typst rendering link to the Rust FFI. Keep it enabled for normal library and example builds. To check the cache without using the network:
+### Clang (Incremental Dev / Full LTO Release)
+
+```sh
+cmake --preset clang-dev
+cmake --build --preset clang-dev
+ctest --preset clang-dev
+```
+
+For full-LTO release builds, replace `clang-dev` with `clang-release`.
+
+### GCC (Incremental Dev / Full LTO Release)
+
+```sh
+cmake --preset gcc-dev
+cmake --build --preset gcc-dev
+ctest --preset gcc-dev
+```
+
+For full-LTO release builds, replace `gcc-dev` with `gcc-release`.
+
+All `buildPresets` use `"jobs": 0` (full CPU core parallelism). Pass `-DSTUCANVAS_USE_PREBUILT_PHYSICS=OFF` on a fresh build directory to build Jolt, Box2D, and IPC Toolkit from source.
+
+## 3. Offline Rust FFI Cache Check
 
 ```sh
 cargo fetch --locked --offline --target x86_64-unknown-linux-gnu \
   --manifest-path rust/ffi_backend/Cargo.toml
 ```
 
-If the cache check fails, rerun the command without `--offline` in the same Cargo environment. CMake runs `cargo build --release --locked --offline` and places the archive under the chosen build directory's `rust-target/` subdirectory. The rest of the initial dependency setup is not guaranteed offline.
+## 4. Reproducible Linux Container SDK
 
-## Optional GPU backends
+Use [`scripts/build_oci_image.sh`](scripts/build_oci_image.sh) and [`docker/Containerfile`](docker/Containerfile) to build a reproducible Linux OCI image (strictly excluding proprietary NVIDIA SDKs) and smoke-test C++23 module consumption with both Clang and GCC:
 
-Run `./scripts/setup_third_party.sh` without the skip flags to include Cycles CUDA/OptiX and NVIDIA Flow. See the platform and CUDA requirements in [DEPENDENCIES.md](DEPENDENCIES.md). The Cycles libraries are selected by the pinned worker checkout's Git submodule; do not substitute the main library's copies of OpenVDB or oneTBB into the worker. Rebuild the worker when changing its IPC protocol or shader-graph format.
+```sh
+./scripts/build_oci_image.sh --compiler clang --build-dir build-clang-dev stucanvas-sdk:clang
+./scripts/build_oci_image.sh --compiler gcc   --build-dir build-gcc-dev   stucanvas-sdk:gcc
+```
 
-For the binary SDK and container, see [docker/README.md](docker/README.md). Record the compiler and C++ library, CMake/Ninja/mold versions, system package versions, Rust lockfile, bootstrap pins, CPU flags, and tested Vulkan/GPU driver versions with binary releases.
+Pin `ARCH_BASE=docker.io/library/archlinux@sha256:...` when calling Buildah/Docker to freeze the base rootfs for byte-level reproducible container builds.

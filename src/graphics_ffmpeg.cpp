@@ -1,4 +1,4 @@
-#include "stucanvas.ffmpeg_impl.h"
+#include "graphics_ffmpeg.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -24,7 +24,7 @@ extern "C" {
 #include <unordered_map>
 #include <vector>
 
-namespace stucanvas::graphics::ffmpeg_bridge {
+namespace stucanvas::graphics::detail::ffmpeg {
 
 namespace {
 
@@ -798,4 +798,4 @@ void FfmpegVulkanEncoderContext::submitAudioSamples(std::uint32_t sessionId,
     }
 }
 
-} // namespace stucanvas::graphics::ffmpeg_bridge
+} // namespace stucanvas::graphics::detail::ffmpeg

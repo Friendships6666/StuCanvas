@@ -1,4 +1,4 @@
-#include "stucanvas.vma_impl.h"
+#include "graphics_vma.h"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +29,7 @@ namespace {
 #include <vk_mem_alloc.h>
 } // namespace
 
-namespace stucanvas::graphics::vma_bridge {
+namespace stucanvas::graphics::detail::vma {
 
 VkResult createAllocator(std::uint32_t vulkanApiVersion,
                          VkPhysicalDevice physicalDevice,
@@ -204,4 +204,4 @@ void calculateStatistics(void* allocator,
     *outAllocationCount = stats.total.statistics.allocationCount;
 }
 
-} // namespace stucanvas::graphics::vma_bridge
+} // namespace stucanvas::graphics::detail::vma

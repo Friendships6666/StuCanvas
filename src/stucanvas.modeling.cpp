@@ -1,11 +1,11 @@
 module;
 
-#include "geometry_artistic_mesh_ops.h"
-#include "geometry_backends.h"
-#include "geometry_cgal_ops.h"
-#include "geometry_manifold_ops.h"
-#include "geometry_occt.h"
-#include "geometry_openvdb_ops.h"
+#include "modeling_sculpt.h"
+#include "modeling_kernels.h"
+#include "modeling_cgal.h"
+#include "modeling_manifold.h"
+#include "modeling_occt.h"
+#include "modeling_openvdb.h"
 
 #include <stuplot/utils/interval.hpp>
 
@@ -23,12 +23,12 @@ module;
 #include <utility>
 #include <vector>
 
-module stucanvas.geometry;
+module stucanvas.modeling;
 
-#include "geometry_svgx_ops.h"
-#include "geometry_vector_path_ops.h"
+#include "modeling_svgx.h"
+#include "modeling_vector_path.h"
 
-namespace stucanvas::geometry {
+namespace stucanvas::modeling {
 
 namespace detail {
 struct OcctShapeHolder {
@@ -566,9 +566,9 @@ Mesh3d Mesh3d::fromImplicit(const ScalarImplicit3DFunc& fn, Point3d boundsMin, P
 Mesh3d Mesh3d::fromImplicit(const ImplicitPlot3DFunc& fn, Point3d boundsMin, Point3d boundsMax, int resolution) {
     ScalarImplicit3DFunc scalarFn = [fn](double x, double y, double z) -> double {
         const auto iv = fn(
-            PlotInterval{StuPlot::Interval<double>{x, x}},
-            PlotInterval{StuPlot::Interval<double>{y, y}},
-            PlotInterval{StuPlot::Interval<double>{z, z}});
+            PlotInterval{interval::Interval<double>{x, x}},
+            PlotInterval{interval::Interval<double>{y, y}},
+            PlotInterval{interval::Interval<double>{z, z}});
         if (iv.intervals.empty()) return 1.0;
         const auto& b = iv.intervals.front();
         return 0.5 * (b.lower + b.upper);
@@ -592,6 +592,21 @@ Mesh3d Mesh3d::fromParametric(const ScalarParametric3DFunc& fn, double uMin, dou
     Mesh3d out;
     assignFromOcctBuffer(g.buf, out.positions_, out.indices_);
     return out;
+}
+
+Mesh3d Mesh3d::fromParametric(const ParametricPlot3DFunc& fn, double uMin, double uMax, double vMin, double vMax, int uSeg, int vSeg) {
+    ScalarParametric3DFunc scalarFn = [fn](double u, double v) -> std::array<double, 3> {
+        const auto res = fn(
+            PlotInterval{interval::Interval<double>{u, u}},
+            PlotInterval{interval::Interval<double>{v, v}});
+        auto mid = [](const PlotInterval& iv) -> double {
+            if (iv.intervals.empty()) return 0.0;
+            const auto& b = iv.intervals.front();
+            return 0.5 * (b.lower + b.upper);
+        };
+        return {mid(res[0]), mid(res[1]), mid(res[2])};
+    };
+    return fromParametric(scalarFn, uMin, uMax, vMin, vMax, uSeg, vSeg);
 }
 
 Mesh3d Mesh3d::extrudeCircle(double radius, double height, int segments) {
@@ -678,7 +693,188 @@ Mesh3d Mesh3d::sweepCircle(Point3d p0, Point3d p1, double radius, int segments) 
 }
 
 Mesh3d Mesh3d::pipe(std::span<const Point3d> spine, double radius, int segments) {
-    return Brep3d::pipe(spine, radius).tessellate(0.01, std::max(0.05, 6.28318530718 / std::max(8, segments)));
+    if (spine.size() < 2U || radius <= 0.0) return {};
+    const int segs = std::max(6, segments);
+
+    auto sub3 = [](Point3d a, Point3d b) -> Point3d { return {a.x - b.x, a.y - b.y, a.z - b.z}; };
+    auto add3 = [](Point3d a, Point3d b) -> Point3d { return {a.x + b.x, a.y + b.y, a.z + b.z}; };
+    auto mul3 = [](Point3d a, double s) -> Point3d { return {a.x * s, a.y * s, a.z * s}; };
+    auto dot3 = [](Point3d a, Point3d b) -> double { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    auto cross3 = [](Point3d a, Point3d b) -> Point3d {
+        return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+    };
+    auto len3 = [&](Point3d a) -> double { return std::sqrt(dot3(a, a)); };
+    auto norm3 = [&](Point3d a) -> Point3d {
+        const double l = len3(a);
+        return (l > 1e-12) ? Point3d{a.x / l, a.y / l, a.z / l} : Point3d{0.0, 1.0, 0.0};
+    };
+
+    // 1. Clean consecutive duplicate points and detect closed loop
+    std::vector<Point3d> ctrl;
+    ctrl.reserve(spine.size());
+    for (const auto& p : spine) {
+        if (ctrl.empty() || len3(sub3(p, ctrl.back())) > 1e-9) {
+            ctrl.push_back(p);
+        }
+    }
+    if (ctrl.size() < 2U) return {};
+    bool closed = false;
+    if (ctrl.size() >= 3U && len3(sub3(ctrl.front(), ctrl.back())) < 1e-6) {
+        closed = true;
+        ctrl.pop_back();
+    }
+    if (ctrl.size() < 2U) return {};
+
+    // 2. Overshoot-free quadratic corner filleting so bends are smooth without Runge overshoot
+    std::vector<Point3d> path;
+    constexpr int kCornerSubdivs = 6;
+    if (ctrl.size() == 2U && !closed) {
+        path = ctrl;
+    } else {
+        const std::size_t n = ctrl.size();
+        path.reserve(n * (kCornerSubdivs + 2U));
+        if (!closed) path.push_back(ctrl.front());
+        const std::size_t startIdx = closed ? 0U : 1U;
+        const std::size_t endIdx = closed ? n : (n - 1U);
+        for (std::size_t i = startIdx; i < endIdx; ++i) {
+            const Point3d pPrev = ctrl[(i + n - 1U) % n];
+            const Point3d pCurr = ctrl[i];
+            const Point3d pNext = ctrl[(i + 1U) % n];
+            const Point3d vIn = sub3(pCurr, pPrev);
+            const Point3d vOut = sub3(pNext, pCurr);
+            const double lIn = len3(vIn);
+            const double lOut = len3(vOut);
+            if (lIn < 1e-9 || lOut < 1e-9) continue;
+            const Point3d dIn = mul3(vIn, 1.0 / lIn);
+            const Point3d dOut = mul3(vOut, 1.0 / lOut);
+            if (dot3(dIn, dOut) > 0.9995) {
+                path.push_back(pCurr);
+                continue;
+            }
+            const double fillet = std::min({lIn * 0.35, lOut * 0.35, radius * 2.5});
+            const Point3d q0 = sub3(pCurr, mul3(dIn, fillet));
+            const Point3d q2 = add3(pCurr, mul3(dOut, fillet));
+            for (int k = 0; k <= kCornerSubdivs; ++k) {
+                const double t = static_cast<double>(k) / static_cast<double>(kCornerSubdivs);
+                const double u = 1.0 - t;
+                const Point3d pt = add3(add3(mul3(q0, u * u), mul3(pCurr, 2.0 * u * t)), mul3(q2, t * t));
+                if (path.empty() || len3(sub3(pt, path.back())) > 1e-9) {
+                    path.push_back(pt);
+                }
+            }
+        }
+        if (!closed) {
+            if (path.empty() || len3(sub3(ctrl.back(), path.back())) > 1e-9) {
+                path.push_back(ctrl.back());
+            }
+        }
+    }
+    const std::size_t m = path.size();
+    if (m < 2U) return {};
+
+    // 3. Rotation-Minimizing Frames (Parallel Transport) along path
+    std::vector<Point3d> tangents(m);
+    for (std::size_t i = 0; i < m; ++i) {
+        if (closed) {
+            tangents[i] = norm3(sub3(path[(i + 1U) % m], path[(i + m - 1U) % m]));
+        } else if (i == 0U) {
+            tangents[i] = norm3(sub3(path[1U], path[0U]));
+        } else if (i + 1U == m) {
+            tangents[i] = norm3(sub3(path[m - 1U], path[m - 2U]));
+        } else {
+            tangents[i] = norm3(sub3(path[i + 1U], path[i - 1U]));
+        }
+    }
+
+    std::vector<Point3d> normals(m);
+    std::vector<Point3d> binormals(m);
+    const Point3d ref = (std::abs(tangents[0].y) < 0.9) ? Point3d{0.0, 1.0, 0.0} : Point3d{1.0, 0.0, 0.0};
+    normals[0] = norm3(cross3(ref, tangents[0]));
+    binormals[0] = norm3(cross3(tangents[0], normals[0]));
+
+    for (std::size_t i = 1; i < m; ++i) {
+        const Point3d tPrev = tangents[i - 1U];
+        const Point3d tCurr = tangents[i];
+        const Point3d axis = cross3(tPrev, tCurr);
+        const double sinA = len3(axis);
+        if (sinA > 1e-10) {
+            const Point3d kAxis = mul3(axis, 1.0 / sinA);
+            const double cosA = std::clamp(dot3(tPrev, tCurr), -1.0, 1.0);
+            const Point3d n0 = normals[i - 1U];
+            // Rodrigues' rotation formula
+            const Point3d kCrossN = cross3(kAxis, n0);
+            const double kDotN = dot3(kAxis, n0);
+            normals[i] = norm3(add3(add3(mul3(n0, cosA), mul3(kCrossN, sinA)), mul3(kAxis, kDotN * (1.0 - cosA))));
+        } else {
+            normals[i] = normals[i - 1U];
+        }
+        // Re-orthogonalize against tCurr
+        normals[i] = norm3(sub3(normals[i], mul3(tCurr, dot3(normals[i], tCurr))));
+        binormals[i] = norm3(cross3(tCurr, normals[i]));
+    }
+
+    // Twist closure correction for closed loops
+    double twistCorrection = 0.0;
+    if (closed) {
+        const Point3d nEnd = normals.back();
+        const Point3d t0 = tangents.front();
+        const Point3d nEndProj = norm3(sub3(nEnd, mul3(t0, dot3(nEnd, t0))));
+        const double cosT = std::clamp(dot3(nEndProj, normals.front()), -1.0, 1.0);
+        const double sinT = dot3(cross3(nEndProj, normals.front()), t0);
+        twistCorrection = std::atan2(sinT, cosT);
+    }
+
+    // 4. Emit ring vertices & watertight triangle indices
+    const std::size_t ringVerts = static_cast<std::size_t>(segs);
+    std::vector<Point3d> positions;
+    positions.reserve(m * ringVerts + (closed ? 0U : 2U));
+    for (std::size_t i = 0; i < m; ++i) {
+        const double twist = closed ? (twistCorrection * static_cast<double>(i) / static_cast<double>(m)) : 0.0;
+        for (int s = 0; s < segs; ++s) {
+            const double theta = 2.0 * kPi * static_cast<double>(s) / static_cast<double>(segs) + twist;
+            const double ct = std::cos(theta);
+            const double st = std::sin(theta);
+            const Point3d radial = add3(mul3(normals[i], ct * radius), mul3(binormals[i], st * radius));
+            positions.push_back(add3(path[i], radial));
+        }
+    }
+
+    std::vector<std::uint32_t> indices;
+    const std::size_t segCount = closed ? m : (m - 1U);
+    indices.reserve(segCount * ringVerts * 6U + (closed ? 0U : ringVerts * 6U));
+    for (std::size_t i = 0; i < segCount; ++i) {
+        const std::uint32_t r0 = static_cast<std::uint32_t>(i * ringVerts);
+        const std::uint32_t r1 = static_cast<std::uint32_t>(((i + 1U) % m) * ringVerts);
+        for (std::size_t s = 0; s < ringVerts; ++s) {
+            const std::uint32_t sNext = static_cast<std::uint32_t>((s + 1U) % ringVerts);
+            const std::uint32_t a = r0 + static_cast<std::uint32_t>(s);
+            const std::uint32_t b = r0 + sNext;
+            const std::uint32_t c = r1 + sNext;
+            const std::uint32_t d = r1 + static_cast<std::uint32_t>(s);
+            indices.push_back(a); indices.push_back(b); indices.push_back(c);
+            indices.push_back(a); indices.push_back(c); indices.push_back(d);
+        }
+    }
+
+    if (!closed) {
+        const std::uint32_t startCenter = static_cast<std::uint32_t>(positions.size());
+        positions.push_back(path.front());
+        const std::uint32_t endCenter = static_cast<std::uint32_t>(positions.size());
+        positions.push_back(path.back());
+        const std::uint32_t lastRing = static_cast<std::uint32_t>((m - 1U) * ringVerts);
+        for (std::size_t s = 0; s < ringVerts; ++s) {
+            const std::uint32_t sNext = static_cast<std::uint32_t>((s + 1U) % ringVerts);
+            indices.push_back(startCenter);
+            indices.push_back(sNext);
+            indices.push_back(static_cast<std::uint32_t>(s));
+
+            indices.push_back(endCenter);
+            indices.push_back(lastRing + static_cast<std::uint32_t>(s));
+            indices.push_back(lastRing + sNext);
+        }
+    }
+
+    return Mesh3d::fromRaw(positions, indices);
 }
 
 Mesh3d Mesh3d::triangulate2d(std::span<const std::vector<Point2d>> rings) {
@@ -1422,6 +1618,204 @@ GeometryMetrics3d Mesh3d::measure() const {
     return m;
 }
 
+Mesh3d Mesh3d::fromPointCloud(std::span<const Point3d> points, double relativeAlpha, double relativeOffset) {
+    if (points.size() < 4U) return {};
+    std::vector<double> flat;
+    flat.reserve(points.size() * 3U);
+    for (const auto& p : points) {
+        flat.push_back(p.x);
+        flat.push_back(p.y);
+        flat.push_back(p.z);
+    }
+    ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
+    checkStatus(sc_cgal_alpha_wrap_points3(flat.data(), points.size(), relativeAlpha, relativeOffset, &g.buf), "Mesh3d::fromPointCloud");
+    Mesh3d out{};
+    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    return out;
+}
+
+Mesh3d Mesh3d::fromAdvancingFront(std::span<const Point3d> points, double radiusRatioBound, double beta) {
+    if (points.size() < 3U) return {};
+    std::vector<double> flat;
+    flat.reserve(points.size() * 3U);
+    for (const auto& p : points) {
+        flat.push_back(p.x);
+        flat.push_back(p.y);
+        flat.push_back(p.z);
+    }
+    ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
+    checkStatus(sc_cgal_advancing_front_points3(flat.data(), points.size(), radiusRatioBound, beta, &g.buf), "Mesh3d::fromAdvancingFront");
+    Mesh3d out{};
+    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    return out;
+}
+
+Mesh3d PointCloud3d::toMesh(double relativeAlpha, double relativeOffset) const {
+    return Mesh3d::fromPointCloud(points_, relativeAlpha, relativeOffset);
+}
+
+Mesh3d PointCloud3d::toAdvancingFrontMesh(double radiusRatioBound, double beta) const {
+    return Mesh3d::fromAdvancingFront(points_, radiusRatioBound, beta);
+}
+
+void Mesh3d::applyClipImpl(Plane3d plane, bool closeClip) {
+    flushTransform();
+    ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
+    checkStatus(sc_cgal_clip_plane_mesh3(
+        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        plane.origin.x, plane.origin.y, plane.origin.z,
+        plane.normal.x, plane.normal.y, plane.normal.z,
+        closeClip ? 1U : 0U, &g.buf), "Mesh3d::clip");
+    assignFromBuffer(g.buf, positions_, indices_);
+}
+
+void Mesh3d::applyCorefineClipImpl(const Mesh3d& clipper, bool closeClip) {
+    flushTransform();
+    const auto bPos = clipper.positions();
+    ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
+    checkStatus(sc_cgal_clip_mesh_by_mesh3(
+        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        bPos.data(), bPos.size() / 3U, clipper.indices().data(), clipper.triangleCount(),
+        closeClip ? 1U : 0U, &g.buf), "Mesh3d::corefineClip");
+    assignFromBuffer(g.buf, positions_, indices_);
+}
+
+void Mesh3d::applyAlphaWrapImpl(double relativeAlpha, double relativeOffset) {
+    flushTransform();
+    ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
+    checkStatus(sc_cgal_alpha_wrap_mesh3(
+        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        relativeAlpha, relativeOffset, &g.buf), "Mesh3d::alphaWrap");
+    assignFromBuffer(g.buf, positions_, indices_);
+}
+
+void Mesh3d::applyOptimalBoundingBoxImpl() {
+    flushTransform();
+    ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
+    checkStatus(sc_cgal_optimal_bounding_box_mesh3(
+        positions_.data(), vertexCount(), indices_.data(), triangleCount(), &g.buf), "Mesh3d::optimalBoundingBox");
+    assignFromBuffer(g.buf, positions_, indices_);
+}
+
+void Mesh3d::applyTangentialRelaxImpl(int iterations) {
+    flushTransform();
+    ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
+    checkStatus(sc_cgal_tangential_relax_mesh3(
+        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        static_cast<std::uint32_t>(std::max(1, iterations)), &g.buf), "Mesh3d::tangentialRelax");
+    assignFromBuffer(g.buf, positions_, indices_);
+}
+
+void Mesh3d::applyGeodesicDistanceAttributeImpl(Point3d sourcePoint, std::string attrName) {
+    flushTransform();
+    const std::size_t n = vertexCount();
+    if (n == 0U || triangleCount() == 0U) return;
+    std::vector<float> dists(n, 0.0f);
+    checkStatus(sc_cgal_geodesic_distances_mesh3(
+        positions_.data(), n, indices_.data(), triangleCount(),
+        sourcePoint.x, sourcePoint.y, sourcePoint.z, dists.data()), "Mesh3d::geodesicDistanceAttribute");
+    setAttributeImpl(MeshNamedAttribute{
+        .name = std::move(attrName),
+        .kind = MeshAttributeKind::Float,
+        .data = std::move(dists),
+    });
+}
+
+void Mesh3d::applySdfSegmentationImpl(std::uint32_t clusters, double smoothingLambda, std::string attrName) {
+    flushTransform();
+    const std::size_t n = vertexCount();
+    if (n == 0U || triangleCount() == 0U) return;
+    std::vector<float> segs(n, 0.0f);
+    std::uint32_t nSegs = 0U;
+    checkStatus(sc_cgal_sdf_segmentation_mesh3(
+        positions_.data(), n, indices_.data(), triangleCount(),
+        clusters, smoothingLambda, segs.data(), &nSegs), "Mesh3d::sdfSegmentation");
+    setAttributeImpl(MeshNamedAttribute{
+        .name = std::move(attrName),
+        .kind = MeshAttributeKind::Float,
+        .data = std::move(segs),
+    });
+}
+
+bool Mesh3d::contains(Point3d pt) const {
+    const auto pos = positions();
+    std::uint8_t inside = 0U;
+    double sd = 0.0;
+    checkStatus(sc_cgal_signed_distance_mesh3(
+        pos.data(), pos.size() / 3U, indices_.data(), triangleCount(),
+        pt.x, pt.y, pt.z, &inside, &sd), "Mesh3d::contains");
+    return inside != 0U;
+}
+
+double Mesh3d::signedDistance(Point3d pt) const {
+    const auto pos = positions();
+    std::uint8_t inside = 0U;
+    double sd = 0.0;
+    checkStatus(sc_cgal_signed_distance_mesh3(
+        pos.data(), pos.size() / 3U, indices_.data(), triangleCount(),
+        pt.x, pt.y, pt.z, &inside, &sd), "Mesh3d::signedDistance");
+    return sd;
+}
+
+double Mesh3d::hausdorffDistance(const Mesh3d& other) const {
+    const auto posA = positions();
+    const auto posB = other.positions();
+    double dist = 0.0;
+    checkStatus(sc_cgal_hausdorff_distance_mesh3(
+        posA.data(), posA.size() / 3U, indices_.data(), triangleCount(),
+        posB.data(), posB.size() / 3U, other.indices().data(), other.triangleCount(),
+        &dist), "Mesh3d::hausdorffDistance");
+    return dist;
+}
+
+std::vector<Mesh3d> Mesh3d::extractComponents() const {
+    const auto pos = positions();
+    ScMeshListBuffer list{};
+    struct ListGuard {
+        ScMeshListBuffer* p;
+        ~ListGuard() { sc_cgal_release_mesh_list(p); }
+    } guard{&list};
+    checkStatus(sc_cgal_split_components_mesh3(
+        pos.data(), pos.size() / 3U, indices_.data(), triangleCount(), &list), "Mesh3d::extractComponents");
+    std::vector<Mesh3d> out;
+    out.reserve(static_cast<std::size_t>(list.count));
+    for (std::uint64_t i = 0; i < list.count; ++i) {
+        Mesh3d part{};
+        assignFromBuffer(list.meshes[i], part.positions_, part.indices_);
+        part.art_ = art_;
+        out.push_back(std::move(part));
+    }
+    return out;
+}
+
+std::vector<Polyline3d> Mesh3d::extractSkeleton() const {
+    const auto pos = positions();
+    ScPolylineListBuffer list{};
+    struct PolyGuard {
+        ScPolylineListBuffer* p;
+        ~PolyGuard() { sc_cgal_release_polyline_list(p); }
+    } guard{&list};
+    checkStatus(sc_cgal_extract_skeleton_mesh3(
+        pos.data(), pos.size() / 3U, indices_.data(), triangleCount(), &list), "Mesh3d::extractSkeleton");
+    std::vector<Polyline3d> out;
+    out.reserve(static_cast<std::size_t>(list.polyline_count));
+    for (std::uint64_t i = 0; i < list.polyline_count; ++i) {
+        const std::uint64_t beg = list.polyline_offsets[i];
+        const std::uint64_t end = list.polyline_offsets[i + 1U];
+        std::vector<Point3d> pts;
+        pts.reserve(static_cast<std::size_t>(end - beg));
+        for (std::uint64_t k = beg; k < end; ++k) {
+            pts.push_back({
+                list.points_xyz[k * 3U + 0U],
+                list.points_xyz[k * 3U + 1U],
+                list.points_xyz[k * 3U + 2U],
+            });
+        }
+        out.push_back(Polyline3d::fromPoints(std::move(pts)));
+    }
+    return out;
+}
+
 Brep3d Mesh3d::toBrep(double tolerance) const {
     return Brep3d::fromMesh(*this, tolerance);
 }
@@ -2064,6 +2458,16 @@ void applyStrokeOnlyStyle(stucanvas::svgx::SvgXDocument& doc, stucanvas::svgx::S
         }
     });
 }
+
+void applyFillOnlyStyle(stucanvas::svgx::SvgXDocument& doc, stucanvas::svgx::SvgXColor fill) {
+    doc.forEach([&](stucanvas::svgx::SvgXNode& node) {
+        if (node.kind() == stucanvas::svgx::SvgXNodeKind::Path) {
+            node.setFillColor(fill);
+            node.setStrokeColor({0, 0, 0, 0});
+            node.setStrokeWidth(0.0);
+        }
+    });
+}
 } // namespace
 
 SvgX2d SvgX2d::fromCircle(const Circle2d& c, stucanvas::svgx::SvgXColor stroke, double strokeWidth) {
@@ -2106,15 +2510,13 @@ SvgX2d SvgX2d::fromRectangle(const Rectangle2d& r, stucanvas::svgx::SvgXColor st
 }
 
 SvgX2d SvgX2d::fromSegment(const Segment2d& s, stucanvas::svgx::SvgXColor stroke, double strokeWidth) {
-    LineSegments2d segs{};
-    segs.segments.push_back(s);
-    return fromLineSegments(segs, stroke, strokeWidth);
+    return fromLineSegments(LineSegments2d::fromSegments(std::vector<Segment2d>{s}), stroke, strokeWidth);
 }
 
 SvgX2d SvgX2d::fromLineSegments(const LineSegments2d& segs, stucanvas::svgx::SvgXColor stroke, double strokeWidth) {
     SvgXFlattenedContours fc{};
     double maxX = 1.0, maxY = 1.0;
-    for (const auto& s : segs.segments) {
+    for (const auto& s : segs.segments()) {
         maxX = std::max({maxX, s.a.x, s.b.x});
         maxY = std::max({maxY, s.a.y, s.b.y});
         fc.contours.push_back({{s.a.x, s.a.y}, {s.b.x, s.b.y}});
@@ -2127,6 +2529,44 @@ SvgX2d SvgX2d::fromLineSegments(const LineSegments2d& segs, stucanvas::svgx::Svg
     auto doc = detail::createSvgXFromContours(fc);
     applyStrokeOnlyStyle(doc, stroke, strokeWidth);
     return SvgX2d(std::move(doc));
+}
+
+SvgX2d SvgX2d::fromPointCloud(const PointCloud2d& cloud, double pointRadius, stucanvas::svgx::SvgXColor fill) {
+    SvgXFlattenedContours fc{};
+    const double r = std::max(1e-4, pointRadius);
+    double maxX = 1.0, maxY = 1.0;
+    constexpr int kSteps = 12;
+    fc.contours.reserve(cloud.points().size());
+    fc.closed.reserve(cloud.points().size());
+    fc.pathRingCounts.reserve(cloud.points().size());
+    fc.pathFillRules.reserve(cloud.points().size());
+    for (const auto& pt : cloud.points()) {
+        maxX = std::max(maxX, pt.x + r);
+        maxY = std::max(maxY, pt.y + r);
+        std::vector<std::array<double, 2>> ring;
+        ring.reserve(kSteps);
+        for (int i = 0; i < kSteps; ++i) {
+            const double a = 2.0 * kPi * static_cast<double>(i) / static_cast<double>(kSteps);
+            ring.push_back({pt.x + r * std::cos(a), pt.y + r * std::sin(a)});
+        }
+        fc.contours.push_back(std::move(ring));
+        fc.closed.push_back(true);
+        fc.pathRingCounts.push_back(1U);
+        fc.pathFillRules.push_back(0U);
+    }
+    fc.width = maxX + 4.0;
+    fc.height = maxY + 4.0;
+    auto doc = detail::createSvgXFromContours(fc);
+    applyFillOnlyStyle(doc, fill);
+    return SvgX2d(std::move(doc));
+}
+
+SvgX2d SvgX2d::fromImplicitContour(const ScalarImplicit2DFunc& fn, Rectangle2d domain, int resolution, stucanvas::svgx::SvgXColor stroke, double strokeWidth) {
+    return LineSegments2d::fromImplicitContour(fn, domain, resolution).toSvgX(stroke, strokeWidth);
+}
+
+SvgX2d SvgX2d::fromParametricCurve(const ScalarParametric2DFunc& fn, double tMin, double tMax, int samples, stucanvas::svgx::SvgXColor stroke, double strokeWidth) {
+    return LineSegments2d::fromParametricCurve(fn, tMin, tMax, samples).toSvgX(stroke, strokeWidth);
 }
 
 void SvgX2d::applyTransformImpl(const stucanvas::svgx::SvgXTransform& tx, std::string_view targetId, bool replaceExisting) {
@@ -2391,29 +2831,29 @@ SvgXFlattenedContours SvgX2d::flatten(std::uint32_t curveSubdivisions, bool expa
 
 LineSegments2d SvgX2d::toLineSegments(std::uint32_t curveSubdivisions) const {
     const auto fc = flatten(curveSubdivisions, false);
-    LineSegments2d out{};
+    std::vector<Segment2d> segs{};
     for (std::size_t i = 0; i < fc.contours.size(); ++i) {
         const auto& c = fc.contours[i];
         if (c.size() < 2) continue;
         for (std::size_t j = 0; j + 1 < c.size(); ++j) {
-            out.segments.push_back({{c[j][0], c[j][1]}, {c[j + 1][0], c[j + 1][1]}});
+            segs.push_back({{c[j][0], c[j][1]}, {c[j + 1][0], c[j + 1][1]}});
         }
         if (i < fc.closed.size() && fc.closed[i] && c.size() >= 3) {
-            out.segments.push_back({{c.back()[0], c.back()[1]}, {c.front()[0], c.front()[1]}});
+            segs.push_back({{c.back()[0], c.back()[1]}, {c.front()[0], c.front()[1]}});
         }
     }
-    return out;
+    return LineSegments2d::fromSegments(std::move(segs));
 }
 
 PointCloud2d SvgX2d::toPointCloud(std::uint32_t curveSubdivisions) const {
     const auto fc = flatten(curveSubdivisions, false);
-    PointCloud2d out{};
+    std::vector<Point2d> pts{};
     for (const auto& c : fc.contours) {
         for (const auto& pt : c) {
-            out.points.push_back({pt[0], pt[1]});
+            pts.push_back({pt[0], pt[1]});
         }
     }
-    return out;
+    return PointCloud2d::fromPoints(std::move(pts));
 }
 
 Mesh2d SvgX2d::toMesh2d(std::uint32_t curveSubdivisions) const {
@@ -2432,13 +2872,13 @@ Mesh2d SvgX2d::toMesh2d(std::uint32_t curveSubdivisions) const {
         xy.data(), ringCounts.data(),
         fc.pathRingCounts.data(), fc.pathFillRules.data(),
         static_cast<std::uint32_t>(fc.pathRingCounts.size()), &g.buf), "SvgX2d::toMesh2d");
-    Mesh2d out{};
-    out.positions.reserve(g.buf.vertex_count);
+    std::vector<Point2d> positions{};
+    positions.reserve(g.buf.vertex_count);
     for (std::uint64_t i = 0; i < g.buf.vertex_count; ++i) {
-        out.positions.push_back({g.buf.positions_xyz[i * 3], g.buf.positions_xyz[i * 3 + 1]});
+        positions.push_back({g.buf.positions_xyz[i * 3], g.buf.positions_xyz[i * 3 + 1]});
     }
-    out.indices.assign(g.buf.triangle_indices, g.buf.triangle_indices + g.buf.triangle_count * 3U);
-    return out;
+    std::vector<std::uint32_t> indices(g.buf.triangle_indices, g.buf.triangle_indices + g.buf.triangle_count * 3U);
+    return Mesh2d::fromRaw(std::move(positions), std::move(indices));
 }
 
 Mesh3d SvgX2d::toMesh3d(double height, std::uint32_t curveSubdivisions) const {
@@ -2624,7 +3064,29 @@ Point2d pointOnObject(const Segment2d& seg, double t) {
     return {seg.a.x + t * (seg.b.x - seg.a.x), seg.a.y + t * (seg.b.y - seg.a.y)};
 }
 
-PointCloud2d implicitPlot2(const ImplicitPlot2DFunc& fn, Rectangle2d domain, int resolution) {
+// ============================================================================
+// Discrete & Plotting FBIP Implementations
+// ============================================================================
+
+namespace {
+Point2d rotatePoint2d(Point2d p, Point2d pivot, double c, double s) noexcept {
+    const double dx = p.x - pivot.x;
+    const double dy = p.y - pivot.y;
+    return {pivot.x + dx * c - dy * s, pivot.y + dx * s + dy * c};
+}
+} // namespace
+
+PointCloud2d PointCloud2d::fromPoints(std::vector<Point2d> points) {
+    PointCloud2d out{};
+    out.points_ = std::move(points);
+    return out;
+}
+
+PointCloud2d PointCloud2d::fromPoints(std::span<const Point2d> points) {
+    return fromPoints(std::vector<Point2d>(points.begin(), points.end()));
+}
+
+PointCloud2d PointCloud2d::fromImplicit(const ImplicitPlot2DFunc& fn, Rectangle2d domain, int resolution) {
     const int res = std::max(4, resolution);
     const double dx = (domain.maximum.x - domain.minimum.x) / static_cast<double>(res);
     const double dy = (domain.maximum.y - domain.minimum.y) / static_cast<double>(res);
@@ -2632,40 +3094,100 @@ PointCloud2d implicitPlot2(const ImplicitPlot2DFunc& fn, Rectangle2d domain, int
     for (int iy = 0; iy < res; ++iy) {
         const double y0 = domain.minimum.y + static_cast<double>(iy) * dy;
         const double y1 = y0 + dy;
-        const PlotInterval py{StuPlot::Interval<double>{y0, y1}};
+        const PlotInterval py{interval::Interval<double>{y0, y1}};
         for (int ix = 0; ix < res; ++ix) {
             const double x0 = domain.minimum.x + static_cast<double>(ix) * dx;
             const double x1 = x0 + dx;
-            const PlotInterval px{StuPlot::Interval<double>{x0, x1}};
+            const PlotInterval px{interval::Interval<double>{x0, x1}};
             const auto iv = fn(px, py);
             const bool hasZero = std::any_of(iv.intervals.begin(), iv.intervals.end(),
                 [](const auto& b) { return b.lower <= 0.0 && b.upper >= 0.0; });
             if (hasZero) {
-                out.points.push_back({0.5 * (x0 + x1), 0.5 * (y0 + y1)});
+                out.points_.push_back({0.5 * (x0 + x1), 0.5 * (y0 + y1)});
             }
         }
     }
     return out;
 }
 
-PointCloud2d parametricPlot2(const ParametricPlot2DFunc& fn, double tMin, double tMax, int samples) {
+PointCloud2d PointCloud2d::fromParametric(const ParametricPlot2DFunc& fn, double tMin, double tMax, int samples) {
     const int n = std::max(2, samples);
     PointCloud2d out{};
-    out.points.reserve(static_cast<std::size_t>(n));
+    out.points_.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
         const double t0 = tMin + (tMax - tMin) * static_cast<double>(i) / static_cast<double>(n);
         const double t1 = tMin + (tMax - tMin) * static_cast<double>(i + 1) / static_cast<double>(n);
-        const auto res = fn(PlotInterval{StuPlot::Interval<double>{t0, t1}});
+        const auto res = fn(PlotInterval{interval::Interval<double>{t0, t1}});
         if (!res[0].intervals.empty() && !res[1].intervals.empty()) {
             const auto& bx = res[0].intervals.front();
             const auto& by = res[1].intervals.front();
-            out.points.push_back({0.5 * (bx.lower + bx.upper), 0.5 * (by.lower + by.upper)});
+            out.points_.push_back({0.5 * (bx.lower + bx.upper), 0.5 * (by.lower + by.upper)});
         }
     }
     return out;
 }
 
-LineSegments2d implicitContour2(const ScalarImplicit2DFunc& fn, Rectangle2d domain, int resolution) {
+PointCloud2d PointCloud2d::merge(std::span<const PointCloud2d> items) {
+    PointCloud2d out{};
+    std::size_t total = 0U;
+    for (const auto& item : items) total += item.points_.size();
+    out.points_.reserve(total);
+    for (const auto& item : items) {
+        out.points_.insert(out.points_.end(), item.points_.begin(), item.points_.end());
+    }
+    return out;
+}
+
+void PointCloud2d::applyTranslateImpl(Point2d delta) {
+    for (auto& p : points_) {
+        p.x += delta.x;
+        p.y += delta.y;
+    }
+}
+
+void PointCloud2d::applyRotateAroundImpl(Point2d pivot, double angleDeg) {
+    const double rad = angleDeg * kDegToRad;
+    const double c = std::cos(rad);
+    const double s = std::sin(rad);
+    for (auto& p : points_) {
+        p = rotatePoint2d(p, pivot, c, s);
+    }
+}
+
+void PointCloud2d::applyScaleImpl(Point2d factors) {
+    for (auto& p : points_) {
+        p.x *= factors.x;
+        p.y *= factors.y;
+    }
+}
+
+Rectangle2d PointCloud2d::bounds() const noexcept {
+    if (points_.empty()) return {};
+    Rectangle2d b{points_.front(), points_.front()};
+    for (const auto& p : points_) {
+        b.minimum.x = std::min(b.minimum.x, p.x);
+        b.minimum.y = std::min(b.minimum.y, p.y);
+        b.maximum.x = std::max(b.maximum.x, p.x);
+        b.maximum.y = std::max(b.maximum.y, p.y);
+    }
+    return b;
+}
+
+SvgX2d PointCloud2d::toSvgX(double pointRadius, stucanvas::svgx::SvgXColor fill) const {
+    return SvgX2d::fromPointCloud(*this, pointRadius, fill);
+}
+
+LineSegments2d LineSegments2d::fromSegments(std::vector<Segment2d> segments) {
+    LineSegments2d out{};
+    out.segments_ = std::move(segments);
+    return out;
+}
+
+LineSegments2d LineSegments2d::fromSegments(std::span<const Segment2d> segments) {
+    return fromSegments(std::vector<Segment2d>(segments.begin(), segments.end()));
+}
+
+LineSegments2d LineSegments2d::fromImplicitContour(const ScalarImplicit2DFunc& fn, Rectangle2d domain, int resolution) {
     struct Ctx { const ScalarImplicit2DFunc* fn; };
     Ctx ctx{&fn};
     auto eval = [](double x, double y, void* u) -> double {
@@ -2677,29 +3199,29 @@ LineSegments2d implicitContour2(const ScalarImplicit2DFunc& fn, Rectangle2d doma
     checkStatus(sc_manifold_implicit_contour_2d(
         eval, &ctx,
         domain.minimum.x, domain.maximum.x, domain.minimum.y, domain.maximum.y,
-        edgeLen, 0.0, &g.buf), "implicitContour2");
+        edgeLen, 0.0, &g.buf), "LineSegments2d::fromImplicitContour");
     LineSegments2d out{};
-    out.segments.reserve(g.buf.count);
+    out.segments_.reserve(g.buf.count);
     for (std::uint64_t i = 0; i < g.buf.count; ++i) {
         const std::uint64_t base = i * 4U;
-        out.segments.push_back({{g.buf.coords[base], g.buf.coords[base + 1]}, {g.buf.coords[base + 2], g.buf.coords[base + 3]}});
+        out.segments_.push_back({{g.buf.coords[base], g.buf.coords[base + 1]}, {g.buf.coords[base + 2], g.buf.coords[base + 3]}});
     }
     return out;
 }
 
-LineSegments2d parametricCurve2(const ScalarParametric2DFunc& fn, double tMin, double tMax, int samples) {
+LineSegments2d LineSegments2d::fromParametricCurve(const ScalarParametric2DFunc& fn, double tMin, double tMax, int samples) {
     struct Ctx { const ScalarParametric2DFunc* fn; };
     Ctx ctx{&fn};
     auto evalX = [](double t, void* u) -> double { return (*static_cast<Ctx*>(u)->fn)(t)[0]; };
     auto evalY = [](double t, void* u) -> double { return (*static_cast<Ctx*>(u)->fn)(t)[1]; };
     ScPointListGuard g{{}, sc_occt_release_points};
-    checkStatus(sc_occt_parametric_curve_2d(evalX, evalY, &ctx, tMin, tMax, static_cast<std::uint32_t>(std::max(2, samples)), 0.005, &g.buf), "parametricCurve2");
+    checkStatus(sc_occt_parametric_curve_2d(evalX, evalY, &ctx, tMin, tMax, static_cast<std::uint32_t>(std::max(2, samples)), 0.005, &g.buf), "LineSegments2d::fromParametricCurve");
     LineSegments2d out{};
     const std::uint64_t ptCount = g.buf.count;
     if (ptCount >= 2U) {
-        out.segments.reserve(ptCount - 1U);
+        out.segments_.reserve(ptCount - 1U);
         for (std::uint64_t i = 0; i + 1 < ptCount; ++i) {
-            out.segments.push_back({
+            out.segments_.push_back({
                 {g.buf.coords[i * 3], g.buf.coords[i * 3 + 1]},
                 {g.buf.coords[(i + 1) * 3], g.buf.coords[(i + 1) * 3 + 1]}
             });
@@ -2708,7 +3230,82 @@ LineSegments2d parametricCurve2(const ScalarParametric2DFunc& fn, double tMin, d
     return out;
 }
 
-PointCloud3d implicitPlot3(const ImplicitPlot3DFunc& fn, Point3d boundsMin, Point3d boundsMax, int resolution) {
+LineSegments2d LineSegments2d::merge(std::span<const LineSegments2d> items) {
+    LineSegments2d out{};
+    std::size_t total = 0U;
+    for (const auto& item : items) total += item.segments_.size();
+    out.segments_.reserve(total);
+    for (const auto& item : items) {
+        out.segments_.insert(out.segments_.end(), item.segments_.begin(), item.segments_.end());
+    }
+    return out;
+}
+
+void LineSegments2d::applyTranslateImpl(Point2d delta) {
+    for (auto& s : segments_) {
+        s.a.x += delta.x;
+        s.a.y += delta.y;
+        s.b.x += delta.x;
+        s.b.y += delta.y;
+    }
+}
+
+void LineSegments2d::applyRotateAroundImpl(Point2d pivot, double angleDeg) {
+    const double rad = angleDeg * kDegToRad;
+    const double c = std::cos(rad);
+    const double s = std::sin(rad);
+    for (auto& seg : segments_) {
+        seg.a = rotatePoint2d(seg.a, pivot, c, s);
+        seg.b = rotatePoint2d(seg.b, pivot, c, s);
+    }
+}
+
+void LineSegments2d::applyScaleImpl(Point2d factors) {
+    for (auto& s : segments_) {
+        s.a.x *= factors.x;
+        s.a.y *= factors.y;
+        s.b.x *= factors.x;
+        s.b.y *= factors.y;
+    }
+}
+
+Rectangle2d LineSegments2d::bounds() const noexcept {
+    if (segments_.empty()) return {};
+    Rectangle2d b{segments_.front().a, segments_.front().a};
+    for (const auto& s : segments_) {
+        b.minimum.x = std::min({b.minimum.x, s.a.x, s.b.x});
+        b.minimum.y = std::min({b.minimum.y, s.a.y, s.b.y});
+        b.maximum.x = std::max({b.maximum.x, s.a.x, s.b.x});
+        b.maximum.y = std::max({b.maximum.y, s.a.y, s.b.y});
+    }
+    return b;
+}
+
+SvgX2d LineSegments2d::toSvgX(stucanvas::svgx::SvgXColor stroke, double strokeWidth) const {
+    return SvgX2d::fromLineSegments(*this, stroke, strokeWidth);
+}
+
+PointCloud2d LineSegments2d::toPointCloud() const {
+    std::vector<Point2d> pts{};
+    pts.reserve(segments_.size() * 2U);
+    for (const auto& s : segments_) {
+        pts.push_back(s.a);
+        pts.push_back(s.b);
+    }
+    return PointCloud2d::fromPoints(std::move(pts));
+}
+
+PointCloud3d PointCloud3d::fromPoints(std::vector<Point3d> points) {
+    PointCloud3d out{};
+    out.points_ = std::move(points);
+    return out;
+}
+
+PointCloud3d PointCloud3d::fromPoints(std::span<const Point3d> points) {
+    return fromPoints(std::vector<Point3d>(points.begin(), points.end()));
+}
+
+PointCloud3d PointCloud3d::fromImplicit(const ImplicitPlot3DFunc& fn, Point3d boundsMin, Point3d boundsMax, int resolution) {
     const int res = std::max(4, resolution);
     const double dx = (boundsMax.x - boundsMin.x) / static_cast<double>(res);
     const double dy = (boundsMax.y - boundsMin.y) / static_cast<double>(res);
@@ -2716,18 +3313,18 @@ PointCloud3d implicitPlot3(const ImplicitPlot3DFunc& fn, Point3d boundsMin, Poin
     PointCloud3d out{};
     for (int iz = 0; iz < res; ++iz) {
         const double z0 = boundsMin.z + static_cast<double>(iz) * dz;
-        const PlotInterval pz{StuPlot::Interval<double>{z0, z0 + dz}};
+        const PlotInterval pz{interval::Interval<double>{z0, z0 + dz}};
         for (int iy = 0; iy < res; ++iy) {
             const double y0 = boundsMin.y + static_cast<double>(iy) * dy;
-            const PlotInterval py{StuPlot::Interval<double>{y0, y0 + dy}};
+            const PlotInterval py{interval::Interval<double>{y0, y0 + dy}};
             for (int ix = 0; ix < res; ++ix) {
                 const double x0 = boundsMin.x + static_cast<double>(ix) * dx;
-                const PlotInterval px{StuPlot::Interval<double>{x0, x0 + dx}};
+                const PlotInterval px{interval::Interval<double>{x0, x0 + dx}};
                 const auto iv = fn(px, py, pz);
                 const bool hasZero = std::any_of(iv.intervals.begin(), iv.intervals.end(),
                     [](const auto& b) { return b.lower <= 0.0 && b.upper >= 0.0; });
                 if (hasZero) {
-                    out.points.push_back({x0 + 0.5 * dx, y0 + 0.5 * dy, z0 + 0.5 * dz});
+                    out.points_.push_back({x0 + 0.5 * dx, y0 + 0.5 * dy, z0 + 0.5 * dz});
                 }
             }
         }
@@ -2735,24 +3332,24 @@ PointCloud3d implicitPlot3(const ImplicitPlot3DFunc& fn, Point3d boundsMin, Poin
     return out;
 }
 
-PointCloud3d parametricPlot3(const ParametricPlot3DFunc& fn, double uMin, double uMax, double vMin, double vMax, int uSamples, int vSamples) {
+PointCloud3d PointCloud3d::fromParametric(const ParametricPlot3DFunc& fn, double uMin, double uMax, double vMin, double vMax, int uSamples, int vSamples) {
     const int nu = std::max(2, uSamples);
     const int nv = std::max(2, vSamples);
     PointCloud3d out{};
-    out.points.reserve(static_cast<std::size_t>(nu * nv));
+    out.points_.reserve(static_cast<std::size_t>(nu * nv));
     for (int iv = 0; iv < nv; ++iv) {
         const double v0 = vMin + (vMax - vMin) * static_cast<double>(iv) / static_cast<double>(nv);
         const double v1 = vMin + (vMax - vMin) * static_cast<double>(iv + 1) / static_cast<double>(nv);
-        const PlotInterval pv{StuPlot::Interval<double>{v0, v1}};
+        const PlotInterval pv{interval::Interval<double>{v0, v1}};
         for (int iu = 0; iu < nu; ++iu) {
             const double u0 = uMin + (uMax - uMin) * static_cast<double>(iu) / static_cast<double>(nu);
             const double u1 = uMin + (uMax - uMin) * static_cast<double>(iu + 1) / static_cast<double>(nu);
-            const auto res = fn(PlotInterval{StuPlot::Interval<double>{u0, u1}}, pv);
+            const auto res = fn(PlotInterval{interval::Interval<double>{u0, u1}}, pv);
             if (!res[0].intervals.empty() && !res[1].intervals.empty() && !res[2].intervals.empty()) {
                 const auto& bx = res[0].intervals.front();
                 const auto& by = res[1].intervals.front();
                 const auto& bz = res[2].intervals.front();
-                out.points.push_back({
+                out.points_.push_back({
                     0.5 * (bx.lower + bx.upper),
                     0.5 * (by.lower + by.upper),
                     0.5 * (bz.lower + bz.upper)
@@ -2763,4 +3360,916 @@ PointCloud3d parametricPlot3(const ParametricPlot3DFunc& fn, double uMin, double
     return out;
 }
 
-} // namespace stucanvas::geometry
+PointCloud3d PointCloud3d::merge(std::span<const PointCloud3d> items) {
+    PointCloud3d out{};
+    std::size_t total = 0U;
+    for (const auto& item : items) total += item.points_.size();
+    out.points_.reserve(total);
+    for (const auto& item : items) {
+        out.points_.insert(out.points_.end(), item.points_.begin(), item.points_.end());
+    }
+    return out;
+}
+
+void PointCloud3d::applyTranslateImpl(Point3d delta) {
+    for (auto& p : points_) {
+        p.x += delta.x;
+        p.y += delta.y;
+        p.z += delta.z;
+    }
+}
+
+void PointCloud3d::applyRotateImpl(Point3d eulerDeg) {
+    const Mat4d rot = makeEulerDegMat(eulerDeg);
+    applyTransformImpl(rot);
+}
+
+void PointCloud3d::applyScaleImpl(Point3d factors) {
+    for (auto& p : points_) {
+        p.x *= factors.x;
+        p.y *= factors.y;
+        p.z *= factors.z;
+    }
+}
+
+void PointCloud3d::applyTransformImpl(const Mat4d& m) {
+    for (auto& p : points_) {
+        p = m.transformPoint(p);
+    }
+}
+
+Polyline3d Polyline3d::fromPoints(std::vector<Point3d> points) {
+    Polyline3d out{};
+    out.points_ = std::move(points);
+    return out;
+}
+
+Polyline3d Polyline3d::fromPoints(std::span<const Point3d> points) {
+    return fromPoints(std::vector<Point3d>(points.begin(), points.end()));
+}
+
+Polyline3d Polyline3d::fromParametricCurve(const ScalarParametric3DCurveFunc& fn, double tMin, double tMax, int samples) {
+    const int n = std::max(2, samples);
+    Polyline3d out{};
+    out.points_.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        const double t = tMin + (tMax - tMin) * static_cast<double>(i) / static_cast<double>(n - 1);
+        const auto p = fn(t);
+        out.points_.push_back({p[0], p[1], p[2]});
+    }
+    return out;
+}
+
+void Polyline3d::applyTranslateImpl(Point3d delta) {
+    for (auto& p : points_) {
+        p.x += delta.x;
+        p.y += delta.y;
+        p.z += delta.z;
+    }
+}
+
+void Polyline3d::applyRotateImpl(Point3d eulerDeg) {
+    const Mat4d rot = makeEulerDegMat(eulerDeg);
+    applyTransformImpl(rot);
+}
+
+void Polyline3d::applyScaleImpl(Point3d factors) {
+    for (auto& p : points_) {
+        p.x *= factors.x;
+        p.y *= factors.y;
+        p.z *= factors.z;
+    }
+}
+
+void Polyline3d::applyTransformImpl(const Mat4d& m) {
+    for (auto& p : points_) {
+        p = m.transformPoint(p);
+    }
+}
+
+Mesh3d Polyline3d::toPipe(double radius, int segments) const {
+    return Mesh3d::pipe(points_, radius, segments);
+}
+
+Mesh2d Mesh2d::fromRaw(std::vector<Point2d> positions, std::vector<std::uint32_t> indices) {
+    Mesh2d out{};
+    out.positions_ = std::move(positions);
+    out.indices_ = std::move(indices);
+    return out;
+}
+
+void Mesh2d::applyTranslateImpl(Point2d delta) {
+    for (auto& p : positions_) {
+        p.x += delta.x;
+        p.y += delta.y;
+    }
+}
+
+void Mesh2d::applyRotateAroundImpl(Point2d pivot, double angleDeg) {
+    const double rad = angleDeg * kDegToRad;
+    const double c = std::cos(rad);
+    const double s = std::sin(rad);
+    for (auto& p : positions_) {
+        p = rotatePoint2d(p, pivot, c, s);
+    }
+}
+
+void Mesh2d::applyScaleImpl(Point2d factors) {
+    for (auto& p : positions_) {
+        p.x *= factors.x;
+        p.y *= factors.y;
+    }
+}
+
+// ============================================================================
+// Non-Template By-Value FBIP Chained Operators (Out-of-Line)
+// ============================================================================
+
+PointCloud2d PointCloud2d::translate(this PointCloud2d self, Point2d delta) {
+    self.applyTranslateImpl(delta);
+    return self;
+}
+
+PointCloud2d PointCloud2d::rotate(this PointCloud2d self, double angleDeg) {
+    return std::move(self).rotateAround({0.0, 0.0}, angleDeg);
+}
+
+PointCloud2d PointCloud2d::rotateAround(this PointCloud2d self, Point2d pivot, double angleDeg) {
+    self.applyRotateAroundImpl(pivot, angleDeg);
+    return self;
+}
+
+PointCloud2d PointCloud2d::scale(this PointCloud2d self, double uniform) {
+    return std::move(self).scale(Point2d{uniform, uniform});
+}
+
+PointCloud2d PointCloud2d::scale(this PointCloud2d self, Point2d factors) {
+    self.applyScaleImpl(factors);
+    return self;
+}
+
+PointCloud2d PointCloud2d::withVectorArt(this PointCloud2d self, std::uint32_t vectorArtId) {
+    self.art_.vectorArtId = vectorArtId;
+    return self;
+}
+
+LineSegments2d LineSegments2d::translate(this LineSegments2d self, Point2d delta) {
+    self.applyTranslateImpl(delta);
+    return self;
+}
+
+LineSegments2d LineSegments2d::rotate(this LineSegments2d self, double angleDeg) {
+    return std::move(self).rotateAround({0.0, 0.0}, angleDeg);
+}
+
+LineSegments2d LineSegments2d::rotateAround(this LineSegments2d self, Point2d pivot, double angleDeg) {
+    self.applyRotateAroundImpl(pivot, angleDeg);
+    return self;
+}
+
+LineSegments2d LineSegments2d::scale(this LineSegments2d self, double uniform) {
+    return std::move(self).scale(Point2d{uniform, uniform});
+}
+
+LineSegments2d LineSegments2d::scale(this LineSegments2d self, Point2d factors) {
+    self.applyScaleImpl(factors);
+    return self;
+}
+
+LineSegments2d LineSegments2d::withVectorArt(this LineSegments2d self, std::uint32_t vectorArtId) {
+    self.art_.vectorArtId = vectorArtId;
+    return self;
+}
+
+PointCloud3d PointCloud3d::translate(this PointCloud3d self, Point3d delta) {
+    self.applyTranslateImpl(delta);
+    return self;
+}
+
+PointCloud3d PointCloud3d::rotate(this PointCloud3d self, Point3d eulerDeg) {
+    self.applyRotateImpl(eulerDeg);
+    return self;
+}
+
+PointCloud3d PointCloud3d::scale(this PointCloud3d self, double uniform) {
+    return std::move(self).scale(Point3d{uniform, uniform, uniform});
+}
+
+PointCloud3d PointCloud3d::scale(this PointCloud3d self, Point3d factors) {
+    self.applyScaleImpl(factors);
+    return self;
+}
+
+PointCloud3d PointCloud3d::transform(this PointCloud3d self, const Mat4d& m) {
+    self.applyTransformImpl(m);
+    return self;
+}
+
+PointCloud3d PointCloud3d::withVectorArt(this PointCloud3d self, std::uint32_t vectorArtId) {
+    self.art_.vectorArtId = vectorArtId;
+    return self;
+}
+
+Polyline3d Polyline3d::translate(this Polyline3d self, Point3d delta) {
+    self.applyTranslateImpl(delta);
+    return self;
+}
+
+Polyline3d Polyline3d::rotate(this Polyline3d self, Point3d eulerDeg) {
+    self.applyRotateImpl(eulerDeg);
+    return self;
+}
+
+Polyline3d Polyline3d::scale(this Polyline3d self, double uniform) {
+    return std::move(self).scale(Point3d{uniform, uniform, uniform});
+}
+
+Polyline3d Polyline3d::scale(this Polyline3d self, Point3d factors) {
+    self.applyScaleImpl(factors);
+    return self;
+}
+
+Polyline3d Polyline3d::transform(this Polyline3d self, const Mat4d& m) {
+    self.applyTransformImpl(m);
+    return self;
+}
+
+Polyline3d Polyline3d::withVectorArt(this Polyline3d self, std::uint32_t vectorArtId) {
+    self.art_.vectorArtId = vectorArtId;
+    return self;
+}
+
+Mesh2d Mesh2d::translate(this Mesh2d self, Point2d delta) {
+    self.applyTranslateImpl(delta);
+    return self;
+}
+
+Mesh2d Mesh2d::rotate(this Mesh2d self, double angleDeg) {
+    return std::move(self).rotateAround({0.0, 0.0}, angleDeg);
+}
+
+Mesh2d Mesh2d::rotateAround(this Mesh2d self, Point2d pivot, double angleDeg) {
+    self.applyRotateAroundImpl(pivot, angleDeg);
+    return self;
+}
+
+Mesh2d Mesh2d::scale(this Mesh2d self, double uniform) {
+    return std::move(self).scale(Point2d{uniform, uniform});
+}
+
+Mesh2d Mesh2d::scale(this Mesh2d self, Point2d factors) {
+    self.applyScaleImpl(factors);
+    return self;
+}
+
+Mesh2d Mesh2d::withVectorArt(this Mesh2d self, std::uint32_t vectorArtId) {
+    self.art_.vectorArtId = vectorArtId;
+    return self;
+}
+
+Mesh3d Mesh3d::translate(this Mesh3d self, Point3d delta) {
+    self.applyTranslateImpl(delta);
+    return self;
+}
+
+Mesh3d Mesh3d::rotate(this Mesh3d self, Point3d eulerDeg) {
+    self.applyRotateImpl(eulerDeg);
+    return self;
+}
+
+Mesh3d Mesh3d::rotateAround(this Mesh3d self, const Line3d& axis, double angleDeg) {
+    self.applyRotateAroundImpl(axis, angleDeg);
+    return self;
+}
+
+Mesh3d Mesh3d::scale(this Mesh3d self, Point3d factors) {
+    self.applyScaleImpl(factors);
+    return self;
+}
+
+Mesh3d Mesh3d::scale(this Mesh3d self, double uniform) {
+    self.applyScaleImpl({uniform, uniform, uniform});
+    return self;
+}
+
+Mesh3d Mesh3d::transform(this Mesh3d self, const Mat4d& matrix) {
+    self.pendingTransform_ = matrix * self.pendingTransform_;
+    return self;
+}
+
+Mesh3d Mesh3d::mirror(this Mesh3d self, const Plane3d& plane) {
+    self.applyMirrorImpl(plane);
+    return self;
+}
+
+Mesh3d Mesh3d::trim(this Mesh3d self, Plane3d plane) {
+    self.applyTrimImpl(plane);
+    return self;
+}
+
+Mesh3d Mesh3d::slice(this Mesh3d self, Plane3d plane) {
+    self.applySliceImpl(plane);
+    return self;
+}
+
+Mesh3d Mesh3d::hull(this Mesh3d self) {
+    self.applyHullImpl();
+    return self;
+}
+
+Mesh3d Mesh3d::offset(this Mesh3d self, double dist, double voxelEdge) {
+    self.applyOffsetImpl(dist, voxelEdge);
+    return self;
+}
+
+Mesh3d Mesh3d::shell(this Mesh3d self, double thickness, double voxelEdge) {
+    self.applyShellImpl(thickness, voxelEdge);
+    return self;
+}
+
+Mesh3d Mesh3d::solidify(this Mesh3d self, double thickness) {
+    self.applySolidifyImpl(thickness);
+    return self;
+}
+
+Mesh3d Mesh3d::refine(this Mesh3d self, double maxEdgeLength) {
+    self.applyRefineImpl(maxEdgeLength);
+    return self;
+}
+
+Mesh3d Mesh3d::smoothRefine(this Mesh3d self, double minSharpDeg, double minSmoothness, int subdivisions) {
+    self.applySmoothRefineImpl(minSharpDeg, minSmoothness, subdivisions);
+    return self;
+}
+
+Mesh3d Mesh3d::remesh(this Mesh3d self, double targetEdgeLength, int iters) {
+    self.applyRemeshImpl(targetEdgeLength, iters);
+    return self;
+}
+
+Mesh3d Mesh3d::clip(this Mesh3d self, Plane3d plane, bool closeClip) {
+    self.applyClipImpl(plane, closeClip);
+    return self;
+}
+
+Mesh3d Mesh3d::corefineClip(this Mesh3d self, const Mesh3d& clipper, bool closeClip) {
+    self.applyCorefineClipImpl(clipper, closeClip);
+    return self;
+}
+
+Mesh3d Mesh3d::alphaWrap(this Mesh3d self, double relativeAlpha, double relativeOffset) {
+    self.applyAlphaWrapImpl(relativeAlpha, relativeOffset);
+    return self;
+}
+
+Mesh3d Mesh3d::optimalBoundingBox(this Mesh3d self) {
+    self.applyOptimalBoundingBoxImpl();
+    return self;
+}
+
+Mesh3d Mesh3d::tangentialRelax(this Mesh3d self, int iterations) {
+    self.applyTangentialRelaxImpl(iterations);
+    return self;
+}
+
+Mesh3d Mesh3d::geodesicDistanceAttribute(this Mesh3d self, Point3d sourcePoint, std::string attrName) {
+    self.applyGeodesicDistanceAttributeImpl(sourcePoint, std::move(attrName));
+    return self;
+}
+
+Mesh3d Mesh3d::sdfSegmentation(this Mesh3d self, std::uint32_t clusters, double smoothingLambda, std::string attrName) {
+    self.applySdfSegmentationImpl(clusters, smoothingLambda, std::move(attrName));
+    return self;
+}
+
+Mesh3d Mesh3d::smooth(this Mesh3d self, int iters, double timeStep, MeshVertexSelector sel) {
+    self.applySmoothImpl(iters, timeStep, std::move(sel));
+    return self;
+}
+
+Mesh3d Mesh3d::repair(this Mesh3d self) {
+    self.applyRepairImpl();
+    return self;
+}
+
+Mesh3d Mesh3d::simplify(this Mesh3d self, double targetEdgeRatio) {
+    self.applySimplifyImpl(targetEdgeRatio);
+    return self;
+}
+
+Mesh3d Mesh3d::fillHoles(this Mesh3d self) {
+    self.applyFillHolesImpl();
+    return self;
+}
+
+Mesh3d Mesh3d::keepLargest(this Mesh3d self) {
+    self.applyKeepLargestImpl();
+    return self;
+}
+
+Mesh3d Mesh3d::subdivideLoop(this Mesh3d self, int iters) {
+    self.applySubdivideLoopImpl(iters);
+    return self;
+}
+
+Mesh3d Mesh3d::subdivideCatmullClark(this Mesh3d self, int iters) {
+    self.applySubdivideCatmullClarkImpl(iters);
+    return self;
+}
+
+Mesh3d Mesh3d::subdivideDooSabin(this Mesh3d self, int iters) {
+    self.applySubdivideDooSabinImpl(iters);
+    return self;
+}
+
+Mesh3d Mesh3d::subdivideSqrt3(this Mesh3d self, int iters) {
+    self.applySubdivideSqrt3Impl(iters);
+    return self;
+}
+
+Mesh3d Mesh3d::dual(this Mesh3d self) {
+    self.applyDualImpl();
+    return self;
+}
+
+Mesh3d Mesh3d::pokeFaces(this Mesh3d self, double offsetMeters) {
+    self.applyPokeFacesImpl(offsetMeters);
+    return self;
+}
+
+Mesh3d Mesh3d::bevelEdges(this Mesh3d self, double width, int segments, MeshEdgeSelector sel) {
+    self.applyBevelEdgesImpl(width, segments, std::move(sel));
+    return self;
+}
+
+Mesh3d Mesh3d::extrudeFaces(this Mesh3d self, double distance, MeshFaceSelector sel) {
+    self.applyExtrudeFacesImpl(distance, std::move(sel));
+    return self;
+}
+
+Mesh3d Mesh3d::insetFaces(this Mesh3d self, double thickness, double depth, MeshFaceSelector sel) {
+    self.applyInsetFacesImpl(thickness, depth, std::move(sel));
+    return self;
+}
+
+Mesh3d Mesh3d::shrinkwrap(this Mesh3d self, const Mesh3d& target) {
+    self.applyShrinkwrapImpl(target);
+    return self;
+}
+
+Mesh3d Mesh3d::fair(this Mesh3d self) {
+    self.applyFairImpl();
+    return self;
+}
+
+Mesh3d Mesh3d::voxelizeRemesh(this Mesh3d self, double voxelSize) {
+    self.applyVoxelizeRemeshImpl(voxelSize);
+    return self;
+}
+
+Mesh3d Mesh3d::flipNormals(this Mesh3d self) {
+    self.applyFlipNormalsImpl();
+    return self;
+}
+
+Mesh3d Mesh3d::weldVertices(this Mesh3d self, double eps) {
+    self.applyWeldVerticesImpl(eps);
+    return self;
+}
+
+Mesh3d Mesh3d::symmetrize(this Mesh3d self, const Plane3d& plane) {
+    self.applySymmetrizeImpl(plane);
+    return self;
+}
+
+Mesh3d Mesh3d::splitEdges(this Mesh3d self) {
+    self.applySplitEdgesImpl();
+    return self;
+}
+
+Mesh3d Mesh3d::triangulateSpike(this Mesh3d self, double offsetMeters) {
+    self.applyTriangulateSpikeImpl(offsetMeters);
+    return self;
+}
+
+Mesh3d Mesh3d::bend(this Mesh3d self, const Line3d& axis, double angleDeg) {
+    self.applyBendImpl(axis, angleDeg);
+    return self;
+}
+
+Mesh3d Mesh3d::twist(this Mesh3d self, const Line3d& axis, double angleDeg) {
+    self.applyTwistImpl(axis, angleDeg);
+    return self;
+}
+
+Mesh3d Mesh3d::taper(this Mesh3d self, const Line3d& axis, double factor) {
+    self.applyTaperImpl(axis, factor);
+    return self;
+}
+
+Mesh3d Mesh3d::shear(this Mesh3d self, const Line3d& axis, double fx, double fy) {
+    self.applyShearImpl(axis, fx, fy);
+    return self;
+}
+
+Mesh3d Mesh3d::waveDeform(this Mesh3d self, double amp, double wavelength, double phase, bool radial) {
+    self.applyWaveDeformImpl(amp, wavelength, phase, radial);
+    return self;
+}
+
+Mesh3d Mesh3d::displaceNoise(this Mesh3d self, double amp, double freq, int octaves, std::uint32_t seed, MeshVertexSelector sel) {
+    self.applyDisplaceNoiseImpl(amp, freq, octaves, seed, std::move(sel));
+    return self;
+}
+
+Mesh3d Mesh3d::displaceSinusoidal(this Mesh3d self, double amp, double fx, double fy, double fz, double phase) {
+    self.applyDisplaceSinusoidalImpl(amp, fx, fy, fz, phase);
+    return self;
+}
+
+Mesh3d Mesh3d::warpTwistRadial(this Mesh3d self, double twistRate, double radialAmp) {
+    self.applyWarpTwistRadialImpl(twistRate, radialAmp);
+    return self;
+}
+
+Mesh3d Mesh3d::spherify(this Mesh3d self, double radius, double factor, Point3d center) {
+    self.applySpherifyImpl(radius, factor, center);
+    return self;
+}
+
+Mesh3d Mesh3d::latticeDeform(this Mesh3d self, Point3d bulge, double bendFactor) {
+    self.applyLatticeDeformImpl(bulge, bendFactor);
+    return self;
+}
+
+Mesh3d Mesh3d::sculptGrab(this Mesh3d self, Point3d center, double radius, Point3d delta) {
+    self.applySculptGrabImpl(center, radius, delta);
+    return self;
+}
+
+Mesh3d Mesh3d::sculptPinch(this Mesh3d self, Point3d center, double radius, double strength) {
+    self.applySculptPinchImpl(center, radius, strength);
+    return self;
+}
+
+Mesh3d Mesh3d::flattenRegion(this Mesh3d self, MeshVertexSelector sel, Plane3d plane, double strength) {
+    self.applyFlattenRegionImpl(std::move(sel), plane, strength);
+    return self;
+}
+
+Mesh3d Mesh3d::inflate(this Mesh3d self, double distance, MeshVertexSelector sel) {
+    self.applyInflateImpl(distance, std::move(sel));
+    return self;
+}
+
+Mesh3d Mesh3d::deformRegion(this Mesh3d self, MeshVertexSelector sel, std::function<Point3d(const MeshVertexSample&)> fn) {
+    self.applyDeformRegionImpl(std::move(sel), std::move(fn));
+    return self;
+}
+
+Mesh3d Mesh3d::arrayLinear(this Mesh3d self, std::uint32_t count, Point3d step, double stepScale) {
+    self.applyArrayLinearImpl(count, step, stepScale);
+    return self;
+}
+
+Mesh3d Mesh3d::arrayRadial(this Mesh3d self, std::uint32_t count, const Line3d& axis, double totalAngleDeg) {
+    self.applyArrayRadialImpl(count, axis, totalAngleDeg);
+    return self;
+}
+
+Mesh3d Mesh3d::arrayCurveSpiral(this Mesh3d self, std::uint32_t count, const Line3d& axis, double radius, double pitch, double turns) {
+    self.applyArrayCurveSpiralImpl(count, axis, radius, pitch, turns);
+    return self;
+}
+
+Mesh3d Mesh3d::scatterOn(this Mesh3d self, const Mesh3d& target, std::uint32_t count, std::uint32_t seed, double scale) {
+    self.applyScatterOnImpl(target, count, seed, scale);
+    return self;
+}
+
+Mesh3d Mesh3d::wireframe(this Mesh3d self, double radius, int segments) {
+    self.applyWireframeImpl(radius, segments);
+    return self;
+}
+
+Mesh3d Mesh3d::boolean(this Mesh3d self, const Mesh3d& other, BooleanOperation op, MeshBooleanMode mode) {
+    self.applyBooleanImpl(other, op, mode);
+    return self;
+}
+
+Mesh3d Mesh3d::unite(this Mesh3d self, const Mesh3d& other, MeshBooleanMode mode) {
+    return std::move(self).boolean(other, BooleanOperation::Union, mode);
+}
+
+Mesh3d Mesh3d::subtract(this Mesh3d self, const Mesh3d& other, MeshBooleanMode mode) {
+    return std::move(self).boolean(other, BooleanOperation::Difference, mode);
+}
+
+Mesh3d Mesh3d::intersect(this Mesh3d self, const Mesh3d& other, MeshBooleanMode mode) {
+    return std::move(self).boolean(other, BooleanOperation::Intersection, mode);
+}
+
+Mesh3d Mesh3d::morphTo(this Mesh3d self, const Mesh3d& target, double t, double voxelEdge) {
+    self.applyMorphImpl(target, t, voxelEdge);
+    return self;
+}
+
+Mesh3d Mesh3d::withMaterial(this Mesh3d self, std::uint32_t materialId) {
+    self.art_.materialId = materialId;
+    return self;
+}
+
+Mesh3d Mesh3d::withVectorArt(this Mesh3d self, std::uint32_t vectorArtId) {
+    self.art_.vectorArtId = vectorArtId;
+    return self;
+}
+
+Mesh3d Mesh3d::withCustomShader(this Mesh3d self, std::uint32_t customShaderId) {
+    self.art_.customShaderArtId = customShaderId;
+    return self;
+}
+
+Mesh3d Mesh3d::withVertexColors(this Mesh3d self, std::vector<float> rgba) {
+    self.vertexColors_ = std::move(rgba);
+    return self;
+}
+
+Mesh3d Mesh3d::withAttribute(this Mesh3d self, MeshNamedAttribute attr) {
+    self.setAttributeImpl(std::move(attr));
+    return self;
+}
+
+Mesh3d Mesh3d::paintRegion(this Mesh3d self, MeshVertexSelector sel, std::array<float, 4> rgba, bool blend) {
+    self.applyPaintRegionImpl(std::move(sel), rgba, blend);
+    return self;
+}
+
+Brep3d Brep3d::translate(this Brep3d self, Point3d delta) {
+    self.applyTransformImpl(delta, {}, 1.0);
+    return self;
+}
+
+Brep3d Brep3d::rotate(this Brep3d self, Point3d eulerDeg) {
+    self.applyTransformImpl({}, eulerDeg, 1.0);
+    return self;
+}
+
+Brep3d Brep3d::rotateAround(this Brep3d self, const Line3d& axis, double angleDeg) {
+    self.applyRotateAroundImpl(axis, angleDeg);
+    return self;
+}
+
+Brep3d Brep3d::scale(this Brep3d self, double uniform) {
+    self.applyTransformImpl({}, {}, uniform);
+    return self;
+}
+
+Brep3d Brep3d::mirror(this Brep3d self, const Plane3d& plane) {
+    self.applyMirrorImpl(plane.origin, plane.normal);
+    return self;
+}
+
+Brep3d Brep3d::fillet(this Brep3d self, double radius, BrepEdgeSelector sel) {
+    self.applyFilletImpl(radius, std::move(sel));
+    return self;
+}
+
+Brep3d Brep3d::chamfer(this Brep3d self, double distance, BrepEdgeSelector sel) {
+    self.applyChamferImpl(distance, std::move(sel));
+    return self;
+}
+
+Brep3d Brep3d::draft(this Brep3d self, BrepFaceSelector sel, const Line3d& pullAxis, double angleDeg) {
+    self.applyDraftImpl(std::move(sel), pullAxis, angleDeg);
+    return self;
+}
+
+Brep3d Brep3d::shell(this Brep3d self, BrepFaceSelector sel, double thickness) {
+    self.applyShellImpl(std::move(sel), thickness);
+    return self;
+}
+
+Brep3d Brep3d::offset(this Brep3d self, double offsetDist) {
+    self.applyOffsetImpl(offsetDist);
+    return self;
+}
+
+Brep3d Brep3d::slice(this Brep3d self, Plane3d plane) {
+    self.applySliceImpl(plane);
+    return self;
+}
+
+Brep3d Brep3d::boolean(this Brep3d self, const Brep3d& other, BooleanOperation op, double fuzzyTol) {
+    self.applyBooleanImpl(other, op, fuzzyTol);
+    return self;
+}
+
+Brep3d Brep3d::unite(this Brep3d self, const Brep3d& other, double fuzzyTol) {
+    return std::move(self).boolean(other, BooleanOperation::Union, fuzzyTol);
+}
+
+Brep3d Brep3d::unite(this Brep3d self, std::span<const Brep3d> others, double fuzzyTol) {
+    return others.empty() ? std::move(self) : std::move(self).unite(compound(others), fuzzyTol);
+}
+
+Brep3d Brep3d::subtract(this Brep3d self, const Brep3d& other, double fuzzyTol) {
+    return std::move(self).boolean(other, BooleanOperation::Difference, fuzzyTol);
+}
+
+Brep3d Brep3d::subtract(this Brep3d self, std::span<const Brep3d> others, double fuzzyTol) {
+    return others.empty() ? std::move(self) : std::move(self).subtract(compound(others), fuzzyTol);
+}
+
+Brep3d Brep3d::intersect(this Brep3d self, const Brep3d& other, double fuzzyTol) {
+    return std::move(self).boolean(other, BooleanOperation::Intersection, fuzzyTol);
+}
+
+Brep3d Brep3d::arrayLinear(this Brep3d self, std::uint32_t count, Point3d step) {
+    self.applyArrayLinearImpl(count, step);
+    return self;
+}
+
+Brep3d Brep3d::arrayRadial(this Brep3d self, std::uint32_t count, const Line3d& axis, double totalAngleDeg) {
+    self.applyArrayRadialImpl(count, axis, totalAngleDeg);
+    return self;
+}
+
+Brep3d Brep3d::withMaterial(this Brep3d self, std::uint32_t materialId) {
+    self.art_.materialId = materialId;
+    return self;
+}
+
+Brep3d Brep3d::withVectorArt(this Brep3d self, std::uint32_t vectorArtId) {
+    self.art_.vectorArtId = vectorArtId;
+    return self;
+}
+
+Brep3d Brep3d::withCustomShader(this Brep3d self, std::uint32_t customShaderId) {
+    self.art_.customShaderArtId = customShaderId;
+    return self;
+}
+
+Volume3d Volume3d::offset(this Volume3d self, double offsetWorld, VolumeRegionSelector sel) {
+    self.applyOffsetImpl(offsetWorld, std::move(sel));
+    return self;
+}
+
+Volume3d Volume3d::smooth(this Volume3d self, int iterations, int filterWidth, VolumeRegionSelector sel) {
+    self.applySmoothImpl(iterations, filterWidth, std::move(sel));
+    return self;
+}
+
+Volume3d Volume3d::sculptField(this Volume3d self, VolumeRegionSelector sel, std::function<float(const VolumeVoxelSample&)> fn) {
+    self.applySculptFieldImpl(std::move(sel), std::move(fn));
+    return self;
+}
+
+Volume3d Volume3d::resample(this Volume3d self, double newVoxelSize) {
+    self.applyResampleImpl(newVoxelSize);
+    return self;
+}
+
+Volume3d Volume3d::sdfToFog(this Volume3d self, double cutoffDistance) {
+    self.applySdfToFogImpl(cutoffDistance);
+    return self;
+}
+
+Volume3d Volume3d::boolean(this Volume3d self, const Volume3d& other, BooleanOperation op) {
+    self.applyBooleanImpl(other, op);
+    return self;
+}
+
+Volume3d Volume3d::unite(this Volume3d self, const Volume3d& other) {
+    return std::move(self).boolean(other, BooleanOperation::Union);
+}
+
+Volume3d Volume3d::subtract(this Volume3d self, const Volume3d& other) {
+    return std::move(self).boolean(other, BooleanOperation::Difference);
+}
+
+Volume3d Volume3d::intersect(this Volume3d self, const Volume3d& other) {
+    return std::move(self).boolean(other, BooleanOperation::Intersection);
+}
+
+Volume3d Volume3d::withMaterial(this Volume3d self, std::uint32_t materialId) {
+    self.art_.materialId = materialId;
+    return self;
+}
+
+Volume3d Volume3d::withCustomShader(this Volume3d self, std::uint32_t customShaderId) {
+    self.art_.customShaderArtId = customShaderId;
+    return self;
+}
+
+SCanvas SCanvas::write(this SCanvas self, double progress, const SvgXWriteAnimationConfig& config) {
+    self.applyWriteImpl(progress, config);
+    return self;
+}
+
+SCanvas SCanvas::morphTo(this SCanvas self, const SCanvas& target, double progress) {
+    self.applyMorphImpl(target, progress);
+    return self;
+}
+
+SCanvas SCanvas::withVectorArt(this SCanvas self, std::uint32_t id) {
+    self.art_.vectorArtId = id;
+    return self;
+}
+
+SvgX2d SvgX2d::transform(this SvgX2d self, const stucanvas::svgx::SvgXTransform& tx, std::string_view targetId, bool replaceExisting) {
+    self.applyTransformImpl(tx, targetId, replaceExisting);
+    return self;
+}
+
+SvgX2d SvgX2d::translate(this SvgX2d self, Point2d delta) {
+    return std::move(self).transform({.sx = 1.0, .sy = 1.0, .tx = delta.x, .ty = delta.y});
+}
+
+SvgX2d SvgX2d::scale(this SvgX2d self, double uniform) {
+    return std::move(self).transform({.sx = uniform, .sy = uniform});
+}
+
+SvgX2d SvgX2d::scale(this SvgX2d self, Point2d factors) {
+    return std::move(self).transform({.sx = factors.x, .sy = factors.y});
+}
+
+SvgX2d SvgX2d::rotate(this SvgX2d self, double angleDeg) {
+    return std::move(self).rotateAround({0.0, 0.0}, angleDeg);
+}
+
+SvgX2d SvgX2d::rotateAround(this SvgX2d self, Point2d pivot, double angleDeg) {
+    self.applyRotateAroundImpl(pivot, angleDeg);
+    return self;
+}
+
+SvgX2d SvgX2d::placeAt(this SvgX2d self, Point2d target, SvgXAlign anchor) {
+    self.applyPlaceAtImpl(target, anchor);
+    return self;
+}
+
+SvgX2d SvgX2d::fitInto(this SvgX2d self, const Rectangle2d& rect, SvgXAlign align, bool preserveAspect) {
+    self.applyFitIntoImpl(rect, align, preserveAspect);
+    return self;
+}
+
+SvgX2d SvgX2d::alignIn(this SvgX2d self, const Rectangle2d& container, SvgXAlign align, Point2d offset) {
+    self.applyAlignInImpl(container, align, offset);
+    return self;
+}
+
+SvgX2d SvgX2d::alignTo(this SvgX2d self, const SvgX2d& other, SvgXAlign selfAnchor, SvgXAlign otherAnchor, Point2d offset) {
+    self.applyAlignToImpl(other, selfAnchor, otherAnchor, offset);
+    return self;
+}
+
+SvgX2d SvgX2d::write(this SvgX2d self, double progress, const SvgXWriteAnimationConfig& cfg) {
+    self.applyWriteImpl(progress, cfg);
+    return self;
+}
+
+SvgX2d SvgX2d::warp(this SvgX2d self, const SvgXWarpConfig& cfg) {
+    self.applyWarpImpl(cfg);
+    return self;
+}
+
+SvgX2d SvgX2d::localWarp(this SvgX2d self, const SvgXLocalWarpConfig& cfg) {
+    self.applyLocalWarpImpl(cfg);
+    return self;
+}
+
+SvgX2d SvgX2d::warpRegion(this SvgX2d self, SvgXRegionSelector sel, std::function<Point2d(const SvgXPointSample&)> fn) {
+    self.applyWarpRegionImpl(std::move(sel), std::move(fn));
+    return self;
+}
+
+SvgX2d SvgX2d::boolean(this SvgX2d self, const SvgX2d& other, SvgXBooleanOp op) {
+    self.applyBooleanImpl(other, op);
+    return self;
+}
+
+SvgX2d SvgX2d::cut(this SvgX2d self, const SvgXCutConfig& cfg) {
+    self.applyCutImpl(cfg);
+    return self;
+}
+
+SvgX2d SvgX2d::cutBy(this SvgX2d self, const SvgX2d& cutter, SvgXCutSide side) {
+    self.applyCutByImpl(cutter, side);
+    return self;
+}
+
+SvgX2d SvgX2d::morphTo(this SvgX2d self, const SvgX2d& target, const SvgXMorphConfig& cfg) {
+    self.applyMorphImpl(target, cfg);
+    return self;
+}
+
+SvgX2d SvgX2d::featureMorphTo(this SvgX2d self, const SvgX2d& target, const SvgXFeatureMorphConfig& cfg) {
+    self.applyFeatureMorphImpl(target, cfg);
+    return self;
+}
+
+SvgX2d SvgX2d::withVectorArt(this SvgX2d self, std::uint32_t id) {
+    self.art_.vectorArtId = id;
+    return self;
+}
+
+} // namespace stucanvas::modeling

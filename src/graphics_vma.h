@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace stucanvas::graphics::vma_bridge {
+namespace stucanvas::graphics::detail::vma {
 
 enum class BufferAllocKind : int {
     GpuOnly = 0,
@@ -60,4 +60,4 @@ void calculateStatistics(void* allocator,
                          std::uint64_t* outAllocationBytes,
                          std::uint64_t* outAllocationCount);
 
-} // namespace stucanvas::graphics::vma_bridge
+} // namespace stucanvas::graphics::detail::vma

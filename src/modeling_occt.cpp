@@ -1,5 +1,5 @@
-#include "geometry_occt.h"
-#include "geometry_backends.h"
+#include "modeling_occt.h"
+#include "modeling_kernels.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAlgoAPI_Common.hxx>

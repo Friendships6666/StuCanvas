@@ -2,50 +2,98 @@
 set -euo pipefail
 shopt -s nullglob
 
+# Reproducible Linux OCI container SDK builder for StuCanvas-Reborn.
+# Supports both Clang and GCC builds and strictly excludes proprietary NVIDIA SDKs.
+
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-build="$root/build-clang-dev"
-tag=stucanvas-sdk:latest
+compiler_choice=clang
+build=""
+tag=""
 stage_only=false
-with_cycles=false
+arch_base="${ARCH_BASE:-docker.io/library/archlinux:latest}"
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/build_oci_image.sh [OPTIONS] [IMAGE_TAG]
+
+Options:
+  --compiler clang|gcc   Toolchain used for the build dir (default: clang)
+  --build-dir DIR        CMake build directory (default: build-<compiler>-dev)
+  --arch-base IMAGE      Base Arch image or @sha256 digest for reproducibility
+  --stage-only           Stage opt_stucanvas without building the OCI image
+  -h, --help             Show this help
+EOF
+}
+
 while (($#)); do
     case "$1" in
+        --compiler) compiler_choice=${2:?missing compiler}; shift ;;
         --build-dir) build=${2:?missing build directory}; shift ;;
+        --arch-base) arch_base=${2:?missing base image}; shift ;;
         --stage-only) stage_only=true ;;
-        --with-cycles) with_cycles=true ;;
-        -h|--help) echo 'usage: build_oci_image.sh [--build-dir DIR] [--stage-only] [--with-cycles] [IMAGE_TAG]'; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
         -*) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) tag=$1 ;;
     esac
     shift
 done
+
 fail() { printf 'SDK: %s\n' "$*" >&2; exit 1; }
 [[ $(uname -sm) == 'Linux x86_64' ]] || fail 'Linux x86_64 is required'
-for tool in cmake ninja mold ldd readelf git; do command -v "$tool" >/dev/null || fail "missing $tool"; done
-if ! $stage_only; then command -v buildah >/dev/null || fail 'missing Buildah'; fi
-if $with_cycles; then command -v patchelf >/dev/null || fail '--with-cycles requires patchelf'; fi
+case "$compiler_choice" in
+    clang) default_build="$root/build-clang-dev"; expected_id=Clang; sdk_cxx=clang++ ;;
+    gcc)   default_build="$root/build-gcc-dev";   expected_id=GNU;   sdk_cxx=g++ ;;
+    *) fail "unsupported --compiler '$compiler_choice' (expected clang or gcc)" ;;
+esac
+build="${build:-$default_build}"
+tag="${tag:-stucanvas-sdk:${compiler_choice}}"
+
+for tool in cmake ninja mold ldd readelf git; do
+    command -v "$tool" >/dev/null || fail "missing $tool"
+done
+
+oci_builder=""
+if ! $stage_only; then
+    if command -v buildah >/dev/null; then
+        oci_builder=buildah
+    elif command -v docker >/dev/null; then
+        oci_builder=docker
+    else
+        fail 'missing OCI builder (install buildah or docker, or pass --stage-only)'
+    fi
+fi
+
 build=$(realpath -e "$build")
 cache="$build/CMakeCache.txt"
-[[ -f $cache ]] || fail "configure $build first"
+[[ -f $cache ]] || fail "configure $build first (e.g. cmake --preset ${compiler_choice}-dev)"
 cache_value() { sed -n "s/^$1:[^=]*=//p" "$cache"; }
 [[ $(cache_value CMAKE_HOME_DIRECTORY) == "$root" ]] || fail 'build directory belongs to another source tree'
 [[ $(cache_value STUCANVAS_BUILD_RUST_FFI) == ON ]] || fail 'SDK requires STUCANVAS_BUILD_RUST_FFI=ON'
 [[ $(cache_value STUCANVAS_ENABLE_LTO) == OFF ]] || fail 'SDK requires STUCANVAS_ENABLE_LTO=OFF'
 [[ $(cache_value STUCANVAS_USE_PREBUILT_PHYSICS) == ON ]] || fail 'SDK requires STUCANVAS_USE_PREBUILT_PHYSICS=ON'
+
 compiler=$(cache_value CMAKE_CXX_COMPILER)
-[[ $("$compiler" --version) == *'clang version'* ]] || fail 'SDK staging requires a Clang build'
+compiler_ver_out=$("$compiler" --version)
+if [[ $expected_id == Clang ]]; then
+    [[ $compiler_ver_out == *'clang version'* ]] || fail "expected Clang build in $build, got: $compiler_ver_out"
+else
+    [[ $compiler_ver_out == *'g++'* || $compiler_ver_out == *'GCC'* ]] || fail "expected GCC build in $build, got: $compiler_ver_out"
+fi
+
 third="$root/third_party"
 physics=(Jolt box2d ipc_toolkit predicates tight_inclusion scalable_ccd spdlog TinyAD geogram_multi_precision)
 skia=(skparagraph skshaper skunicode_icu skunicode_core svg skresources skia skcms wuffs)
 for lib in "${physics[@]}"; do [[ -s $third/prebuilt_physics/lib/lib$lib.a ]] || fail "missing prebuilt physics lib$lib.a"; done
 for lib in "${skia[@]}"; do [[ -s $third/skia/out/Release/lib$lib.a ]] || fail "missing Skia lib$lib.a"; done
-cmake --build "$build" --target stucanvas_backend
 
-# Keep previous successful staging if an input is missing.
+cmake --build "$build" --target stucanvas -j "$(nproc)"
+
 stage=$(mktemp -d "$root/build-oci-stage.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 opt="$stage/opt_stucanvas"
 mkdir -p "$opt/include/stucanvas/utils" "$opt/include/imgui" "$opt/lib/cmake/stucanvas" "$opt/bin" "$opt/share/stucanvas"
-cp "$root"/src/*.cppm "$root"/src/{cycles_graph_data.h,designated_init_only.h} "$opt/include/stucanvas/"
+
+cp "$root"/src/*.cppm "$root"/src/designated_init_only.h "$opt/include/stucanvas/"
 cp "$root"/src/utils/*.hpp "$opt/include/stucanvas/utils/"
 cp -a "$third/StuPlot/include/stuplot" "$opt/include/"
 cp "$third"/imgui/*.h "$third"/imgui/backends/imgui_impl_{sdl3,vulkan}.h "$opt/include/imgui/"
@@ -53,13 +101,23 @@ cp -a "$third/vulkan-headers/include/vulkan" "$third/vulkan-headers/include/vk_v
 cp "$root/docker/stucanvasConfig.cmake" "$opt/lib/cmake/stucanvas/"
 cp "$root/docker/Containerfile" "$stage/"
 cp -a "$root/docker/smoke" "$opt/share/stucanvas/sdk-smoke"
-clang_version=$(sed -n 's/^set(CMAKE_CXX_COMPILER_VERSION "\([0-9.]*\)")$/\1/p' "$build"/CMakeFiles/*/CMakeCXXCompiler.cmake | sort -u)
-[[ $clang_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'cannot identify configured Clang version'
-printf 'set(STUCANVAS_SDK_CLANG_VERSION "%s")\n' "$clang_version" > "$opt/lib/cmake/stucanvas/stucanvasBuildInfo.cmake"
-cp "$build"/libstucanvas_{backend,imgui,geometry_backends,physics_backends}.a "$opt/lib/"
+
+compiler_version=$(sed -n 's/^set(CMAKE_CXX_COMPILER_VERSION "\([0-9.]*\)")$/\1/p' "$build"/CMakeFiles/*/CMakeCXXCompiler.cmake | sort -u)
+[[ $compiler_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'cannot identify configured compiler version'
+{
+    printf 'set(STUCANVAS_SDK_COMPILER_ID "%s")\n' "$expected_id"
+    printf 'set(STUCANVAS_SDK_COMPILER_VERSION "%s")\n' "$compiler_version"
+} > "$opt/lib/cmake/stucanvas/stucanvasBuildInfo.cmake"
+
+cp "$build/libstucanvas.a" "$opt/lib/"
+cp "$build/libstucanvas_imgui.a" "$opt/lib/"
+cp "$build/libstucanvas_modeling_kernels.a" "$opt/lib/"
+cp "$build/libstucanvas_physics_solvers.a" "$opt/lib/"
+cp "$build/third_party/vortex/libvortex_core.a" "$opt/lib/"
 cp "$build/rust-target/release/libstucanvas_backend_ffi.a" "$opt/lib/"
 for lib in "${physics[@]}"; do cp "$third/prebuilt_physics/lib/lib$lib.a" "$opt/lib/"; done
 for lib in "${skia[@]}"; do cp "$third/skia/out/Release/lib$lib.a" "$opt/lib/"; done
+
 cp "$third/slang/bin/slangc" "$opt/bin/"
 slang_libs=("$third"/slang/lib/*.so*)
 ((${#slang_libs[@]})) || fail 'Slang shared libraries not found'
@@ -67,47 +125,45 @@ cp -a "${slang_libs[@]}" "$opt/lib/"
 slang_modules=("$third"/slang/lib/slang-standard-module-*)
 if ((${#slang_modules[@]})); then cp -a "${slang_modules[@]}" "$opt/lib/"; fi
 
-if $with_cycles; then
-    worker_src="$third/cycles/build/bin"
-    worker_dst="$opt/libexec/stucanvas/cycles"
-    mkdir -p "$worker_dst"/{lib,extlib,shader}
-    cp "$worker_src/stucanvas_cycles_worker" "$worker_dst/stucanvas_cycles_worker"
-    kernels=("$worker_src"/lib/*)
-    if ((${#kernels[@]})); then cp -L "${kernels[@]}" "$worker_dst/lib/"; fi
-    shaders=("$worker_src"/shader/*.oso)
-    if ((${#shaders[@]})); then cp -L "${shaders[@]}" "$worker_dst/shader/"; fi
-    worker_deps=$(ldd "$worker_src/stucanvas_cycles_worker")
-    [[ $worker_deps != *'not found'* ]] || fail "unresolved Cycles libraries: $worker_deps"
-    while read -r soname path; do
-        [[ $path == "$third/cycles/lib/"* ]] || continue
-        cp -L "$path" "$worker_dst/extlib/$soname"
-        patchelf --force-rpath --set-rpath '$ORIGIN' "$worker_dst/extlib/$soname"
-    done < <(awk '$2 == "=>" && $3 ~ /^\// { print $1, $3 }' <<<"$worker_deps")
-    patchelf --force-rpath --set-rpath '$ORIGIN/extlib' "$worker_dst/stucanvas_cycles_worker"
+# Strict non-redistribution check: forbid any NVIDIA proprietary SDK files.
+if find "$opt" \( -iname '*nvngx*' -o -iname '*optix*' -o -iname '*libcuda*' -o -iname '*libcudart*' \) | grep -q .; then
+    fail 'proprietary NVIDIA SDK artifact detected in staging tree; aborting'
 fi
 
+source_epoch=$(git -C "$root" log -1 --format=%ct 2>/dev/null || date +%s)
 {
     printf 'Source commit: '; git -C "$root" rev-parse HEAD
     printf 'Source dirty: '; if [[ -n $(git -C "$root" status --porcelain) ]]; then echo yes; else echo no; fi
+    printf 'SOURCE_DATE_EPOCH: %s\n' "$source_epoch"
     printf '\n[Platform]\n'; uname -smr
     ldd --version | sed -n '1p'
     printf '\n[Toolchain]\n'; "$compiler" --version; cmake --version; ninja --version; mold --version
     if command -v rustc >/dev/null; then rustc --version; fi
     if command -v cargo >/dev/null; then cargo --version; fi
-    printf '\n[CPU flags; prebuilt physics uses -march=native]\n'
-    awk -F ': *' '$1 ~ /^flags/ {print $2; exit}' /proc/cpuinfo
     printf '\n[CMake build settings]\n'
-    sed -n -E '/^(STUCANVAS_[^:]+:BOOL|CMAKE_BUILD_TYPE:STRING|CMAKE_LINKER_TYPE:STRING|CMAKE_GENERATOR:INTERNAL)=/p' "$cache"
+    sed -n -E '/^(STUCANVAS_[^:]+:BOOL|CMAKE_BUILD_TYPE:STRING|CMAKE_LINKER_TYPE:STRING|CMAKE_GENERATOR:INTERNAL)=/p' "$cache" | LC_ALL=C sort
     printf '\n[Cargo lock digest]\n'; (cd "$root" && sha256sum rust/ffi_backend/Cargo.lock)
-    if command -v pacman >/dev/null; then printf '\n[Host package versions]\n'; pacman -Q; fi
-    printf '\n[Optional Cycles worker]\n%s\n' "$with_cycles"
+    if command -v pacman >/dev/null; then printf '\n[Host package versions]\n'; pacman -Q | LC_ALL=C sort; fi
 } > "$opt/share/stucanvas/build-environment.txt"
 
-output="$root/build-oci-stage"
+output="$root/build-oci-stage-${compiler_choice}"
 rm -rf -- "$output"
 mv -- "$stage" "$output"
 trap - EXIT
 printf 'SDK staged: %s/opt_stucanvas\n' "$output"
+
 if ! $stage_only; then
-    buildah bud --layers -f "$output/Containerfile" -t "$tag" "$output"
+    if [[ $oci_builder == buildah ]]; then
+        buildah bud --layers \
+            --build-arg "ARCH_BASE=${arch_base}" \
+            --build-arg "SDK_COMPILER=${sdk_cxx}" \
+            --build-arg "SOURCE_DATE_EPOCH=${source_epoch}" \
+            -f "$output/Containerfile" -t "$tag" "$output"
+    else
+        docker build \
+            --build-arg "ARCH_BASE=${arch_base}" \
+            --build-arg "SDK_COMPILER=${sdk_cxx}" \
+            --build-arg "SOURCE_DATE_EPOCH=${source_epoch}" \
+            -f "$output/Containerfile" -t "$tag" "$output"
+    fi
 fi

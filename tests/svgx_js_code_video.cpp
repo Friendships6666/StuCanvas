@@ -10,10 +10,10 @@ import stucanvas;
 namespace {
 
 using namespace stucanvas::svgx;
-using stucanvas::geometry::SvgX2d;
-using stucanvas::geometry::SvgXWriteAnimationConfig;
-using stucanvas::geometry::SvgXWriteEasing;
-using stucanvas::geometry::SvgXWriteOrder;
+using stucanvas::modeling::SvgX2d;
+using stucanvas::modeling::SvgXWriteAnimationConfig;
+using stucanvas::modeling::SvgXWriteEasing;
+using stucanvas::modeling::SvgXWriteOrder;
 using namespace stucanvas::graphics;
 
 double clamp01(double x) {

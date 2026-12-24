@@ -14,10 +14,10 @@
 import stucanvas;
 
 namespace {
-using namespace stucanvas::geometry;
+using namespace stucanvas::modeling;
 using namespace stucanvas::graphics;
 using namespace stucanvas::svgx;
-using IA = StuPlot::IntervalSet<double>;
+using IA = stucanvas::modeling::interval::IntervalSet<double>;
 constexpr unsigned fps = 60, seconds = 60, populationSize = 28, generations = 96, detailed = 10;
 constexpr double detailStart = 2.5, roundSeconds = 5.0;
 constexpr double detailEnd = detailStart + detailed * roundSeconds;

@@ -21,11 +21,11 @@ module;
 #include <utility>
 #include <vector>
 
-module stucanvas.geometry;
+module stucanvas.modeling;
 
-#include "geometry_svgx_ops.h"
+#include "modeling_svgx.h"
 
-namespace stucanvas::geometry::detail {
+namespace stucanvas::modeling::detail {
 
 using namespace stucanvas::svgx;
 
@@ -1441,4 +1441,4 @@ SvgXDocument applySvgXFeatureMorph(const SvgXDocument& sourceDoc,
 }
 
 
-} // namespace stucanvas::geometry::detail
+} // namespace stucanvas::modeling::detail

@@ -17,7 +17,7 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Optimized default build type" FORCE)
 endif()
 
-option(STUCANVAS_BUILD_TESTS "Build backend tests" ON)
+option(STUCANVAS_BUILD_TESTS "Build StuCanvas tests" ON)
 option(STUCANVAS_BUILD_RUST_FFI "Build the Rust FFI library" ON)
 
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -85,7 +85,7 @@ else()
     add_subdirectory(third_party/box2d EXCLUDE_FROM_ALL)
     set_target_properties(box2d PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 
-    # Third-party IPC contact/cloth toolkit (MIT): isolated behind stucanvas_physics_backends (PRIVATE)
+    # Third-party IPC contact/cloth toolkit (MIT): isolated behind stucanvas_physics_solvers (PRIVATE)
     # with Abseil/CUDA/Tests/Python disabled to avoid ABI or symbol conflicts.
     set(_SC_SAVED_SCAN_MODULES ${CMAKE_CXX_SCAN_FOR_MODULES})
     set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
@@ -106,25 +106,25 @@ add_compile_options(
     -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 )
 
-add_library(stucanvas_physics_backends STATIC
-    src/physics_backends.cpp
+add_library(stucanvas_physics_solvers STATIC
+    src/physics_solvers.cpp
 )
-target_include_directories(stucanvas_physics_backends SYSTEM PRIVATE
+target_include_directories(stucanvas_physics_solvers SYSTEM PRIVATE
     "${CMAKE_SOURCE_DIR}/third_party/nvflow/flow/include/nvflow"
     "${CMAKE_SOURCE_DIR}/third_party/nvflow/flow/include/nvflowext"
 )
-target_compile_definitions(stucanvas_physics_backends PRIVATE
+target_compile_definitions(stucanvas_physics_solvers PRIVATE
     STUCANVAS_NVFLOW_LIB_DIR="${CMAKE_SOURCE_DIR}/third_party/nvflow/flow/_build/linux-x86_64/release"
 )
 if(_SC_PHYS_PREBUILT)
-    target_include_directories(stucanvas_physics_backends SYSTEM PRIVATE
+    target_include_directories(stucanvas_physics_solvers SYSTEM PRIVATE
         "${CMAKE_SOURCE_DIR}/third_party/jolt"
         "${CMAKE_SOURCE_DIR}/third_party/box2d/include"
         "${CMAKE_SOURCE_DIR}/third_party/ipc-toolkit/src"
         "${_SC_PREBUILT_PHYS_DIR}/include"
     )
-    target_compile_options(stucanvas_physics_backends PRIVATE -march=native)
-    target_compile_definitions(stucanvas_physics_backends PRIVATE
+    target_compile_options(stucanvas_physics_solvers PRIVATE -march=native)
+    target_compile_definitions(stucanvas_physics_solvers PRIVATE
         EIGEN_DONT_VECTORIZE=1
         JPH_DEBUG_RENDERER
         JPH_OBJECT_LAYER_BITS=16
@@ -141,7 +141,7 @@ if(_SC_PHYS_PREBUILT)
         JPH_USE_TZCNT
         SPDLOG_COMPILED_LIB
     )
-    target_link_libraries(stucanvas_physics_backends PRIVATE
+    target_link_libraries(stucanvas_physics_solvers PRIVATE
         "${_SC_PREBUILT_PHYS_DIR}/lib/libJolt.a"
         "${_SC_PREBUILT_PHYS_DIR}/lib/libbox2d.a"
         "${_SC_PREBUILT_PHYS_DIR}/lib/libipc_toolkit.a"
@@ -155,18 +155,19 @@ if(_SC_PHYS_PREBUILT)
         ${CMAKE_DL_LIBS}
     )
 else()
-    target_link_libraries(stucanvas_physics_backends PRIVATE Jolt box2d ipc::toolkit ${CMAKE_DL_LIBS})
+    target_link_libraries(stucanvas_physics_solvers PRIVATE Jolt box2d ipc::toolkit ${CMAKE_DL_LIBS})
 endif()
 
-add_library(stucanvas_geometry_backends STATIC
-    src/geometry_occt.cpp
-    src/geometry_cgal_ops.cpp
-    src/geometry_manifold_ops.cpp
-    src/geometry_openvdb_ops.cpp
-    src/geometry_artistic_mesh_ops.cpp
+add_library(stucanvas_modeling_kernels STATIC
+    src/modeling_occt.cpp
+    src/modeling_cgal.cpp
+    src/modeling_manifold.cpp
+    src/modeling_openvdb.cpp
+    src/modeling_sculpt.cpp
 )
-target_include_directories(stucanvas_geometry_backends PRIVATE ${OpenCASCADE_INCLUDE_DIR})
-target_link_libraries(stucanvas_geometry_backends PRIVATE
+target_include_directories(stucanvas_modeling_kernels PRIVATE ${OpenCASCADE_INCLUDE_DIR} /usr/include/eigen3)
+target_compile_definitions(stucanvas_modeling_kernels PRIVATE CGAL_EIGEN3_ENABLED)
+target_link_libraries(stucanvas_modeling_kernels PRIVATE
     TBB::tbb CGAL::CGAL manifold::manifold OpenVDB::openvdb
     ${OpenCASCADE_FoundationClasses_LIBRARIES}
     ${OpenCASCADE_ModelingData_LIBRARIES}
@@ -231,40 +232,40 @@ add_custom_command(
 )
 add_custom_target(stucanvas_slang_shaders DEPENDS ${STUCANVAS_BLEND_HDR} ${STUCANVAS_NV12_HDR} ${STUCANVAS_EXTRA_SHADER_HDRS})
 
-add_library(stucanvas_backend
+add_library(stucanvas
     src/stucanvas.algebra.cpp
-    src/stucanvas.backend.cpp
-    src/stucanvas.geometry.cpp
-    src/stucanvas.geometry.svgx.cpp
-    src/stucanvas.geometry.vector_path.cpp
+    src/stucanvas.timeline.cpp
+    src/stucanvas.modeling.cpp
+    src/stucanvas.modeling.svgx.cpp
+    src/stucanvas.modeling.vector_path.cpp
     src/stucanvas.art.cpp
     src/stucanvas.svgx.cpp
     src/stucanvas.graphics.cpp
     src/stucanvas.sound.cpp
     src/stucanvas.physics.cpp
-    src/stucanvas.vma_impl.cpp
-    src/stucanvas.stb_impl.cpp
-    src/stucanvas.ffmpeg_impl.cpp
+    src/graphics_vma.cpp
+    src/graphics_stb.cpp
+    src/graphics_ffmpeg.cpp
 )
-add_dependencies(stucanvas_backend stucanvas_slang_shaders)
-target_sources(stucanvas_backend
+add_dependencies(stucanvas stucanvas_slang_shaders)
+target_sources(stucanvas
     PUBLIC
         FILE_SET CXX_MODULES
         BASE_DIRS src
         FILES
             src/stucanvas.cppm
             src/stucanvas.algebra.cppm
-            src/stucanvas.backend.cppm
-            src/stucanvas.geometry.cppm
+            src/stucanvas.timeline.cppm
+            src/stucanvas.modeling.cppm
             src/stucanvas.art.cppm
             src/stucanvas.svgx.cppm
             src/stucanvas.graphics.cppm
             src/stucanvas.sound.cppm
             src/stucanvas.physics.cppm
 )
-set_source_files_properties(src/stucanvas.stb_impl.cpp src/stucanvas.vma_impl.cpp PROPERTIES COMPILE_FLAGS "-w")
-set_target_properties(stucanvas_backend PROPERTIES CXX_SCAN_FOR_MODULES ON)
-target_include_directories(stucanvas_backend
+set_source_files_properties(src/graphics_stb.cpp src/graphics_vma.cpp PROPERTIES COMPILE_FLAGS "-w")
+set_target_properties(stucanvas PROPERTIES CXX_SCAN_FOR_MODULES ON)
+target_include_directories(stucanvas
     SYSTEM PUBLIC
         ${CMAKE_SOURCE_DIR}/third_party/StuPlot/include
     SYSTEM PRIVATE
@@ -278,7 +279,7 @@ target_include_directories(stucanvas_backend
     PRIVATE
         ${CMAKE_BINARY_DIR}/generated
 )
-target_compile_definitions(stucanvas_backend PRIVATE
+target_compile_definitions(stucanvas PRIVATE
     SK_GANESH
     SK_VULKAN
     STUCANVAS_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -306,15 +307,15 @@ target_link_libraries(stucanvas_imgui
         vulkan
 )
 
-target_link_libraries(stucanvas_backend
+target_link_libraries(stucanvas
     PUBLIC
         TBB::tbb
         cpptrace::cpptrace
         stucanvas_imgui
         vortex::vortex
     PRIVATE
-        stucanvas_geometry_backends
-        stucanvas_physics_backends
+        stucanvas_modeling_kernels
+        stucanvas_physics_solvers
         ${STUCANVAS_SKIA_OUT}/libskparagraph.a
         ${STUCANVAS_SKIA_OUT}/libskshaper.a
         ${STUCANVAS_SKIA_OUT}/libskunicode_icu.a
@@ -361,84 +362,87 @@ if(STUCANVAS_BUILD_RUST_FFI)
         VERBATIM
     )
     add_custom_target(stucanvas_rust_ffi DEPENDS ${STUCANVAS_RUST_FFI_LIB})
-    add_dependencies(stucanvas_backend stucanvas_rust_ffi)
-    target_link_libraries(stucanvas_backend PRIVATE ${STUCANVAS_RUST_FFI_LIB} ssl crypto dl pthread m)
+    add_dependencies(stucanvas stucanvas_rust_ffi)
+    target_link_libraries(stucanvas PRIVATE ${STUCANVAS_RUST_FFI_LIB} ssl crypto dl pthread m)
 endif()
 
 if(STUCANVAS_BUILD_TESTS)
     enable_testing()
-    add_executable(stucanvas_backend_tests tests/backend_tests.cpp)
-    target_compile_options(stucanvas_backend_tests PRIVATE -UNDEBUG)
-    target_link_libraries(stucanvas_backend_tests PRIVATE stucanvas_backend)
-    add_test(NAME stucanvas.backend COMMAND stucanvas_backend_tests)
+    add_executable(stucanvas_integration_tests tests/integration_tests.cpp)
+    target_compile_options(stucanvas_integration_tests PRIVATE -UNDEBUG)
+    target_link_libraries(stucanvas_integration_tests PRIVATE stucanvas)
+    add_test(NAME stucanvas.integration COMMAND stucanvas_integration_tests)
 
-    add_executable(stucanvas_geometry_tests tests/geometry_tests.cpp)
-    target_compile_options(stucanvas_geometry_tests PRIVATE -UNDEBUG)
-    target_link_libraries(stucanvas_geometry_tests PRIVATE stucanvas_backend)
-    add_test(NAME stucanvas.geometry COMMAND stucanvas_geometry_tests)
+    add_executable(stucanvas_modeling_tests tests/modeling_tests.cpp)
+    target_compile_options(stucanvas_modeling_tests PRIVATE -UNDEBUG)
+    target_link_libraries(stucanvas_modeling_tests PRIVATE stucanvas)
+    add_test(NAME stucanvas.modeling COMMAND stucanvas_modeling_tests)
 
-    add_executable(stucanvas_designated_initializers_tests tests/designated_initializers_tests.cpp)
-    target_link_libraries(stucanvas_designated_initializers_tests PRIVATE stucanvas_backend)
-    add_test(NAME stucanvas.designated_initializers COMMAND stucanvas_designated_initializers_tests)
+    add_executable(stucanvas_designated_init_tests tests/designated_init_tests.cpp)
+    target_link_libraries(stucanvas_designated_init_tests PRIVATE stucanvas)
+    add_test(NAME stucanvas.designated_init COMMAND stucanvas_designated_init_tests)
 
     add_executable(stucanvas_svgx_write_preview tests/svgx_write_preview.cpp)
-    target_link_libraries(stucanvas_svgx_write_preview PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_svgx_write_preview PRIVATE stucanvas)
 
     add_executable(stucanvas_svgx_js_code_video tests/svgx_js_code_video.cpp)
-    target_link_libraries(stucanvas_svgx_js_code_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_svgx_js_code_video PRIVATE stucanvas)
 
     add_executable(stucanvas_typst_implicit_morph_warp_video tests/typst_implicit_morph_warp_video.cpp)
-    target_link_libraries(stucanvas_typst_implicit_morph_warp_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_typst_implicit_morph_warp_video PRIVATE stucanvas)
 
     add_executable(stucanvas_riemann_hypothesis_video tests/riemann_hypothesis_video.cpp)
-    target_link_libraries(stucanvas_riemann_hypothesis_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_riemann_hypothesis_video PRIVATE stucanvas)
 
     add_executable(stucanvas_artistic_sculpt_preview tests/artistic_sculpt_preview.cpp)
-    target_link_libraries(stucanvas_artistic_sculpt_preview PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_artistic_sculpt_preview PRIVATE stucanvas)
 
     add_executable(stucanvas_crane_clay_preview tests/crane_clay_preview.cpp)
-    target_link_libraries(stucanvas_crane_clay_preview PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_crane_clay_preview PRIVATE stucanvas)
 
     add_executable(stucanvas_ai_news_video tests/ai_news_video.cpp)
-    target_link_libraries(stucanvas_ai_news_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_ai_news_video PRIVATE stucanvas)
 
     add_executable(stucanvas_ref_recreation_video tests/ref_recreation_video.cpp)
-    target_link_libraries(stucanvas_ref_recreation_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_ref_recreation_video PRIVATE stucanvas)
 
     add_executable(stucanvas_sound_sync_2d_video tests/sound_sync_2d_video.cpp)
-    target_link_libraries(stucanvas_sound_sync_2d_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_sound_sync_2d_video PRIVATE stucanvas)
 
     add_executable(stucanvas_ed25519_video tests/ed25519_video.cpp)
-    target_link_libraries(stucanvas_ed25519_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_ed25519_video PRIVATE stucanvas)
 
     add_executable(stucanvas_vortex_astrolabe_preview tests/vortex_astrolabe_preview.cpp)
-    target_link_libraries(stucanvas_vortex_astrolabe_preview PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_vortex_astrolabe_preview PRIVATE stucanvas)
 
     add_executable(stucanvas_vortex_drill_preview tests/vortex_drill_preview.cpp)
-    target_link_libraries(stucanvas_vortex_drill_preview PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_vortex_drill_preview PRIVATE stucanvas)
 
     add_executable(stucanvas_vortex_bushing_preview tests/vortex_bushing_preview.cpp)
-    target_link_libraries(stucanvas_vortex_bushing_preview PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_vortex_bushing_preview PRIVATE stucanvas)
 
     add_executable(stucanvas_vortex_pumpjack_preview tests/vortex_pumpjack_preview.cpp)
-    target_link_libraries(stucanvas_vortex_pumpjack_preview PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_vortex_pumpjack_preview PRIVATE stucanvas)
 
     add_executable(stucanvas_vortex_earth_preview tests/vortex_earth_preview.cpp)
     target_include_directories(stucanvas_vortex_earth_preview PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
-    target_link_libraries(stucanvas_vortex_earth_preview PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_vortex_earth_preview PRIVATE stucanvas)
 
     add_executable(stucanvas_vortex_earth_xian_la_video tests/vortex_earth_xian_la_video.cpp)
     target_include_directories(stucanvas_vortex_earth_xian_la_video PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
-    target_link_libraries(stucanvas_vortex_earth_xian_la_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_vortex_earth_xian_la_video PRIVATE stucanvas)
 
     add_executable(stucanvas_vortex_volume_benchmark tests/vortex_volume_benchmark.cpp)
-    target_link_libraries(stucanvas_vortex_volume_benchmark PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_vortex_volume_benchmark PRIVATE stucanvas)
 
     add_executable(stucanvas_vortex_volume_matrix tests/vortex_volume_matrix.cpp)
-    target_link_libraries(stucanvas_vortex_volume_matrix PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_vortex_volume_matrix PRIVATE stucanvas)
 
     add_executable(stucanvas_vortex_dlss_benchmark tests/vortex_dlss_benchmark.cpp)
-    target_link_libraries(stucanvas_vortex_dlss_benchmark PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_vortex_dlss_benchmark PRIVATE stucanvas)
+
+    add_executable(stucanvas_vortex_v8_engine_benchmark tests/vortex_v8_engine_benchmark.cpp)
+    target_link_libraries(stucanvas_vortex_v8_engine_benchmark PRIVATE stucanvas)
 
     add_executable(stucanvas_vortex_gltf_render third_party/vortex/tests/gltf_render_cli.cpp)
     target_include_directories(stucanvas_vortex_gltf_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
@@ -448,34 +452,34 @@ endif()
 option(STUCANVAS_BUILD_VIDEO1 "Build the video1 production renderer" OFF)
 if(STUCANVAS_BUILD_VIDEO1)
     add_executable(stucanvas_heart_video video1/heart.cpp)
-    target_link_libraries(stucanvas_heart_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_heart_video PRIVATE stucanvas)
     add_executable(stucanvas_f32_video video1/f32.cpp)
-    target_link_libraries(stucanvas_f32_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_f32_video PRIVATE stucanvas)
     add_executable(stucanvas_f32_formula_video video1/f32_formula.cpp)
-    target_link_libraries(stucanvas_f32_formula_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_f32_formula_video PRIVATE stucanvas)
     add_executable(stucanvas_f32_range_video video1/f32_range.cpp)
-    target_link_libraries(stucanvas_f32_range_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_f32_range_video PRIVATE stucanvas)
     add_executable(stucanvas_resistance_box_video video1/resistance_box.cpp)
-    target_link_libraries(stucanvas_resistance_box_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_resistance_box_video PRIVATE stucanvas)
     add_executable(stucanvas_explicit_plot_video video1/explicit_plot.cpp)
-    target_link_libraries(stucanvas_explicit_plot_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_explicit_plot_video PRIVATE stucanvas)
     add_executable(stucanvas_marching_squares_video video1/marching_squares.cpp)
-    target_link_libraries(stucanvas_marching_squares_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_marching_squares_video PRIVATE stucanvas)
     add_executable(stucanvas_interval_plot_video video1/interval_plot.cpp)
-    target_link_libraries(stucanvas_interval_plot_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_interval_plot_video PRIVATE stucanvas)
     add_executable(stucanvas_de_video video1/differential_evolution.cpp)
-    target_link_libraries(stucanvas_de_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_de_video PRIVATE stucanvas)
     add_executable(stucanvas_turing_machine_video video1/turing_machine.cpp)
-    target_link_libraries(stucanvas_turing_machine_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_turing_machine_video PRIVATE stucanvas)
     add_executable(stucanvas_brep_viz_video video1/brep_visualization.cpp)
-    target_link_libraries(stucanvas_brep_viz_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_brep_viz_video PRIVATE stucanvas)
 
     add_executable(stucanvas_rasterization_demo_video video1/rasterization_demo.cpp)
-    target_link_libraries(stucanvas_rasterization_demo_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_rasterization_demo_video PRIVATE stucanvas)
 
     add_executable(stucanvas_graphics_standards_logos_video video1/graphics_standards_logos.cpp)
-    target_link_libraries(stucanvas_graphics_standards_logos_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_graphics_standards_logos_video PRIVATE stucanvas)
 
     add_executable(stucanvas_vpn_principle_video video1/vpn_principle_8k60.cpp)
-    target_link_libraries(stucanvas_vpn_principle_video PRIVATE stucanvas_backend)
+    target_link_libraries(stucanvas_vpn_principle_video PRIVATE stucanvas)
 endif()

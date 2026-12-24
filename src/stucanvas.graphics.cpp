@@ -1,9 +1,9 @@
 module;
 
-#include "stucanvas.vma_impl.h"
+#include "graphics_vma.h"
 #include "utils/pinned_vector.hpp"
-#include "stucanvas.stb_impl.h"
-#include "stucanvas.ffmpeg_impl.h"
+#include "graphics_stb.h"
+#include "graphics_ffmpeg.h"
 #include "image_blend_spv.h"
 #include "rgba_to_nv12_spv.h"
 #include "scanvas_sdf_points_vert_spv.h"
@@ -38,6 +38,9 @@ module;
 #include <SDL3/SDL_vulkan.h>
 
 #include "nanovdb_tools_impl.h"
+
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
@@ -150,7 +153,7 @@ public:
         const bool dedicated = (allocationPropertyFlags & kDedicatedAllocation_AllocationPropertyFlag) != 0;
         const bool lazy = (allocationPropertyFlags & kLazyAllocation_AllocationPropertyFlag) != 0;
         void* allocation = nullptr;
-        const VkResult res = vma_bridge::allocateMemoryForImage(allocator_, image, dedicated, lazy, &allocation);
+        const VkResult res = detail::vma::allocateMemoryForImage(allocator_, image, dedicated, lazy, &allocation);
         if (res == VK_SUCCESS) {
             *memory = reinterpret_cast<skgpu::VulkanBackendMemory>(allocation);
         }
@@ -161,25 +164,25 @@ public:
                                   BufferUsage usage,
                                   uint32_t allocationPropertyFlags,
                                   skgpu::VulkanBackendMemory* memory) override {
-        vma_bridge::BufferAllocKind kind = vma_bridge::BufferAllocKind::GpuOnly;
+        detail::vma::BufferAllocKind kind = detail::vma::BufferAllocKind::GpuOnly;
         switch (usage) {
             case BufferUsage::kGpuOnly:
-                kind = vma_bridge::BufferAllocKind::GpuOnly;
+                kind = detail::vma::BufferAllocKind::GpuOnly;
                 break;
             case BufferUsage::kCpuWritesGpuReads:
-                kind = vma_bridge::BufferAllocKind::CpuWritesGpuReads;
+                kind = detail::vma::BufferAllocKind::CpuWritesGpuReads;
                 break;
             case BufferUsage::kTransfersFromCpuToGpu:
-                kind = vma_bridge::BufferAllocKind::TransfersFromCpuToGpu;
+                kind = detail::vma::BufferAllocKind::TransfersFromCpuToGpu;
                 break;
             case BufferUsage::kTransfersFromGpuToCpu:
-                kind = vma_bridge::BufferAllocKind::TransfersFromGpuToCpu;
+                kind = detail::vma::BufferAllocKind::TransfersFromGpuToCpu;
                 break;
         }
         const bool dedicated = (allocationPropertyFlags & kDedicatedAllocation_AllocationPropertyFlag) != 0;
         const bool mapped = (allocationPropertyFlags & kPersistentlyMapped_AllocationPropertyFlag) != 0;
         void* allocation = nullptr;
-        const VkResult res = vma_bridge::allocateMemoryForBuffer(
+        const VkResult res = detail::vma::allocateMemoryForBuffer(
             allocator_, buffer, kind, dedicated, mapped, &allocation);
         if (res == VK_SUCCESS) {
             *memory = reinterpret_cast<skgpu::VulkanBackendMemory>(allocation);
@@ -193,7 +196,7 @@ public:
         VkDeviceSize offset = 0;
         VkDeviceSize size = 0;
         VkMemoryPropertyFlags memFlags = 0;
-        vma_bridge::getAllocationInfo(allocator_, allocation, &devMem, &offset, &size, &memFlags);
+        detail::vma::getAllocationInfo(allocator_, allocation, &devMem, &offset, &size, &memFlags);
 
         allocInfo->fMemory = devMem;
         allocInfo->fOffset = offset;
@@ -212,34 +215,34 @@ public:
     }
 
     VkResult mapMemory(const skgpu::VulkanBackendMemory& memory, void** data) override {
-        return vma_bridge::mapMemory(allocator_, reinterpret_cast<void*>(memory), data);
+        return detail::vma::mapMemory(allocator_, reinterpret_cast<void*>(memory), data);
     }
 
     void unmapMemory(const skgpu::VulkanBackendMemory& memory) override {
-        vma_bridge::unmapMemory(allocator_, reinterpret_cast<void*>(memory));
+        detail::vma::unmapMemory(allocator_, reinterpret_cast<void*>(memory));
     }
 
     VkResult flushMemory(const skgpu::VulkanBackendMemory& memory,
                          VkDeviceSize offset,
                          VkDeviceSize size) override {
-        return vma_bridge::flushAllocation(allocator_, reinterpret_cast<void*>(memory), offset, size);
+        return detail::vma::flushAllocation(allocator_, reinterpret_cast<void*>(memory), offset, size);
     }
 
     VkResult invalidateMemory(const skgpu::VulkanBackendMemory& memory,
                               VkDeviceSize offset,
                               VkDeviceSize size) override {
-        return vma_bridge::invalidateAllocation(allocator_, reinterpret_cast<void*>(memory), offset, size);
+        return detail::vma::invalidateAllocation(allocator_, reinterpret_cast<void*>(memory), offset, size);
     }
 
     void freeMemory(const skgpu::VulkanBackendMemory& memory) override {
-        vma_bridge::freeMemory(allocator_, reinterpret_cast<void*>(memory));
+        detail::vma::freeMemory(allocator_, reinterpret_cast<void*>(memory));
     }
 
     std::pair<uint64_t, uint64_t> totalAllocatedAndUsedMemory() const override {
         std::uint64_t blockBytes = 0;
         std::uint64_t allocBytes = 0;
         std::uint64_t allocCount = 0;
-        vma_bridge::calculateStatistics(allocator_, &blockBytes, &allocBytes, &allocCount);
+        detail::vma::calculateStatistics(allocator_, &blockBytes, &allocBytes, &allocCount);
         return {blockBytes, allocBytes};
     }
 
@@ -1289,7 +1292,7 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
     skgpu::VulkanExtensions vkExtensions;
     sk_sp<SkiaVmaAllocator> skiaAllocator;
     sk_sp<GrDirectContext> grContext;
-    std::unique_ptr<ffmpeg_bridge::FfmpegVulkanEncoderContext> ffmpegCtx;
+    std::unique_ptr<detail::ffmpeg::FfmpegVulkanEncoderContext> ffmpegCtx;
     std::atomic<bool> imguiInitialized{false};
     SDL_Window* imguiWindow{nullptr};
     VkRenderPass imguiRenderPass{VK_NULL_HANDLE};
@@ -1329,6 +1332,45 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
     VkShaderEXT nv12Shader{VK_NULL_HANDLE};
 
     std::unique_ptr<vortex::OptixRenderer> vortexRenderer{};
+
+    // Stateless-API automatic content-addressed geometry cache with EpochGC deferred reclamation
+    struct CachedVortexMesh {
+        vortex::MeshAsset asset{};
+        std::uint64_t lastUsedEpoch{0U};
+    };
+    struct CachedVortexVolume {
+        vortex::VolumeAsset asset{};
+        std::uint64_t lastUsedEpoch{0U};
+    };
+    struct CachedBrepTessellation {
+        stucanvas::modeling::Mesh3d mesh{};
+        std::uint64_t lastUsedEpoch{0U};
+    };
+    static constexpr std::uint64_t kVortexCacheGcHorizon = 8U;
+    std::uint64_t vortexCacheEpoch{0U};
+    vortex::Id nextVortexMeshAssetId{1U};
+    vortex::Id nextVortexVolumeAssetId{1U};
+    std::unordered_map<std::uint64_t, CachedVortexMesh> vortexMeshCache{};
+    std::unordered_map<std::uint64_t, CachedVortexVolume> vortexVolumeCache{};
+    std::unordered_map<std::uint64_t, CachedBrepTessellation> vortexBrepTessCache{};
+
+    void sweepVortexCacheEpochGC() {
+        const std::uint64_t epoch = vortexCacheEpoch;
+        auto sweepMap = [epoch](auto& cache) {
+            for (auto it = cache.begin(); it != cache.end();) {
+                if (epoch > it->second.lastUsedEpoch &&
+                    (epoch - it->second.lastUsedEpoch) > kVortexCacheGcHorizon) {
+                    it = cache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        };
+        sweepMap(vortexMeshCache);
+        sweepMap(vortexVolumeCache);
+        sweepMap(vortexBrepTessCache);
+    }
+
     bool externalInteropEnabled{false};
     PFN_vkGetMemoryFdKHR pfnGetMemoryFdKHR{nullptr};
     PFN_vkGetSemaphoreFdKHR pfnGetSemaphoreFdKHR{nullptr};
@@ -2475,7 +2517,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         }
 
         if (videoEncodeQueueFamily != UINT32_MAX && videoEncodeQueueCount > 0) {
-            ffmpeg_bridge::FfmpegVulkanInitInfo ffInfo{};
+            detail::ffmpeg::FfmpegVulkanInitInfo ffInfo{};
             ffInfo.instance = instance;
             ffInfo.physicalDevice = physicalDevice;
             ffInfo.device = device;
@@ -2485,7 +2527,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             ffInfo.videoEncodeQueueCount = 1;
             ffInfo.instanceExtensions = enabledInstanceExts;
             ffInfo.deviceExtensions = enabledDevExts;
-            ffmpegCtx = std::make_unique<ffmpeg_bridge::FfmpegVulkanEncoderContext>(ffInfo);
+            ffmpegCtx = std::make_unique<detail::ffmpeg::FfmpegVulkanEncoderContext>(ffInfo);
         }
 
         VkCommandPoolCreateInfo poolInfo{};
@@ -2497,7 +2539,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             throw std::runtime_error("GraphicsHub: vkCreateCommandPool failed");
         }
 
-        if (vma_bridge::createAllocator(apiVersion, physicalDevice, device, instance, &allocator) != VK_SUCCESS) {
+        if (detail::vma::createAllocator(apiVersion, physicalDevice, device, instance, &allocator) != VK_SUCCESS) {
             cleanup();
             throw std::runtime_error("GraphicsHub: vmaCreateAllocator failed");
         }
@@ -2585,10 +2627,10 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             vkFreeMemory(device, slot.dedicatedMemory, nullptr);
             slot.dedicatedMemory = VK_NULL_HANDLE;
         } else if (allocator != nullptr && slot.image != VK_NULL_HANDLE) {
-            vma_bridge::destroyImage(allocator, slot.image, slot.allocation);
+            detail::vma::destroyImage(allocator, slot.image, slot.allocation);
         }
         if (allocator != nullptr && slot.depthImage != VK_NULL_HANDLE) {
-            vma_bridge::destroyImage(allocator, slot.depthImage, slot.depthAllocation);
+            detail::vma::destroyImage(allocator, slot.depthImage, slot.depthAllocation);
         }
         const std::uint32_t nextGen = slot.generation + 1U;
         slot = ImageSlot{};
@@ -2655,12 +2697,12 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
                 vkDestroyFramebuffer(device, r.fb, nullptr);
             }
             if (r.layerBuf != VK_NULL_HANDLE && allocator != nullptr) {
-                vma_bridge::destroyBuffer(allocator, r.layerBuf, r.layerAlloc);
+                detail::vma::destroyBuffer(allocator, r.layerBuf, r.layerAlloc);
             }
             if (allocator != nullptr) {
                 for (auto& [ebuf, ealloc] : r.extraBuffers) {
                     if (ebuf != VK_NULL_HANDLE) {
-                        vma_bridge::destroyBuffer(allocator, ebuf, ealloc);
+                        detail::vma::destroyBuffer(allocator, ebuf, ealloc);
                     }
                 }
             }
@@ -2710,7 +2752,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             if (bslot.lastSignalVal <= completed &&
                 (forceAll || (currentEpoch.load(std::memory_order_relaxed) >= bslot.lastUsedEpoch + 64U))) {
                 if (allocator != nullptr && bslot.buffer != VK_NULL_HANDLE) {
-                    vma_bridge::destroyBuffer(allocator, bslot.buffer, bslot.allocation);
+                    detail::vma::destroyBuffer(allocator, bslot.buffer, bslot.allocation);
                 }
                 bslot = BufferSlot{};
             }
@@ -2829,13 +2871,13 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             }
             for (auto& slot : buffers) {
                 if (slot.alive && slot.buffer != VK_NULL_HANDLE) {
-                    vma_bridge::destroyBuffer(allocator, slot.buffer, slot.allocation);
+                    detail::vma::destroyBuffer(allocator, slot.buffer, slot.allocation);
                     slot.alive = false;
                     slot.buffer = VK_NULL_HANDLE;
                     slot.allocation = VK_NULL_HANDLE;
                 }
             }
-            vma_bridge::destroyAllocator(allocator);
+            detail::vma::destroyAllocator(allocator);
             allocator = VK_NULL_HANDLE;
         }
 
@@ -3208,7 +3250,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
 
         VkImage image = VK_NULL_HANDLE;
         void* allocation = nullptr;
-        if (vma_bridge::createImage(allocator, &imgInfo, &image, &allocation) != VK_SUCCESS) {
+        if (detail::vma::createImage(allocator, &imgInfo, &image, &allocation) != VK_SUCCESS) {
             throw std::runtime_error("GraphicsHub: vmaCreateImage failed");
         }
 
@@ -3671,14 +3713,14 @@ VideoEncoder GraphicsHub::createVideoEncoder(const VideoEncodeConfig& config) {
     if (!hardwareVideoEncodeActive()) {
         throw std::runtime_error("GraphicsHub::createVideoEncoder: Vulkan Video hardware encode not active");
     }
-    ffmpeg_bridge::VideoSessionConfig vc{};
+    detail::ffmpeg::VideoSessionConfig vc{};
     vc.outputPath = config.outputPath;
     vc.width = config.width;
     vc.height = config.height;
     vc.fps = config.fps;
     vc.bitrate = config.bitrate;
     vc.gopSize = config.gopSize;
-    vc.codec = static_cast<ffmpeg_bridge::VideoCodecKind>(config.codec);
+    vc.codec = static_cast<detail::ffmpeg::VideoCodecKind>(config.codec);
     vc.enableAudio = config.enableAudio;
     vc.audioSampleRate = config.audioSampleRate;
     vc.audioChannels = config.audioChannels;
@@ -4011,7 +4053,7 @@ VramStats GraphicsHub::vramStats() const {
     std::uint64_t blockBytes = 0;
     std::uint64_t allocBytes = 0;
     std::uint64_t allocCount = 0;
-    vma_bridge::calculateStatistics(impl_->allocator, &blockBytes, &allocBytes, &allocCount);
+    detail::vma::calculateStatistics(impl_->allocator, &blockBytes, &allocBytes, &allocCount);
     stats.allocationCount = allocCount;
     stats.allocationBytes = allocBytes;
     stats.validationErrors = impl_->validationErrorCount.load(std::memory_order_relaxed);
@@ -4053,10 +4095,10 @@ GpuImageHandle GraphicsHub::drawVector3D(
     enum class VecKind : std::uint8_t { SCanvas, PointCloud3d, Polyline3d, Mesh3d };
     struct ResolvedItem {
         VecKind kind{VecKind::Mesh3d};
-        const stucanvas::geometry::SCanvas* scanvas{nullptr};
-        const stucanvas::geometry::PointCloud3d* cloud3{nullptr};
-        const stucanvas::geometry::Polyline3d* poly3{nullptr};
-        stucanvas::geometry::Mesh3d mesh3{};
+        const stucanvas::modeling::SCanvas* scanvas{nullptr};
+        const stucanvas::modeling::PointCloud3d* cloud3{nullptr};
+        const stucanvas::modeling::Polyline3d* poly3{nullptr};
+        stucanvas::modeling::Mesh3d mesh3{};
         Mat4dColMajor model;
         stucanvas::art::VectorArtNode art;
         bool isCustom{false};
@@ -4075,7 +4117,7 @@ GpuImageHandle GraphicsHub::drawVector3D(
             using T = std::decay_t<decltype(g)>;
             if constexpr (std::is_same_v<T, std::monostate>) {
                 throw std::invalid_argument("GraphicsHub::drawVector3D: empty DrawGeometryVariant");
-            } else if constexpr (std::is_same_v<T, stucanvas::geometry::SCanvas>) {
+            } else if constexpr (std::is_same_v<T, stucanvas::modeling::SCanvas>) {
                 resolved.push_back(ResolvedItem{VecKind::SCanvas, &g, nullptr, nullptr, {}, item.modelMatrixColMajor, {}, false, {}});
                 const auto& canvas = g.asset();
                 const auto addPoint = [&](const auto& p) { accum(xformPt(item.modelMatrixColMajor, p.x, p.y, p.z)); };
@@ -4084,17 +4126,17 @@ GpuImageHandle GraphicsHub::drawVector3D(
                 for (const auto& draw : canvas.draws) {
                     for (const auto& cmd : draw.segments) accum(xformPt(item.modelMatrixColMajor, cmd.p0.x, cmd.p0.y, cmd.p0.z));
                 }
-            } else if constexpr (std::is_same_v<T, stucanvas::geometry::SvgX2d> ||
-                                 std::is_same_v<T, stucanvas::geometry::Volume3d>) {
+            } else if constexpr (std::is_same_v<T, stucanvas::modeling::SvgX2d> ||
+                                 std::is_same_v<T, stucanvas::modeling::Volume3d>) {
                 throw std::invalid_argument("GraphicsHub::drawVector3D: SvgX2d and Volume3d are not valid vector 3D items");
-            } else if constexpr (std::is_same_v<T, stucanvas::geometry::Mesh3d> ||
-                                 std::is_same_v<T, stucanvas::geometry::Brep3d>) {
+            } else if constexpr (std::is_same_v<T, stucanvas::modeling::Mesh3d> ||
+                                 std::is_same_v<T, stucanvas::modeling::Brep3d>) {
                 std::uint32_t vArtId = item.overrideVectorArtId;
                 if (vArtId == 0) {
                     vArtId = (g.art().customShaderArtId != 0) ? g.art().customShaderArtId : g.art().vectorArtId;
                 }
-                stucanvas::geometry::Mesh3d m = [&]() {
-                    if constexpr (std::is_same_v<T, stucanvas::geometry::Brep3d>) return g.tessellate();
+                stucanvas::modeling::Mesh3d m = [&]() {
+                    if constexpr (std::is_same_v<T, stucanvas::modeling::Brep3d>) return g.tessellate();
                     else return g;
                 }();
                 const auto* cArt = art.findCustomShaderArt(vArtId);
@@ -4112,17 +4154,17 @@ GpuImageHandle GraphicsHub::drawVector3D(
                     item.modelMatrixColMajor, vArt ? *vArt : stucanvas::art::VectorArtNode{},
                     cArt != nullptr, cArt ? *cArt : stucanvas::art::CustomShaderArtNode{}
                 });
-            } else if constexpr (std::is_same_v<T, stucanvas::geometry::PointCloud3d>) {
-                const std::uint32_t vArtId = item.overrideVectorArtId != 0 ? item.overrideVectorArtId : g.art.vectorArtId;
+            } else if constexpr (std::is_same_v<T, stucanvas::modeling::PointCloud3d>) {
+                const std::uint32_t vArtId = item.overrideVectorArtId != 0 ? item.overrideVectorArtId : g.art().vectorArtId;
                 const auto* vArt = art.findVectorArt(vArtId);
                 if (!vArt) throw std::invalid_argument("GraphicsHub::drawVector3D: missing VectorArtNode for PointCloud3d");
-                if (!g.points.empty()) accum(xformPt(item.modelMatrixColMajor, g.points[0].x, g.points[0].y, g.points[0].z));
+                if (!g.points().empty()) accum(xformPt(item.modelMatrixColMajor, g.points()[0].x, g.points()[0].y, g.points()[0].z));
                 resolved.push_back(ResolvedItem{VecKind::PointCloud3d, nullptr, &g, nullptr, {}, item.modelMatrixColMajor, *vArt, false, {}});
-            } else if constexpr (std::is_same_v<T, stucanvas::geometry::Polyline3d>) {
-                const std::uint32_t vArtId = item.overrideVectorArtId != 0 ? item.overrideVectorArtId : g.art.vectorArtId;
+            } else if constexpr (std::is_same_v<T, stucanvas::modeling::Polyline3d>) {
+                const std::uint32_t vArtId = item.overrideVectorArtId != 0 ? item.overrideVectorArtId : g.art().vectorArtId;
                 const auto* vArt = art.findVectorArt(vArtId);
                 if (!vArt) throw std::invalid_argument("GraphicsHub::drawVector3D: missing VectorArtNode for Polyline3d");
-                if (!g.points.empty()) accum(xformPt(item.modelMatrixColMajor, g.points[0].x, g.points[0].y, g.points[0].z));
+                if (!g.points().empty()) accum(xformPt(item.modelMatrixColMajor, g.points()[0].x, g.points()[0].y, g.points()[0].z));
                 resolved.push_back(ResolvedItem{VecKind::Polyline3d, nullptr, nullptr, &g, {}, item.modelMatrixColMajor, *vArt, false, {}});
             }
         }, item.geometry);
@@ -4279,8 +4321,8 @@ GpuImageHandle GraphicsHub::drawVector3D(
             batch.count += 3U;
         };
         if (r.kind == VecKind::SCanvas) {
-            using stucanvas::geometry::Point3d;
-            using stucanvas::geometry::VectorPathVerb;
+            using stucanvas::modeling::Point3d;
+            using stucanvas::modeling::VectorPathVerb;
             const auto color = [](stucanvas::svgx::SvgXColor value) {
                 return std::array{value.r / 255.f, value.g / 255.f, value.b / 255.f, value.a / 255.f};
             };
@@ -4372,7 +4414,7 @@ GpuImageHandle GraphicsHub::drawVector3D(
 
         if (r.kind == VecKind::PointCloud3d) {
             batch.kind = BK::Points;
-            const auto& pts = r.cloud3->points;
+            const auto& pts = r.cloud3->points();
             batch.data.reserve(pts.size() * 4U);
             for (std::size_t i = 0; i < pts.size(); ++i) {
                 const float u = pts.size() > 1 ? static_cast<float>(i) / static_cast<float>(pts.size() - 1U) : 0.0f;
@@ -4380,7 +4422,7 @@ GpuImageHandle GraphicsHub::drawVector3D(
             }
         } else if (r.kind == VecKind::Polyline3d) {
             batch.kind = BK::Lines;
-            const auto& pts = r.poly3->points;
+            const auto& pts = r.poly3->points();
             if (pts.size() >= 2U) {
                 const bool closed = (pts.size() >= 3U) &&
                     (std::abs(pts.front().x - pts.back().x) +
@@ -4686,24 +4728,17 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
             using T = std::decay_t<decltype(g)>;
             if constexpr (std::is_same_v<T, std::monostate>) {
                 throw std::invalid_argument("GraphicsHub::draw: DrawItem geometry must not be empty");
-            } else if constexpr (std::is_same_v<T, stucanvas::geometry::SvgX2d>) {
+            } else if constexpr (std::is_same_v<T, stucanvas::modeling::SvgX2d>) {
                 bindEngine(TargetEngine::SvgX);
                 svgxIndices.push_back(idx);
-            } else if constexpr (std::is_same_v<T, stucanvas::geometry::SCanvas>) {
+            } else if constexpr (std::is_same_v<T, stucanvas::modeling::SCanvas>) {
                 bindEngine(TargetEngine::SCanvasVector);
                 vectorItems.push_back(VectorScene3DItem{
                     .geometry = g,
                     .modelMatrixColMajor = item.modelMatrixColMajor,
                 });
             } else {
-                const stucanvas::geometry::ArtBinding binding = [&]() {
-                    if constexpr (std::is_same_v<T, stucanvas::geometry::PointCloud3d> ||
-                                  std::is_same_v<T, stucanvas::geometry::Polyline3d>) {
-                        return g.art;
-                    } else {
-                        return g.art();
-                    }
-                }();
+                const stucanvas::modeling::ArtBinding& binding = g.art();
                 const std::uint32_t artId = (item.overrideMaterialId != 0U)
                     ? item.overrideMaterialId
                     : ((binding.customShaderArtId != 0U)
@@ -4719,10 +4754,10 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
                 }
                 RenderPayloadFormat fmt = item.formatHint;
                 if (fmt == RenderPayloadFormat::Auto) {
-                    if constexpr (std::is_same_v<T, stucanvas::geometry::Volume3d>) fmt = RenderPayloadFormat::Volume3d;
-                    else if constexpr (std::is_same_v<T, stucanvas::geometry::Brep3d>) fmt = RenderPayloadFormat::Brep3d;
-                    else if constexpr (std::is_same_v<T, stucanvas::geometry::PointCloud3d>) fmt = RenderPayloadFormat::PointCloud3d;
-                    else if constexpr (std::is_same_v<T, stucanvas::geometry::Polyline3d>) fmt = RenderPayloadFormat::Polyline3d;
+                    if constexpr (std::is_same_v<T, stucanvas::modeling::Volume3d>) fmt = RenderPayloadFormat::Volume3d;
+                    else if constexpr (std::is_same_v<T, stucanvas::modeling::Brep3d>) fmt = RenderPayloadFormat::Brep3d;
+                    else if constexpr (std::is_same_v<T, stucanvas::modeling::PointCloud3d>) fmt = RenderPayloadFormat::PointCloud3d;
+                    else if constexpr (std::is_same_v<T, stucanvas::modeling::Polyline3d>) fmt = RenderPayloadFormat::Polyline3d;
                     else fmt = RenderPayloadFormat::Mesh3d;
                 }
                 std::visit([&](const auto& artVal) {
@@ -4769,7 +4804,7 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
             task.kind = Impl::PendingTask::Kind::RenderSvgX;
             task.target = target;
             task.svgDoc = std::make_shared<const stucanvas::svgx::SvgXDocument>(
-                std::get<stucanvas::geometry::SvgX2d>(item.geometry).document());
+                std::get<stucanvas::modeling::SvgX2d>(item.geometry).document());
             if (item.perspectiveMatrixColMajor.cols != Mat4dColMajor::identity().cols) {
                 task.svgPerspective = item.perspectiveMatrixColMajor;
                 task.hasSvgPerspective = true;
@@ -4794,8 +4829,8 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
     if (chosenEngine == TargetEngine::SCanvasVector) {
         VectorScene3DConfig vecCfg{};
         const bool svgCoordinates = std::ranges::all_of(vectorItems, [](const auto& item) {
-            return std::holds_alternative<stucanvas::geometry::SCanvas>(item.geometry) &&
-                   std::get<stucanvas::geometry::SCanvas>(item.geometry).asset().svgxCanvasSize.has_value();
+            return std::holds_alternative<stucanvas::modeling::SCanvas>(item.geometry) &&
+                   std::get<stucanvas::modeling::SCanvas>(item.geometry).asset().svgxCanvasSize.has_value();
         });
         if (request.useExplicitViewProjection) {
             vecCfg.viewProjectionMatrixColMajor = request.viewProjectionMatrixColMajor;
@@ -5431,10 +5466,127 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
         return profileId;
     };
 
+    // Begin automatic content-addressed cache epoch (stateless user API, zero redundant CPU/GPU work)
+    ++vortexCacheEpoch;
+    std::unordered_set<vortex::Id> frameMeshIds;
+    std::unordered_set<vortex::Id> frameVolumeIds;
+
+    auto hashMeshContent = [](const stucanvas::modeling::Mesh3d& mesh,
+                              const std::vector<float>& customUvs,
+                              const std::vector<float>& customNormals,
+                              const std::vector<float>& vcols) -> std::uint64_t {
+        XXH3_state_t* st = XXH3_createState();
+        XXH3_64bits_reset(st);
+        const auto& rawPos = mesh.rawPositions();
+        const auto& idx = mesh.indices();
+        const auto& xform = mesh.pendingTransform();
+        const std::size_t counts[5] = {rawPos.size(), idx.size(), customUvs.size(), customNormals.size(), vcols.size()};
+        XXH3_64bits_update(st, counts, sizeof(counts));
+        XXH3_64bits_update(st, xform.m.data(), xform.m.size() * sizeof(double));
+        if (!rawPos.empty()) XXH3_64bits_update(st, rawPos.data(), rawPos.size() * sizeof(double));
+        if (!idx.empty()) XXH3_64bits_update(st, idx.data(), idx.size() * sizeof(std::uint32_t));
+        if (!customUvs.empty()) XXH3_64bits_update(st, customUvs.data(), customUvs.size() * sizeof(float));
+        if (!customNormals.empty()) XXH3_64bits_update(st, customNormals.data(), customNormals.size() * sizeof(float));
+        if (!vcols.empty()) XXH3_64bits_update(st, vcols.data(), vcols.size() * sizeof(float));
+        const std::uint64_t digest = XXH3_64bits_digest(st);
+        XXH3_freeState(st);
+        return digest;
+    };
+
+    // Build crease-angle (42 deg) smoothed vertex normals so curved pipes/cylinders shade smoothly
+    // while mechanical 90-deg edges stay crisp. Runs once per unique mesh content hash.
+    auto buildAutoCreaseNormals = [](vortex::MeshAsset& vm) {
+        const std::size_t triCount = vm.indices.size() / 3U;
+        if (triCount == 0U || vm.positions.empty()) return;
+        std::vector<vortex::Vec3> faceNormals(triCount);
+        std::vector<float> faceAreas(triCount);
+        std::vector<std::vector<std::uint32_t>> vertFaces(vm.positions.size());
+        for (std::size_t t = 0; t < triCount; ++t) {
+            const std::uint32_t i0 = vm.indices[t * 3U + 0U];
+            const std::uint32_t i1 = vm.indices[t * 3U + 1U];
+            const std::uint32_t i2 = vm.indices[t * 3U + 2U];
+            const auto& p0 = vm.positions[i0];
+            const auto& p1 = vm.positions[i1];
+            const auto& p2 = vm.positions[i2];
+            const float ex = p1.x - p0.x, ey = p1.y - p0.y, ez = p1.z - p0.z;
+            const float fx = p2.x - p0.x, fy = p2.y - p0.y, fz = p2.z - p0.z;
+            const float nx = ey * fz - ez * fy;
+            const float ny = ez * fx - ex * fz;
+            const float nz = ex * fy - ey * fx;
+            const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (len > 1.0e-12f) {
+                faceNormals[t] = {nx / len, ny / len, nz / len};
+                faceAreas[t] = 0.5f * len;
+            } else {
+                faceNormals[t] = {0.0f, 1.0f, 0.0f};
+                faceAreas[t] = 0.0f;
+            }
+            vertFaces[i0].push_back(static_cast<std::uint32_t>(t));
+            vertFaces[i1].push_back(static_cast<std::uint32_t>(t));
+            vertFaces[i2].push_back(static_cast<std::uint32_t>(t));
+        }
+
+        constexpr float kCosCrease = 0.7431448f; // cos(42 deg)
+        const bool hasUvs = !vm.uv_sets.empty() && vm.uv_sets[0].size() == vm.positions.size();
+        const bool hasColors = vm.colors.size() == vm.positions.size();
+
+        std::vector<vortex::Vec3> outPos;
+        std::vector<vortex::Vec3> outNorm;
+        std::vector<vortex::Vec2> outUv;
+        std::vector<vortex::Vec4> outCol;
+        std::vector<std::uint32_t> outIdx;
+        outPos.reserve(triCount * 3U);
+        outNorm.reserve(triCount * 3U);
+        if (hasUvs) outUv.reserve(triCount * 3U);
+        if (hasColors) outCol.reserve(triCount * 3U);
+        outIdx.reserve(triCount * 3U);
+
+        // Deduplicate (origVert, quantizedNormal) to keep vertex buffers compact
+        std::unordered_map<std::uint64_t, std::uint32_t> splitMap;
+        splitMap.reserve(vm.positions.size() * 2U);
+
+        for (std::size_t t = 0; t < triCount; ++t) {
+            const auto& fn = faceNormals[t];
+            for (int c = 0; c < 3; ++c) {
+                const std::uint32_t vi = vm.indices[t * 3U + static_cast<std::size_t>(c)];
+                float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+                for (const std::uint32_t adjT : vertFaces[vi]) {
+                    const auto& an = faceNormals[adjT];
+                    const float d = fn.x * an.x + fn.y * an.y + fn.z * an.z;
+                    if (d >= kCosCrease) {
+                        const float w = faceAreas[adjT];
+                        sx += an.x * w;
+                        sy += an.y * w;
+                        sz += an.z * w;
+                    }
+                }
+                const float sl = std::sqrt(sx * sx + sy * sy + sz * sz);
+                const vortex::Vec3 nrm = (sl > 1.0e-12f) ? vortex::Vec3{sx / sl, sy / sl, sz / sl} : fn;
+                const auto qx = static_cast<std::uint64_t>(std::lround(nrm.x * 512.0f) + 1024) & 0x7FFULL;
+                const auto qy = static_cast<std::uint64_t>(std::lround(nrm.y * 512.0f) + 1024) & 0x7FFULL;
+                const auto qz = static_cast<std::uint64_t>(std::lround(nrm.z * 512.0f) + 1024) & 0x7FFULL;
+                const std::uint64_t key = (static_cast<std::uint64_t>(vi) << 33U) | (qx << 22U) | (qy << 11U) | qz;
+                auto [it, inserted] = splitMap.emplace(key, static_cast<std::uint32_t>(outPos.size()));
+                if (inserted) {
+                    outPos.push_back(vm.positions[vi]);
+                    outNorm.push_back(nrm);
+                    if (hasUvs) outUv.push_back(vm.uv_sets[0][vi]);
+                    if (hasColors) outCol.push_back(vm.colors[vi]);
+                }
+                outIdx.push_back(it->second);
+            }
+        }
+        vm.positions = std::move(outPos);
+        vm.normals = std::move(outNorm);
+        if (hasUvs) vm.uv_sets[0] = std::move(outUv);
+        if (hasColors) vm.colors = std::move(outCol);
+        vm.indices = std::move(outIdx);
+    };
+
     // Meshes, Volumes & Instances
     for (const auto& item : config.items) {
-        if (std::holds_alternative<stucanvas::geometry::Volume3d>(item.geometry)) {
-            const auto& vol = std::get<stucanvas::geometry::Volume3d>(item.geometry);
+        if (std::holds_alternative<stucanvas::modeling::Volume3d>(item.geometry)) {
+            const auto& vol = std::get<stucanvas::modeling::Volume3d>(item.geometry);
             if (vol.empty()) continue;
             const std::uint32_t vw = vol.width();
             const std::uint32_t vh = vol.height();
@@ -5450,68 +5602,60 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
             const auto* volumeMat = art.findVolumeMaterial(matId);
             const bool homogeneous_volume =
                 volumeMat != nullptr && volumeMat->kind == stucanvas::art::VolumeKind::Homogeneous;
-            vortex::VolumeAsset va{};
-            va.id = static_cast<vortex::Id>(scene->resource_pool.volumes.size() + 1U);
-            va.format = vortex::VolumeFormat::DenseGrid;
-            va.bounds_min = {static_cast<float>(bmin.x), static_cast<float>(bmin.y), static_cast<float>(bmin.z)};
-            va.bounds_max = {static_cast<float>(bmax.x), static_cast<float>(bmax.y), static_cast<float>(bmax.z)};
-            if (homogeneous_volume) {
-                // Homogeneous media ignore the density grid; upload only a single
-                // dummy voxel so memory and majorant preparation stay O(1).
-                va.voxel_size = {static_cast<float>(bmax.x - bmin.x),
-                                 static_cast<float>(bmax.y - bmin.y),
-                                 static_cast<float>(bmax.z - bmin.z)};
-                va.dim_x = 1U;
-                va.dim_y = 1U;
-                va.dim_z = 1U;
-                va.data.resize(sizeof(float));
-                const float one = 1.0f;
-                std::memcpy(va.data.data(), &one, sizeof(float));
-            } else {
-                va.voxel_size = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
-                va.dim_x = vw;
-                va.dim_y = vh;
-                va.dim_z = vd;
-                va.data.resize(dens.size() * sizeof(float));
-                std::memcpy(va.data.data(), dens.data(), va.data.size());
-            }
-            const vortex::Id volResId = va.id;
-            scene->resource_pool.volumes.push_back(std::move(va));
+
+            auto acquireCachedVolume = [&](std::uint32_t dimX, std::uint32_t dimY, std::uint32_t dimZ,
+                                           double voxX, double voxY, double voxZ,
+                                           const float* srcFloats, std::size_t floatCount,
+                                           std::uint64_t channelSalt) -> vortex::Id {
+                XXH3_state_t* st = XXH3_createState();
+                XXH3_64bits_reset(st);
+                const std::uint64_t hdr[5] = {channelSalt, dimX, dimY, dimZ, floatCount};
+                const double bnds[6] = {bmin.x, bmin.y, bmin.z, bmax.x, bmax.y, bmax.z};
+                XXH3_64bits_update(st, hdr, sizeof(hdr));
+                XXH3_64bits_update(st, bnds, sizeof(bnds));
+                if (floatCount > 0U) XXH3_64bits_update(st, srcFloats, floatCount * sizeof(float));
+                const std::uint64_t h = XXH3_64bits_digest(st);
+                XXH3_freeState(st);
+
+                auto it = vortexVolumeCache.find(h);
+                if (it == vortexVolumeCache.end()) {
+                    vortex::VolumeAsset va{};
+                    va.id = nextVortexVolumeAssetId++;
+                    va.format = vortex::VolumeFormat::DenseGrid;
+                    va.bounds_min = {static_cast<float>(bmin.x), static_cast<float>(bmin.y), static_cast<float>(bmin.z)};
+                    va.bounds_max = {static_cast<float>(bmax.x), static_cast<float>(bmax.y), static_cast<float>(bmax.z)};
+                    va.voxel_size = {static_cast<float>(voxX), static_cast<float>(voxY), static_cast<float>(voxZ)};
+                    va.dim_x = dimX;
+                    va.dim_y = dimY;
+                    va.dim_z = dimZ;
+                    va.data.resize(floatCount * sizeof(float));
+                    if (floatCount > 0U) std::memcpy(va.data.data(), srcFloats, va.data.size());
+                    it = vortexVolumeCache.emplace(h, CachedVortexVolume{std::move(va), vortexCacheEpoch}).first;
+                } else {
+                    it->second.lastUsedEpoch = vortexCacheEpoch;
+                }
+                const vortex::Id id = it->second.asset.id;
+                if (frameVolumeIds.insert(id).second) {
+                    scene->resource_pool.volumes.push_back(it->second.asset);
+                }
+                return id;
+            };
+
+            const float one = 1.0f;
+            const vortex::Id volResId = homogeneous_volume
+                ? acquireCachedVolume(1U, 1U, 1U, bmax.x - bmin.x, bmax.y - bmin.y, bmax.z - bmin.z, &one, 1U, 1ULL)
+                : acquireCachedVolume(vw, vh, vd, vx, vy, vz, dens.data(), dens.size(), 1ULL);
 
             vortex::Id tempResId = 0U;
             const auto& temp = vol.temperature();
             if (temp.size() == dens.size() && !temp.empty()) {
-                vortex::VolumeAsset vtemp{};
-                vtemp.id = static_cast<vortex::Id>(scene->resource_pool.volumes.size() + 1U);
-                vtemp.format = vortex::VolumeFormat::DenseGrid;
-                vtemp.bounds_min = {static_cast<float>(bmin.x), static_cast<float>(bmin.y), static_cast<float>(bmin.z)};
-                vtemp.bounds_max = {static_cast<float>(bmax.x), static_cast<float>(bmax.y), static_cast<float>(bmax.z)};
-                vtemp.voxel_size = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
-                vtemp.dim_x = vw;
-                vtemp.dim_y = vh;
-                vtemp.dim_z = vd;
-                vtemp.data.resize(temp.size() * sizeof(float));
-                std::memcpy(vtemp.data.data(), temp.data(), vtemp.data.size());
-                tempResId = vtemp.id;
-                scene->resource_pool.volumes.push_back(std::move(vtemp));
+                tempResId = acquireCachedVolume(vw, vh, vd, vx, vy, vz, temp.data(), temp.size(), 2ULL);
             }
 
             vortex::Id flameResId = 0U;
             const auto& flame = vol.flame();
             if (flame.size() == dens.size() && !flame.empty()) {
-                vortex::VolumeAsset vflame{};
-                vflame.id = static_cast<vortex::Id>(scene->resource_pool.volumes.size() + 1U);
-                vflame.format = vortex::VolumeFormat::DenseGrid;
-                vflame.bounds_min = {static_cast<float>(bmin.x), static_cast<float>(bmin.y), static_cast<float>(bmin.z)};
-                vflame.bounds_max = {static_cast<float>(bmax.x), static_cast<float>(bmax.y), static_cast<float>(bmax.z)};
-                vflame.voxel_size = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
-                vflame.dim_x = vw;
-                vflame.dim_y = vh;
-                vflame.dim_z = vd;
-                vflame.data.resize(flame.size() * sizeof(float));
-                std::memcpy(vflame.data.data(), flame.data(), vflame.data.size());
-                flameResId = vflame.id;
-                scene->resource_pool.volumes.push_back(std::move(vflame));
+                flameResId = acquireCachedVolume(vw, vh, vd, vx, vy, vz, flame.data(), flame.size(), 3ULL);
             }
 
             const vortex::Id profId = resolveArtProfile(matId, volResId, tempResId, flameResId);
@@ -5536,56 +5680,83 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
             scene->binding.instances.push_back(std::move(inst));
             continue;
         }
-        if (!std::holds_alternative<stucanvas::geometry::Mesh3d>(item.geometry) &&
-            !std::holds_alternative<stucanvas::geometry::Brep3d>(item.geometry)) {
+        if (!std::holds_alternative<stucanvas::modeling::Mesh3d>(item.geometry) &&
+            !std::holds_alternative<stucanvas::modeling::Brep3d>(item.geometry)) {
             continue;
         }
-        const stucanvas::geometry::Mesh3d mesh = std::holds_alternative<stucanvas::geometry::Brep3d>(item.geometry)
-            ? std::get<stucanvas::geometry::Brep3d>(item.geometry).tessellate()
-            : std::get<stucanvas::geometry::Mesh3d>(item.geometry);
-        const auto posVec = mesh.positions();
-        const auto& idxVec = mesh.indices();
-        if (posVec.empty() || idxVec.empty()) continue;
-
-        vortex::MeshAsset vm{};
-        vm.id = static_cast<vortex::Id>(scene->resource_pool.meshes.size() + 1U);
-        const std::size_t vCount = posVec.size() / 3U;
-        vm.positions.reserve(vCount);
-        for (std::size_t vi = 0; vi < vCount; ++vi) {
-            vm.positions.push_back({
-                static_cast<float>(posVec[vi * 3U + 0U]),
-                static_cast<float>(posVec[vi * 3U + 1U]),
-                static_cast<float>(posVec[vi * 3U + 2U]),
-            });
-        }
-        if (!item.customUvs.empty() && item.customUvs.size() == vCount * 2U) {
-            std::vector<vortex::Vec2> uvs(vCount);
-            for (std::size_t vi = 0; vi < vCount; ++vi) {
-                uvs[vi] = {item.customUvs[vi * 2U], item.customUvs[vi * 2U + 1U]};
+        const stucanvas::modeling::Mesh3d* meshPtr = nullptr;
+        if (std::holds_alternative<stucanvas::modeling::Brep3d>(item.geometry)) {
+            const auto& brep = std::get<stucanvas::modeling::Brep3d>(item.geometry);
+            const std::uint64_t bKey = (static_cast<std::uint64_t>(brep.backendShapeId()) << 32U) ^
+                                       static_cast<std::uint64_t>(brep.art().materialId);
+            auto bit = vortexBrepTessCache.find(bKey);
+            if (bit == vortexBrepTessCache.end()) {
+                bit = vortexBrepTessCache.emplace(
+                    bKey, CachedBrepTessellation{brep.tessellate(), vortexCacheEpoch}).first;
+            } else {
+                bit->second.lastUsedEpoch = vortexCacheEpoch;
             }
-            vm.uv_sets.push_back(std::move(uvs));
+            meshPtr = &bit->second.mesh;
+        } else {
+            meshPtr = &std::get<stucanvas::modeling::Mesh3d>(item.geometry);
         }
-        if (!item.customNormals.empty() && item.customNormals.size() == vCount * 3U) {
-            vm.normals.reserve(vCount);
+        const stucanvas::modeling::Mesh3d& mesh = *meshPtr;
+        if (mesh.rawPositions().empty() || mesh.indices().empty()) continue;
+
+        const auto& vcols = !item.customVertexColors.empty() ? item.customVertexColors : mesh.vertexColors();
+        const std::uint64_t meshHash = hashMeshContent(mesh, item.customUvs, item.customNormals, vcols);
+        auto mit = vortexMeshCache.find(meshHash);
+        if (mit == vortexMeshCache.end()) {
+            const auto posVec = mesh.positions();
+            const auto& idxVec = mesh.indices();
+            vortex::MeshAsset vm{};
+            vm.id = nextVortexMeshAssetId++;
+            const std::size_t vCount = posVec.size() / 3U;
+            vm.positions.reserve(vCount);
             for (std::size_t vi = 0; vi < vCount; ++vi) {
-                vm.normals.push_back({
-                    item.customNormals[vi * 3U + 0U],
-                    item.customNormals[vi * 3U + 1U],
-                    item.customNormals[vi * 3U + 2U],
+                vm.positions.push_back({
+                    static_cast<float>(posVec[vi * 3U + 0U]),
+                    static_cast<float>(posVec[vi * 3U + 1U]),
+                    static_cast<float>(posVec[vi * 3U + 2U]),
                 });
             }
-        }
-        const auto& vcols = !item.customVertexColors.empty() ? item.customVertexColors : mesh.vertexColors();
-        if (!vcols.empty() && vcols.size() == vCount * 4U) {
-            vm.colors.reserve(vCount);
-            for (std::size_t vi = 0; vi < vCount; ++vi) {
-                vm.colors.push_back({vcols[vi * 4U], vcols[vi * 4U + 1U], vcols[vi * 4U + 2U], vcols[vi * 4U + 3U]});
+            if (!item.customUvs.empty() && item.customUvs.size() == vCount * 2U) {
+                std::vector<vortex::Vec2> uvs(vCount);
+                for (std::size_t vi = 0; vi < vCount; ++vi) {
+                    uvs[vi] = {item.customUvs[vi * 2U], item.customUvs[vi * 2U + 1U]};
+                }
+                vm.uv_sets.push_back(std::move(uvs));
             }
+            if (!vcols.empty() && vcols.size() == vCount * 4U) {
+                vm.colors.reserve(vCount);
+                for (std::size_t vi = 0; vi < vCount; ++vi) {
+                    vm.colors.push_back({vcols[vi * 4U], vcols[vi * 4U + 1U], vcols[vi * 4U + 2U], vcols[vi * 4U + 3U]});
+                }
+            }
+            vm.indices = idxVec;
+            if (!item.customNormals.empty() && item.customNormals.size() == vCount * 3U) {
+                vm.normals.reserve(vCount);
+                for (std::size_t vi = 0; vi < vCount; ++vi) {
+                    vm.normals.push_back({
+                        item.customNormals[vi * 3U + 0U],
+                        item.customNormals[vi * 3U + 1U],
+                        item.customNormals[vi * 3U + 2U],
+                    });
+                }
+            } else {
+                buildAutoCreaseNormals(vm);
+            }
+            mit = vortexMeshCache.emplace(meshHash, CachedVortexMesh{std::move(vm), vortexCacheEpoch}).first;
+        } else {
+            mit->second.lastUsedEpoch = vortexCacheEpoch;
         }
-        vm.indices = idxVec;
-        const std::uint32_t triCount = static_cast<std::uint32_t>(idxVec.size() / 3U);
-        const vortex::Id meshId = vm.id;
-        scene->resource_pool.meshes.push_back(std::move(vm));
+
+        const vortex::MeshAsset& cachedMesh = mit->second.asset;
+        const vortex::Id meshId = cachedMesh.id;
+        const std::uint32_t triCount = static_cast<std::uint32_t>(cachedMesh.indices.size() / 3U);
+        if (frameMeshIds.insert(meshId).second) {
+            scene->resource_pool.meshes.push_back(cachedMesh);
+        }
 
         const std::uint32_t matId = (item.overrideMaterialId != 0U) ? item.overrideMaterialId : mesh.art().materialId;
         const vortex::Id profId = resolveArtProfile(matId, 0U, 0U);
@@ -5613,6 +5784,9 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
         inst.object_id_aov = item.objectPassId;
         scene->binding.instances.push_back(std::move(inst));
     }
+
+    // EpochGC deferred reclamation of stale cached meshes/volumes/breps
+    sweepVortexCacheEpochGC();
 
     // Lights
     const auto makeLightMatrix = [](const std::array<double, 3>& direction,
@@ -6186,22 +6360,22 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                     void* stagingAlloc = nullptr;
                     void* stagingMapped = nullptr;
                     VkBufferCreateInfo bInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, imgBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-                    if (vma_bridge::createBuffer(allocator, &bInfo, true, &stagingBuf, &stagingAlloc) != VK_SUCCESS) {
+                    if (detail::vma::createBuffer(allocator, &bInfo, true, &stagingBuf, &stagingAlloc) != VK_SUCCESS) {
                         throw std::runtime_error("GraphicsHub::submit(RenderVortex3D): createBuffer failed");
                     }
-                    if (vma_bridge::mapMemory(allocator, stagingAlloc, &stagingMapped) != VK_SUCCESS) {
-                        vma_bridge::destroyBuffer(allocator, stagingBuf, stagingAlloc);
+                    if (detail::vma::mapMemory(allocator, stagingAlloc, &stagingMapped) != VK_SUCCESS) {
+                        detail::vma::destroyBuffer(allocator, stagingBuf, stagingAlloc);
                         throw std::runtime_error("GraphicsHub::submit(RenderVortex3D): mapMemory failed");
                     }
                     std::memcpy(stagingMapped, rgba.data(), imgBytes);
-                    vma_bridge::flushAllocation(allocator, stagingAlloc, 0, imgBytes);
-                    vma_bridge::unmapMemory(allocator, stagingAlloc);
+                    detail::vma::flushAllocation(allocator, stagingAlloc, 0, imgBytes);
+                    detail::vma::unmapMemory(allocator, stagingAlloc);
                     Impl::RetiredGpuResources ret{};
                     ret.pinnedHandles.push_back(task.target);
                     ret.extraBuffers.push_back({stagingBuf, stagingAlloc});
                     VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, commandPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1U};
                     if (vkAllocateCommandBuffers(device, &cmdAlloc, &ret.cmd) != VK_SUCCESS) {
-                        vma_bridge::destroyBuffer(allocator, stagingBuf, stagingAlloc);
+                        detail::vma::destroyBuffer(allocator, stagingBuf, stagingAlloc);
                         throw std::runtime_error("GraphicsHub::submit(RenderVortex3D): vkAllocateCommandBuffers failed");
                     }
                     VkCommandBufferBeginInfo beg{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
@@ -6412,16 +6586,16 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
 
                 VkBuffer layerBuf = VK_NULL_HANDLE;
                 void* layerAlloc = nullptr;
-                if (vma_bridge::createBuffer(allocator, &bufInfo, true, &layerBuf, &layerAlloc) != VK_SUCCESS) {
+                if (detail::vma::createBuffer(allocator, &bufInfo, true, &layerBuf, &layerAlloc) != VK_SUCCESS) {
                     throw std::runtime_error("GraphicsHub::submit(BlendImages): BDA buffer alloc failed");
                 }
                 if (!gpuLayers.empty()) {
                     void* mapped = nullptr;
-                    if (vma_bridge::mapMemory(allocator, layerAlloc, &mapped) == VK_SUCCESS &&
+                    if (detail::vma::mapMemory(allocator, layerAlloc, &mapped) == VK_SUCCESS &&
                         mapped != nullptr) {
                         std::memcpy(mapped, gpuLayers.data(), gpuLayers.size() * sizeof(BlendLayerGpu));
-                        vma_bridge::flushAllocation(allocator, layerAlloc, 0, layerBufSize);
-                        vma_bridge::unmapMemory(allocator, layerAlloc);
+                        detail::vma::flushAllocation(allocator, layerAlloc, 0, layerBufSize);
+                        detail::vma::unmapMemory(allocator, layerAlloc);
                     }
                 }
 
@@ -6441,16 +6615,16 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                     uBufInfo.size = userParamsBytes;
                     uBufInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
                     uBufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-                    if (vma_bridge::createBuffer(allocator, &uBufInfo, true, &userParamsBuf, &userParamsAlloc) != VK_SUCCESS) {
-                        vma_bridge::destroyBuffer(allocator, layerBuf, layerAlloc);
+                    if (detail::vma::createBuffer(allocator, &uBufInfo, true, &userParamsBuf, &userParamsAlloc) != VK_SUCCESS) {
+                        detail::vma::destroyBuffer(allocator, layerBuf, layerAlloc);
                         throw std::runtime_error("GraphicsHub::submit(BlendImages): custom userParams BDA alloc failed");
                     }
                     void* mapped = nullptr;
-                    if (vma_bridge::mapMemory(allocator, userParamsAlloc, &mapped) == VK_SUCCESS &&
+                    if (detail::vma::mapMemory(allocator, userParamsAlloc, &mapped) == VK_SUCCESS &&
                         mapped != nullptr) {
                         std::memcpy(mapped, task.blendCustomShader->userParams.data(), userParamsBytes);
-                        vma_bridge::flushAllocation(allocator, userParamsAlloc, 0, userParamsBytes);
-                        vma_bridge::unmapMemory(allocator, userParamsAlloc);
+                        detail::vma::flushAllocation(allocator, userParamsAlloc, 0, userParamsBytes);
+                        detail::vma::unmapMemory(allocator, userParamsAlloc);
                     }
                     VkBufferDeviceAddressInfo uBdaInfo{};
                     uBdaInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
@@ -6490,8 +6664,8 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                 VkDescriptorSet descSet = VK_NULL_HANDLE;
                 if (vkAllocateDescriptorSets(device, &dsAlloc, &descSet) != VK_SUCCESS) {
                     for (auto v : allViews) vkDestroyImageView(device, v, nullptr);
-                    vma_bridge::destroyBuffer(allocator, layerBuf, layerAlloc);
-                    if (userParamsBuf != VK_NULL_HANDLE) vma_bridge::destroyBuffer(allocator, userParamsBuf, userParamsAlloc);
+                    detail::vma::destroyBuffer(allocator, layerBuf, layerAlloc);
+                    if (userParamsBuf != VK_NULL_HANDLE) detail::vma::destroyBuffer(allocator, userParamsBuf, userParamsAlloc);
                     throw std::runtime_error("GraphicsHub::submit(BlendImages): vkAllocateDescriptorSets failed");
                 }
 
@@ -6659,8 +6833,8 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                     vkFreeCommandBuffers(device, commandPool, 1, &cmd);
                     vkFreeDescriptorSets(device, blendDescPool, 1, &descSet);
                     for (auto v : allViews) vkDestroyImageView(device, v, nullptr);
-                    vma_bridge::destroyBuffer(allocator, layerBuf, layerAlloc);
-                    if (userParamsBuf != VK_NULL_HANDLE) vma_bridge::destroyBuffer(allocator, userParamsBuf, userParamsAlloc);
+                    detail::vma::destroyBuffer(allocator, layerBuf, layerAlloc);
+                    if (userParamsBuf != VK_NULL_HANDLE) detail::vma::destroyBuffer(allocator, userParamsBuf, userParamsAlloc);
                     throw std::runtime_error("GraphicsHub::submit(BlendImages): vkQueueSubmit2 failed");
                 }
 
@@ -7376,7 +7550,7 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                     }
                     for (VkImageView view : resources->views) vkDestroyImageView(device, view, nullptr);
                     for (const auto& [buffer, allocation] : resources->extraBuffers) {
-                        if (buffer != VK_NULL_HANDLE) vma_bridge::destroyBuffer(allocator, buffer, allocation);
+                        if (buffer != VK_NULL_HANDLE) detail::vma::destroyBuffer(allocator, buffer, allocation);
                     }
                 };
                 std::unique_ptr<Impl::RetiredGpuResources, decltype(discard)> unsubmitted(&ret, discard);
@@ -7394,7 +7568,7 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                     depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
                     depthInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
                     depthInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                    if (vma_bridge::createImage(allocator, &depthInfo, &dstSlot.depthImage, &dstSlot.depthAllocation) != VK_SUCCESS) {
+                    if (detail::vma::createImage(allocator, &depthInfo, &dstSlot.depthImage, &dstSlot.depthAllocation) != VK_SUCCESS) {
                         throw std::runtime_error("GraphicsHub::submit(RenderVector3D): failed to create depth image");
                     }
                 }
@@ -7433,18 +7607,18 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                     bInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
                     bInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
                     auto& [buf, alloc] = ret.extraBuffers.emplace_back(VK_NULL_HANDLE, nullptr);
-                    if (vma_bridge::createBuffer(allocator, &bInfo, true, &buf, &alloc) != VK_SUCCESS) {
+                    if (detail::vma::createBuffer(allocator, &bInfo, true, &buf, &alloc) != VK_SUCCESS) {
                         throw std::runtime_error("GraphicsHub::submit(RenderVector3D): createBuffer(BDA) failed");
                     }
                     void* mapped = nullptr;
-                    if (vma_bridge::mapMemory(allocator, alloc, &mapped) != VK_SUCCESS) {
+                    if (detail::vma::mapMemory(allocator, alloc, &mapped) != VK_SUCCESS) {
                         throw std::runtime_error("GraphicsHub::submit(RenderVector3D): mapMemory failed");
                     }
                     if (bytes > 0 && src != nullptr) {
                         std::memcpy(mapped, src, bytes);
                     }
-                    vma_bridge::flushAllocation(allocator, alloc, 0, bytes);
-                    vma_bridge::unmapMemory(allocator, alloc);
+                    detail::vma::flushAllocation(allocator, alloc, 0, bytes);
+                    detail::vma::unmapMemory(allocator, alloc);
                     VkBufferDeviceAddressInfo addrInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
                     return vkGetBufferDeviceAddress(device, &addrInfo);
                 };
@@ -8089,7 +8263,7 @@ void GraphicsHub::exportRgbaToPng(std::uint32_t width,
                                   const std::uint8_t* rgbaPixels,
                                   std::string_view filePath) {
     const std::string pathStr(filePath);
-    if (!stb_bridge::writePng(pathStr.c_str(), width, height, rgbaPixels)) {
+    if (!detail::stb::writePng(pathStr.c_str(), width, height, rgbaPixels)) {
         throw std::runtime_error("GraphicsHub::exportRgbaToPng: stbi_write_png failed");
     }
 }

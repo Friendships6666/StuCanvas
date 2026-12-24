@@ -1,4 +1,4 @@
-#include "geometry_manifold_ops.h"
+#include "modeling_manifold.h"
 
 #include <manifold/cross_section.h>
 #include <manifold/manifold.h>

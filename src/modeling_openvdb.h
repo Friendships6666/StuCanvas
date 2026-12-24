@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace stucanvas::geometry::detail {
+namespace stucanvas::modeling::detail {
 
 enum class VdbFieldKind : std::uint8_t {
     Fog = 0,
@@ -61,4 +61,4 @@ VdbDenseVolume resampleVolumeVdb(const VdbDenseVolume& vol, double newVoxelSize)
 
 VdbDenseVolume sdfToFogVolumeVdb(const VdbDenseVolume& vol, double cutoffDistance = 0.0);
 
-} // namespace stucanvas::geometry::detail
+} // namespace stucanvas::modeling::detail

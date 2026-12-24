@@ -1,7 +1,7 @@
 #pragma once
 
 // Include after the module declaration in geometry implementation units only.
-namespace stucanvas::geometry::detail {
+namespace stucanvas::modeling::detail {
 
 [[nodiscard]] stucanvas::svgx::SvgXDocument applySvgXTransform(
     const stucanvas::svgx::SvgXDocument& source, const stucanvas::svgx::SvgXTransform& transform,
@@ -34,4 +34,4 @@ void validateSvgXContours(const SvgXFlattenedContours& contours);
                                                  const stucanvas::svgx::SvgXDocument& targetDoc,
                                                  const SvgXFeatureMorphConfig& config);
 
-} // namespace stucanvas::geometry::detail
+} // namespace stucanvas::modeling::detail

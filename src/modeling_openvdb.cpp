@@ -1,4 +1,4 @@
-#include "geometry_openvdb_ops.h"
+#include "modeling_openvdb.h"
 
 #include <openvdb/openvdb.h>
 #include <openvdb/tools/Composite.h>
@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace stucanvas::geometry::detail {
+namespace stucanvas::modeling::detail {
 namespace {
 
 void ensureOpenVdbInitialized() {
@@ -395,4 +395,4 @@ VdbDenseVolume sdfToFogVolumeVdb(const VdbDenseVolume& vol, double cutoffDistanc
     return floatGridToDense(grid, VdbFieldKind::Fog, vol.voxelSize);
 }
 
-} // namespace stucanvas::geometry::detail
+} // namespace stucanvas::modeling::detail

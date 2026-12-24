@@ -11,9 +11,9 @@ module;
 #include <unordered_map>
 #include <vector>
 
-export module stucanvas.backend;
+export module stucanvas.timeline;
 
-export namespace stucanvas::backend {
+export namespace stucanvas::timeline {
 
 struct FrameRate {
     std::int64_t numerator{60};
@@ -362,4 +362,4 @@ private:
 
 void installTerminateHandler() noexcept;
 
-} // namespace stucanvas::backend
+} // namespace stucanvas::timeline

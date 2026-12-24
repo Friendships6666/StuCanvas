@@ -25,9 +25,9 @@ module;
 #include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_arena.h>
 
-module stucanvas.backend;
+module stucanvas.timeline;
 
-namespace stucanvas::backend {
+namespace stucanvas::timeline {
 
 FrameRate::FrameRate(std::int64_t n, std::int64_t d) : numerator(n), denominator(d) {
     if (n <= 0 || d <= 0) throw std::invalid_argument("frame rate must be positive");
@@ -1111,4 +1111,4 @@ void installTerminateHandler() noexcept {
     });
 }
 
-} // namespace stucanvas::backend
+} // namespace stucanvas::timeline

@@ -5,7 +5,7 @@
 import stucanvas;
 
 using namespace stucanvas::art;
-using namespace stucanvas::geometry;
+using namespace stucanvas::modeling;
 using namespace stucanvas::graphics;
 
 int main(int argc, char** argv) {

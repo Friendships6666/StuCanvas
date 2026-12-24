@@ -1,7 +1,7 @@
 #pragma once
 
 // Include after the module declaration in geometry implementation units only.
-namespace stucanvas::geometry::detail {
+namespace stucanvas::modeling::detail {
 
 [[nodiscard]] SCanvasAsset buildVectorPaths(const VectorPath3dDesc& desc);
 // Solid fills and strokes only. Group opacity is applied to individual draws;
@@ -12,4 +12,4 @@ namespace stucanvas::geometry::detail {
 [[nodiscard]] SCanvasAsset applySCanvasWriteAnimation(
     const SCanvasAsset& source, double progress, const SvgXWriteAnimationConfig& config);
 
-} // namespace stucanvas::geometry::detail
+} // namespace stucanvas::modeling::detail

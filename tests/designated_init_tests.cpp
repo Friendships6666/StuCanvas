@@ -22,14 +22,14 @@ static_assert(namedOnly<
     OpenPbrPrincipledDesc, GlassMaterialDesc, IridescentMaterialDesc, SubsurfaceWaxDesc,
     SmokeVolumeDesc, FireVolumeDesc,
     SoundFromMemoryDesc, SoundFromPcmDesc, SoundPlayOptions, SoundHubConfig,
-    stucanvas::geometry::SvgXWarpConfig,
+    stucanvas::modeling::SvgXWarpConfig,
     stucanvas::graphics::DrawRequest,
     stucanvas::graphics::Camera3DConfig, stucanvas::graphics::SceneLight3D,
     stucanvas::graphics::SceneEnvironment3D, stucanvas::graphics::SceneIntegrator3D,
     stucanvas::graphics::SceneDenoiser3D, stucanvas::graphics::SceneDlss3D,
     stucanvas::graphics::SceneAiGen3D, stucanvas::graphics::SceneSettings3D,
     stucanvas::graphics::ArtScene3DConfig,
-    stucanvas::physics::RigidBody3DDesc, stucanvas::backend::Clip,
+    stucanvas::physics::RigidBody3DDesc, stucanvas::timeline::Clip,
     stucanvas::svgx::SvgXFromTypstDesc, stucanvas::svgx::SvgXFromTypstStringDesc,
     stucanvas::svgx::SvgXFromTypstFileDesc>);
 

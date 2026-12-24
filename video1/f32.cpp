@@ -163,7 +163,7 @@ int main(int argc, char** argv) try {
     const auto scale = preview ? 1u : 4u;
     const auto w = 1920u*scale, h = 1080u*scale;
     GraphicsHub hub({.enableValidation = false});
-    stucanvas::geometry::GeoArtDag dag;
+    stucanvas::modeling::GeoArtDag dag;
     const auto node = dag.createSvgX(scene(t,scale));
     const auto draw = [&] {
         return hub.cmdDraw({.width = w, .height = h, .dag = &dag, .items = {{.nodeId = node}}});

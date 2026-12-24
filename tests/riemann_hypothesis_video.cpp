@@ -17,9 +17,9 @@ namespace {
 
 using namespace stucanvas::graphics;
 using namespace stucanvas::svgx;
-using stucanvas::geometry::SvgXWriteAnimationConfig;
-using stucanvas::geometry::SvgXWriteEasing;
-using stucanvas::geometry::SvgXWriteOrder;
+using stucanvas::modeling::SvgXWriteAnimationConfig;
+using stucanvas::modeling::SvgXWriteEasing;
+using stucanvas::modeling::SvgXWriteOrder;
 
 constexpr double kPi = 3.14159265358979323846;
 
@@ -218,7 +218,7 @@ SvgXDocument buildTypstBanner(const std::string& typstBody,
     out.root.payload = SvgXGroup{};
     if (raw.width > 1.0 && raw.height > 1.0) {
         const double scale = (canvasW * targetWidthFrac) / raw.width;
-        stucanvas::geometry::GeoArtDag placement;
+        stucanvas::modeling::GeoArtDag placement;
         const auto source = placement.createSvgX(std::move(raw));
         const auto placed = placement.createSvgXTransform({
             .svgxNodeId = source,
@@ -320,7 +320,7 @@ $ Re(zeta) , Im(zeta) , t in [0, 35] $
     writeCfg.strokeGlowSigma = 2.4;
     writeCfg.strokeGlowColor = {80, 225, 255, 200};
 
-    stucanvas::geometry::GeoArtDag svgDag;
+    stucanvas::modeling::GeoArtDag svgDag;
     const auto gridNode = svgDag.createSvgX(SvgXDocument{});
     const auto act1Src = svgDag.createSvgX(act1Title);
     const auto act2Src = svgDag.createSvgX(act2Title);

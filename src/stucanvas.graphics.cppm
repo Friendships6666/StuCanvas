@@ -15,7 +15,7 @@ module;
 export module stucanvas.graphics;
 
 export import stucanvas.svgx;
-export import stucanvas.geometry;
+export import stucanvas.modeling;
 export import stucanvas.art;
 
 export namespace stucanvas::graphics {
@@ -311,7 +311,7 @@ struct IntegratorAcceleration3D {
     // OptiX Shader Execution Reordering: bit-identical results, ~2x faster
     // divergent stochastic rays on supported Ada/Blackwell GPUs.
     bool shaderExecutionReorderingEnabled{true};
-    bool lightTreeEnabled{false};
+    bool lightTreeEnabled{true};
     bool restirDiEnabled{false};
     bool restirGiEnabled{false};
     bool pathGuidingEnabled{false};
@@ -640,13 +640,13 @@ enum class RenderPayloadFormat : std::uint8_t {
 
 using DrawGeometryVariant = std::variant<
     std::monostate,
-    stucanvas::geometry::Mesh3d,
-    stucanvas::geometry::Brep3d,
-    stucanvas::geometry::Volume3d,
-    stucanvas::geometry::SvgX2d,
-    stucanvas::geometry::SCanvas,
-    stucanvas::geometry::PointCloud3d,
-    stucanvas::geometry::Polyline3d>;
+    stucanvas::modeling::Mesh3d,
+    stucanvas::modeling::Brep3d,
+    stucanvas::modeling::Volume3d,
+    stucanvas::modeling::SvgX2d,
+    stucanvas::modeling::SCanvas,
+    stucanvas::modeling::PointCloud3d,
+    stucanvas::modeling::Polyline3d>;
 
 struct GeometryRenderItem {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<GeometryRenderItem> designatedInitOnly{};
@@ -666,7 +666,7 @@ struct GeometryRenderItem {
     std::vector<float> customUvs{};
     std::vector<float> customNormals{};
     std::vector<float> customVertexColors{};
-    std::vector<stucanvas::geometry::MeshNamedAttribute> customAttributes{};
+    std::vector<stucanvas::modeling::MeshNamedAttribute> customAttributes{};
     std::array<float, 4> objectColor{1.0f, 1.0f, 1.0f, 1.0f};
     std::uint32_t objectPassId{0};
     float objectRandomId{0.0f};
@@ -936,7 +936,7 @@ struct DrawItem {
     std::vector<float> customUvs{};
     std::vector<float> customNormals{};
     std::vector<float> customVertexColors{};
-    std::vector<stucanvas::geometry::MeshNamedAttribute> customAttributes{};
+    std::vector<stucanvas::modeling::MeshNamedAttribute> customAttributes{};
     std::array<float, 4> objectColor{1.0f, 1.0f, 1.0f, 1.0f};
     std::uint32_t objectPassId{0};
     float objectRandomId{0.0f};

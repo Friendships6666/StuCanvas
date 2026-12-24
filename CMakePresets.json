@@ -3,7 +3,7 @@
   "configurePresets": [
     {
       "name": "clang-release",
-      "displayName": "Clang 23 + mold + full LTO",
+      "displayName": "Clang + mold + LTO (Release)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build-clang",
       "cacheVariables": {
@@ -17,7 +17,7 @@
     },
     {
       "name": "gcc-release",
-      "displayName": "GCC 16 + mold + LTO",
+      "displayName": "GCC + mold + LTO (Release)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build-gcc",
       "cacheVariables": {
@@ -28,14 +28,46 @@
         "STUCANVAS_BUILD_RUST_FFI": "ON",
         "STUCANVAS_ENABLE_LTO": "ON"
       }
+    },
+    {
+      "name": "clang-dev",
+      "displayName": "Clang + mold (Fast Incremental Dev, No LTO)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-clang-dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "STUCANVAS_BUILD_TESTS": "ON",
+        "STUCANVAS_BUILD_RUST_FFI": "ON",
+        "STUCANVAS_ENABLE_LTO": "OFF"
+      }
+    },
+    {
+      "name": "gcc-dev",
+      "displayName": "GCC + mold (Fast Incremental Dev, No LTO)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-gcc-dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "STUCANVAS_BUILD_TESTS": "ON",
+        "STUCANVAS_BUILD_RUST_FFI": "ON",
+        "STUCANVAS_ENABLE_LTO": "OFF"
+      }
     }
   ],
   "buildPresets": [
     { "name": "clang-release", "configurePreset": "clang-release", "jobs": 0 },
-    { "name": "gcc-release", "configurePreset": "gcc-release", "jobs": 0 }
+    { "name": "gcc-release", "configurePreset": "gcc-release", "jobs": 0 },
+    { "name": "clang-dev", "configurePreset": "clang-dev", "jobs": 0 },
+    { "name": "gcc-dev", "configurePreset": "gcc-dev", "jobs": 0 }
   ],
   "testPresets": [
     { "name": "clang-release", "configurePreset": "clang-release", "output": { "outputOnFailure": true } },
-    { "name": "gcc-release", "configurePreset": "gcc-release", "output": { "outputOnFailure": true } }
+    { "name": "gcc-release", "configurePreset": "gcc-release", "output": { "outputOnFailure": true } },
+    { "name": "clang-dev", "configurePreset": "clang-dev", "output": { "outputOnFailure": true } },
+    { "name": "gcc-dev", "configurePreset": "gcc-dev", "output": { "outputOnFailure": true } }
   ]
 }

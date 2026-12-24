@@ -23,8 +23,8 @@
 
 import stucanvas;
 
-using namespace stucanvas::backend;
-using namespace stucanvas::geometry;
+using namespace stucanvas::timeline;
+using namespace stucanvas::modeling;
 using namespace stucanvas::svgx;
 
 namespace {
@@ -215,7 +215,7 @@ int main() {
         assert(trackCycleRejected);
 
         // Orthogonal TimeSpan + literals + appendTrack (zero geometry dependency).
-        using namespace stucanvas::backend::literals;
+        using namespace stucanvas::timeline::literals;
         double scalarTrackValue = 0.0;
         Track subTrack(60.0);
         subTrack.append(0.5_s, rating::easeOut, [&](double p) { scalarTrackValue = 100.0 * p; });
@@ -458,25 +458,25 @@ int main() {
     }
 
     {
-        // StuPlot interval-arithmetic plotting functions (Implicit 2D/3D + Parametric 2D/3D)
-        const auto cImp2 = implicitPlot2([](const PlotInterval& x, const PlotInterval& y) {
+        // StuPlot interval-arithmetic plotting functions (Unified FBIP Implicit 2D/3D + Parametric 2D/3D)
+        const auto cImp2 = PointCloud2d::fromImplicit([](const PlotInterval& x, const PlotInterval& y) {
             return x * x + y * y - 1.0;
         }, {{-1.5, -1.5}, {1.5, 1.5}}, 48);
-        const auto cImp3 = implicitPlot3([](const PlotInterval& x, const PlotInterval& y, const PlotInterval& z) {
+        const auto cImp3 = PointCloud3d::fromImplicit([](const PlotInterval& x, const PlotInterval& y, const PlotInterval& z) {
             return x * x + y * y + z * z - 1.0;
         }, {-1.5, -1.5, -1.5}, {1.5, 1.5, 1.5}, 16);
-        const auto cPar2 = parametricPlot2([](const PlotInterval& t) -> std::array<PlotInterval, 2> {
-            return {StuPlot::cos(t), StuPlot::sin(t)};
+        const auto cPar2 = PointCloud2d::fromParametric([](const PlotInterval& t) -> std::array<PlotInterval, 2> {
+            return {stucanvas::modeling::interval::cos(t), stucanvas::modeling::interval::sin(t)};
         }, 0.0, 6.283185307179586, 64);
-        const auto cPar3 = parametricPlot3([](const PlotInterval& u, const PlotInterval& v) -> std::array<PlotInterval, 3> {
-            return {StuPlot::cos(u) * StuPlot::sin(v), StuPlot::sin(u) * StuPlot::sin(v), StuPlot::cos(v)};
+        const auto cPar3 = PointCloud3d::fromParametric([](const PlotInterval& u, const PlotInterval& v) -> std::array<PlotInterval, 3> {
+            return {stucanvas::modeling::interval::cos(u) * stucanvas::modeling::interval::sin(v), stucanvas::modeling::interval::sin(u) * stucanvas::modeling::interval::sin(v), stucanvas::modeling::interval::cos(v)};
         }, 0.0, 6.283185307179586, 0.0, 3.141592653589793, 16, 16);
 
-        assert(cImp2.points.size() > 40);
-        assert(cImp3.points.size() > 40);
-        assert(cPar2.points.size() > 40);
-        assert(cPar3.points.size() > 40);
-        for (const auto& p : cImp2.points) {
+        assert(cImp2.points().size() > 40);
+        assert(cImp3.points().size() > 40);
+        assert(cPar2.points().size() > 40);
+        assert(cPar3.points().size() > 40);
+        for (const auto& p : cImp2.points()) {
             assert(std::abs(std::hypot(p.x, p.y) - 1.0) < 0.15);
         }
     }
@@ -577,7 +577,7 @@ int main() {
         (void)imgDone;
 
         {
-            using namespace stucanvas::geometry;
+            using namespace stucanvas::modeling;
             using namespace stucanvas::graphics;
             const SvgX2d svg = SvgX2d::fromSvg(R"svg(<svg xmlns="http://www.w3.org/2000/svg" width="128" height="96"><path fill="none" stroke="#a04060" stroke-width="2" d="M10 16 H118 M10 32 H118 M10 48 H118 M20 8 V58 M40 8 V58 M60 8 V58"/><path fill="#ff4050" fill-rule="evenodd" d="M72 25 Q94 4 116 25 L116 80 C105 88 82 88 72 80 Z M84 40 H104 V66 H84 Z"/></svg>)svg");
             const SCanvas vector = svg.toSCanvas();
@@ -648,7 +648,7 @@ int main() {
         // Unified FBIP Geometry + ArtStore + GraphicsHub::draw(DrawRequest) Single-Engine Dispatch
         {
             using namespace stucanvas::art;
-            using namespace stucanvas::geometry;
+            using namespace stucanvas::modeling;
             using namespace stucanvas::graphics;
 
             ArtStore artStore;
@@ -661,7 +661,7 @@ int main() {
 
             // 2. 3D objects require Art mounted; missing Art throws; mixed engines in one draw() throw
             const Mesh3d uBox = Mesh3d::platonic(PlatonicKind::Hexahedron, 1.0);
-            Polyline3d uLine{.points = {{-1.5, 0.0, 0.0}, {1.5, 0.0, 0.0}}};
+            const Polyline3d uLineBase = Polyline3d::fromPoints(std::vector<Point3d>{{-1.5, 0.0, 0.0}, {1.5, 0.0, 0.0}});
 
             bool missingArtThrew = false;
             try {
@@ -686,7 +686,7 @@ int main() {
                 .strokeWidthPx = 4.0f,
             });
             const Mesh3d uBoxMat = uBox.withMaterial(matId);
-            uLine.art.vectorArtId = vecId;
+            const Polyline3d uLine = uLineBase.withVectorArt(vecId);
 
             bool mixedEngineThrew = false;
             try {
@@ -769,17 +769,17 @@ float4 shadeCustom(CustomFragIn input) {
         }
         svgHub.submitAndReclaim();
 
-        // Topological Function Plotting (Manifold LevelSet/Slice + OCCT BSpline/Tessellation)
+        // Topological Function Plotting (Unified FBIP: Manifold LevelSet/Slice + OCCT BSpline/Tessellation)
         {
             using namespace stucanvas::graphics;
-            const auto c2 = implicitContour2([](double x, double y) { return x * x + y * y - 1.0; }, {{-2.0, -2.0}, {2.0, 2.0}}, 40);
+            const auto c2 = LineSegments2d::fromImplicitContour([](double x, double y) { return x * x + y * y - 1.0; }, {{-2.0, -2.0}, {2.0, 2.0}}, 40);
             const auto s3 = Mesh3d::fromImplicit([](double x, double y, double z) { return x * x + y * y + z * z - 1.0; }, {-2.0, -2.0, -2.0}, {2.0, 2.0, 2.0}, 16);
-            const auto p2 = parametricCurve2([](double t) -> std::array<double, 2> { return {std::cos(t), std::sin(t)}; }, 0.0, 6.283185307179586, 64);
+            const auto p2 = LineSegments2d::fromParametricCurve([](double t) -> std::array<double, 2> { return {std::cos(t), std::sin(t)}; }, 0.0, 6.283185307179586, 64);
             const auto p3Mesh = Mesh3d::fromParametric([](double u, double v) -> std::array<double, 3> { return {u, v, 0.25 * (u * u - v * v)}; }, -1.0, 1.0, -1.0, 1.0, 16, 16);
 
-            assert(c2.segments.size() > 10);
+            assert(c2.segments().size() > 10);
             assert(s3.vertexCount() > 20 && s3.triangleCount() > 20);
-            assert(p2.segments.size() > 10);
+            assert(p2.segments().size() > 10);
             assert(p3Mesh.vertexCount() > 20 && p3Mesh.triangleCount() > 20);
 
             stucanvas::art::ArtStore plotArt;

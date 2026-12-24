@@ -7,7 +7,7 @@
 
 import stucanvas;
 
-using namespace stucanvas::geometry;
+using namespace stucanvas::modeling;
 
 namespace {
 
@@ -101,39 +101,78 @@ void testAnalyticConstructionsAndPlots() {
     const auto pSeg = pointOnObject(Segment2d{{0.0, 0.0}, {4.0, 6.0}}, 0.5);
     assert(std::abs(pSeg.x - 2.0) < 1e-9 && std::abs(pSeg.y - 3.0) < 1e-9);
 
-    const auto imp2 = implicitPlot2(
+    const auto imp2 = PointCloud2d::fromImplicit(
         [](const PlotInterval& x, const PlotInterval& y) { return x * x + y * y - 1.0; },
-        {{-1.5, -1.5}, {1.5, 1.5}}, 24);
-    assert(!imp2.points.empty());
+        {{-1.5, -1.5}, {1.5, 1.5}}, 24)
+        .scale(2.0)
+        .translate({1.0, -1.0})
+        .rotate(15.0)
+        .withVectorArt(101U);
+    assert(!imp2.empty() && imp2.art().vectorArtId == 101U);
+    assert(!imp2.toSvgX(1.5).flatten(4U, false).contours.empty());
 
-    const auto par2 = parametricPlot2(
-        [](const PlotInterval& t) -> std::array<PlotInterval, 2> { return {cos(t), sin(t)}; },
-        0.0, 6.2831853, 32);
-    assert(!par2.points.empty());
+    const auto par2 = PointCloud2d::fromParametric(
+        [](const PlotInterval& t) -> std::array<PlotInterval, 2> { return {interval::cos(t), interval::sin(t)}; },
+        0.0, 6.2831853, 32)
+        .scale({1.5, 0.5});
+    assert(!par2.empty());
+    assert(PointCloud2d::merge(std::array{imp2, par2}).size() == imp2.size() + par2.size());
 
-    const auto param2 = parametricCurve2(
+    const auto param2 = LineSegments2d::fromParametricCurve(
         [](double t) -> std::array<double, 2> { return {std::cos(t), std::sin(t)}; },
-        0.0, 6.2831853, 32);
-    assert(!param2.segments.empty());
+        0.0, 6.2831853, 32)
+        .translate({2.0, 0.0})
+        .withVectorArt(102U);
+    assert(!param2.empty() && param2.art().vectorArtId == 102U);
+    assert(!param2.toSvgX().flatten(4U, false).contours.empty());
+    assert(!param2.toPointCloud().empty());
 
-    const auto contour2 = implicitContour2(
+    const auto contour2 = LineSegments2d::fromImplicitContour(
         [](double x, double y) { return x * x + y * y - 1.0; },
-        {{-1.5, -1.5}, {1.5, 1.5}}, 24);
-    assert(!contour2.segments.empty());
+        {{-1.5, -1.5}, {1.5, 1.5}}, 24)
+        .rotate(30.0);
+    assert(!contour2.empty());
+    assert(LineSegments2d::merge(std::array{param2, contour2}).size() == param2.size() + contour2.size());
 
-    const auto imp3 = implicitPlot3(
+    const auto svgImp2 = SvgX2d::fromImplicitContour(
+        [](double x, double y) { return x * x + y * y - 1.0; },
+        {{-1.5, -1.5}, {1.5, 1.5}}, 24)
+        .scale(10.0)
+        .withVectorArt(103U);
+    assert(svgImp2.art().vectorArtId == 103U && !svgImp2.flatten(4U, false).contours.empty());
+
+    const auto svgPar2 = SvgX2d::fromParametricCurve(
+        [](double t) -> std::array<double, 2> { return {std::cos(t), std::sin(t)}; },
+        0.0, 6.2831853, 32)
+        .translate({5.0, 5.0});
+    assert(!svgPar2.flatten(4U, false).contours.empty());
+
+    const auto imp3 = PointCloud3d::fromImplicit(
         [](const PlotInterval& x, const PlotInterval& y, const PlotInterval& z) {
             return x * x + y * y + z * z - 0.64;
         },
-        {-1.0, -1.0, -1.0}, {1.0, 1.0, 1.0}, 12);
-    assert(!imp3.points.empty());
+        {-1.0, -1.0, -1.0}, {1.0, 1.0, 1.0}, 12)
+        .translate({0.0, 1.0, 0.0})
+        .rotate({0.0, 45.0, 0.0})
+        .scale(1.2)
+        .withVectorArt(104U);
+    assert(!imp3.empty() && imp3.art().vectorArtId == 104U);
 
-    const auto par3 = parametricPlot3(
+    const auto par3 = PointCloud3d::fromParametric(
         [](const PlotInterval& u, const PlotInterval& v) -> std::array<PlotInterval, 3> {
             return {u, v, u * v};
         },
         -1.0, 1.0, -1.0, 1.0, 8, 8);
-    assert(!par3.points.empty());
+    assert(!par3.empty());
+    assert(PointCloud3d::merge(std::array{imp3, par3}).size() == imp3.size() + par3.size());
+
+    const auto curve3 = Polyline3d::fromParametricCurve(
+        [](double t) -> std::array<double, 3> { return {std::cos(t), std::sin(t), 0.2 * t}; },
+        0.0, 6.2831853, 24)
+        .translate({0.5, 0.0, 0.0})
+        .withVectorArt(105U);
+    assert(curve3.size() == 24U && curve3.art().vectorArtId == 105U);
+    assert(!curve3.toPipe(0.05, 8).empty());
 
     std::cout << "  [PASS] testAnalyticConstructionsAndPlots\n";
 }
@@ -177,6 +216,12 @@ void testAllMeshFactories() {
     assert(!Mesh3d::fromParametric(
         [](double u, double v) -> std::array<double, 3> {
             return {u, v, 0.2 * std::sin(u * 3.0) * std::cos(v * 3.0)};
+        },
+        -1.0, 1.0, -1.0, 1.0, 12, 12).empty());
+
+    assert(!Mesh3d::fromParametric(
+        [](const PlotInterval& u, const PlotInterval& v) -> std::array<PlotInterval, 3> {
+            return {u, v, 0.2 * interval::sin(u * 3.0) * interval::cos(v * 3.0)};
         },
         -1.0, 1.0, -1.0, 1.0, 12, 12).empty());
 
@@ -460,7 +505,7 @@ void testAllSvgXAndSCanvasOps() {
     SvgX2d circle = SvgX2d::fromCircle({{50.0, 50.0}, 30.0}, {255, 128, 0, 255}, 3.0);
     SvgX2d rect = SvgX2d::fromRectangle({{40.0, 40.0}, {90.0, 90.0}});
     SvgX2d seg = SvgX2d::fromSegment({{0.0, 0.0}, {100.0, 100.0}});
-    SvgX2d segsDoc = SvgX2d::fromLineSegments(LineSegments2d{.segments = {{{0,0},{10,10}}, {{10,10},{20,0}}}});
+    SvgX2d segsDoc = SvgX2d::fromLineSegments(LineSegments2d::fromSegments(std::vector<Segment2d>{{{0,0},{10,10}}, {{10,10},{20,0}}}));
     SvgX2d fromXml = SvgX2d::fromSvg(R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="25" fill="red"/></svg>)");
     const auto flatFromXml = fromXml.flatten(8U, false);
     SvgX2d fromContours = SvgX2d::fromContours(flatFromXml);
@@ -490,9 +535,9 @@ void testAllSvgXAndSCanvasOps() {
     // All conversions
     const auto ls = circle.toLineSegments(12U);
     const auto pc = circle.toPointCloud(12U);
-    const auto m2 = circle.toMesh2d(12U);
+    const auto m2 = circle.toMesh2d(12U).translate({1.0, 2.0}).withVectorArt(33U);
     const auto m3 = circle.toMesh3d(10.0, 16U);
-    assert(!ls.segments.empty() && !pc.points.empty() && !m2.indices.empty() && !m3.empty());
+    assert(!ls.empty() && !pc.empty() && !m2.empty() && m2.art().vectorArtId == 33U && !m3.empty());
 
     // SCanvas
     SCanvas sc1 = circle.toSCanvas().write(0.5).withVectorArt(32U);
@@ -540,6 +585,92 @@ void testAllSvgXAndSCanvasOps() {
     std::cout << "  [PASS] testAllSvgXAndSCanvasOps\n";
 }
 
+void testAdvancedCgalMeshOperators() {
+    // 1. Alpha Wrap on mesh (guaranteed watertight 2-manifold)
+    const Mesh3d wrapped = Mesh3d::box({1.0, 1.0, 1.0}, true).alphaWrap(15.0, 200.0);
+    assert(!wrapped.empty() && wrapped.isManifold() && wrapped.volume() > 0.9);
+
+    // 2. PointCloud3d -> Mesh3d (Alpha Wrap & Advancing Front reconstruction)
+    const Mesh3d sphereRef = Mesh3d::icosphere(0.8, 2);
+    std::vector<Point3d> spherePts;
+    const auto rawSpherePos = sphereRef.positions();
+    spherePts.reserve(rawSpherePos.size() / 3U);
+    for (std::size_t i = 0; i < rawSpherePos.size(); i += 3U) {
+        spherePts.push_back({rawSpherePos[i], rawSpherePos[i + 1U], rawSpherePos[i + 2U]});
+    }
+    const PointCloud3d pc = PointCloud3d::fromPoints(spherePts);
+    const Mesh3d pcWrapped = pc.toMesh(12.0, 150.0);
+    assert(!pcWrapped.empty() && pcWrapped.isManifold() && pcWrapped.volume() > 1.0);
+    const Mesh3d pcAdvFront = pc.toAdvancingFrontMesh(5.0, 0.52);
+    assert(!pcAdvFront.empty() && pcAdvFront.triangleCount() >= 40U);
+
+    // 3. Exact plane clip & corefine mesh-by-mesh clip (watertight capped)
+    const Mesh3d halfBox = Mesh3d::box({2.0, 2.0, 2.0}, true).clip(Plane3d{{0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}}, true);
+    assert(!halfBox.empty() && halfBox.isManifold());
+    assert(std::abs(halfBox.volume() - 4.0) < 0.05);
+
+    const Mesh3d corefClipped = Mesh3d::box({2.0, 2.0, 2.0}, true)
+        .corefineClip(Mesh3d::box({2.0, 2.0, 2.0}, true).translate({1.0, 0.0, 0.0}), true);
+    assert(!corefClipped.empty() && corefClipped.isManifold());
+    assert(std::abs(corefClipped.volume() - 4.0) < 0.05);
+
+    // 4. Tangential relaxation
+    const Mesh3d relaxed = Mesh3d::icosphere(1.0, 2).tangentialRelax(3);
+    assert(!relaxed.empty() && relaxed.isManifold());
+
+    // 5. Optimal (minimum-volume) oriented bounding box
+    const Mesh3d rotatedBar = Mesh3d::box({3.0, 1.0, 0.5}, true).rotate({25.0, 35.0, 15.0});
+    const Mesh3d obb = rotatedBar.optimalBoundingBox();
+    assert(!obb.empty() && obb.triangleCount() == 12U && obb.isManifold());
+    assert(std::abs(obb.volume() - 1.5) < 0.15);
+
+    // 6. Exact point containment, signed distance & Hausdorff distance
+    const Mesh3d unitBox = Mesh3d::box({2.0, 2.0, 2.0}, true);
+    assert(unitBox.contains({0.0, 0.0, 0.0}));
+    assert(!unitBox.contains({2.5, 0.0, 0.0}));
+    assert(std::abs(unitBox.signedDistance({0.0, 0.0, 0.0}) - (-1.0)) < 1e-3);
+    assert(std::abs(unitBox.signedDistance({2.5, 0.0, 0.0}) - 1.5) < 1e-3);
+    const Mesh3d shiftedBox = Mesh3d::box({2.0, 2.0, 2.0}, true).translate({0.25, 0.0, 0.0});
+    const double hd = unitBox.hausdorffDistance(shiftedBox);
+    assert(hd > 0.20 && hd < 0.30);
+
+    // 7. Connected component extraction
+    const std::array<Mesh3d, 3> disjoint{
+        Mesh3d::box({0.5, 0.5, 0.5}, true).translate({-2.0, 0.0, 0.0}),
+        Mesh3d::sphere(0.4, 16),
+        Mesh3d::box({0.5, 0.5, 0.5}, true).translate({2.0, 0.0, 0.0}),
+    };
+    const Mesh3d merged3 = Mesh3d::merge(disjoint);
+    const auto comps = merged3.extractComponents();
+    assert(comps.size() == 3U);
+
+    // 8. Heat-method geodesic distance field attribute
+    const Mesh3d geoSphere = Mesh3d::icosphere(1.0, 2).geodesicDistanceAttribute({0.0, 0.0, 1.0});
+    assert(geoSphere.attributes().size() == 1U);
+    assert(geoSphere.attributes()[0].name == "geodesic_distance");
+    assert(geoSphere.attributes()[0].data.size() == geoSphere.vertexCount());
+    float maxGeo = 0.0f;
+    for (float v : geoSphere.attributes()[0].data) maxGeo = std::max(maxGeo, v);
+    assert(maxGeo > 2.5f && maxGeo < 3.6f); // ~pi for unit sphere pole-to-pole
+
+    // 9. Shape Diameter Function (SDF) semantic segmentation
+    const Mesh3d dumbbell = Mesh3d::sphere(0.45, 16).translate({-0.7, 0.0, 0.0})
+        .unite(Mesh3d::cylinder(0.15, 1.4, 16, true).rotate({0.0, 90.0, 0.0}))
+        .unite(Mesh3d::sphere(0.45, 16).translate({0.7, 0.0, 0.0}))
+        .sdfSegmentation(3U, 0.26);
+    assert(!dumbbell.attributes().empty());
+    assert(dumbbell.attributes().back().name == "segment_id");
+    assert(dumbbell.attributes().back().data.size() == dumbbell.vertexCount());
+
+    // 10. Mean-curvature-flow 1D curve skeleton extraction (+ round-trip toPipe)
+    const Mesh3d capsule = Mesh3d::capsule(0.25, 1.2, 20).remesh(0.12, 2);
+    const auto skel = capsule.extractSkeleton();
+    assert(!skel.empty());
+    assert(!skel[0].toPipe(0.05, 8).empty());
+
+    std::cout << "  [PASS] testAdvancedCgalMeshOperators\n";
+}
+
 } // namespace
 
 int main() {
@@ -547,6 +678,7 @@ int main() {
     testAnalyticConstructionsAndPlots();
     testAllMeshFactories();
     testAllMeshOperatorsAndExports();
+    testAdvancedCgalMeshOperators();
     testAllBrepOps();
     testAllVolumeVdbOps();
     testAllSvgXAndSCanvasOps();

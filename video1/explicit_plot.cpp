@@ -15,7 +15,7 @@
 import stucanvas;
 
 namespace {
-using namespace stucanvas::geometry;
+using namespace stucanvas::modeling;
 using namespace stucanvas::graphics;
 using namespace stucanvas::svgx;
 constexpr unsigned fps = 60, frames = 31 * fps;

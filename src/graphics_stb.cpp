@@ -2,9 +2,9 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
-#include "stucanvas.stb_impl.h"
+#include "graphics_stb.h"
 
-namespace stucanvas::graphics::stb_bridge {
+namespace stucanvas::graphics::detail::stb {
 
 bool writePng(const char* filePath,
               std::uint32_t width,
@@ -19,4 +19,4 @@ bool writePng(const char* filePath,
     return stbi_write_png(filePath, w, h, 4, rgbaPixels, strideBytes) != 0;
 }
 
-} // namespace stucanvas::graphics::stb_bridge
+} // namespace stucanvas::graphics::detail::stb

@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace stucanvas::graphics::ffmpeg_bridge {
+namespace stucanvas::graphics::detail::ffmpeg {
 
 enum class VideoCodecKind : std::uint8_t {
     H264 = 0,
@@ -92,4 +92,4 @@ private:
     Impl* impl_{nullptr};
 };
 
-} // namespace stucanvas::graphics::ffmpeg_bridge
+} // namespace stucanvas::graphics::detail::ffmpeg

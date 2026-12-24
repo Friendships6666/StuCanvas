@@ -1,21 +1,30 @@
-#include "geometry_cgal_ops.h"
+#include "modeling_cgal.h"
 
 #include <CGAL/AABB_face_graph_triangle_primitive.h>
 #include <CGAL/AABB_traits_3.h>
 #include <CGAL/AABB_tree.h>
 #include <CGAL/AABB_triangle_primitive_3.h>
+#include <CGAL/Advancing_front_surface_reconstruction.h>
 #include <CGAL/Exact_predicates_exact_constructions_kernel.h>
 #include <CGAL/Exact_predicates_inexact_constructions_kernel.h>
+#include <CGAL/Heat_method_3/Surface_mesh_geodesic_distances_3.h>
+#include <CGAL/Optimal_bounding_box/oriented_bounding_box.h>
 #include <CGAL/Side_of_triangle_mesh.h>
 #include <CGAL/Subdivision_method_3/subdivision_methods_3.h>
+#include <CGAL/alpha_wrap_3.h>
+#include <CGAL/extract_mean_curvature_flow_skeleton.h>
+#include <CGAL/mesh_segmentation.h>
 #include <manifold/manifold.h>
 #include <CGAL/IO/OBJ.h>
 #include <CGAL/IO/OFF.h>
 #include <CGAL/IO/PLY.h>
 #include <CGAL/IO/STL.h>
 #include <CGAL/Polygon_mesh_processing/angle_and_area_smoothing.h>
+#include <CGAL/Polygon_mesh_processing/bbox.h>
+#include <CGAL/Polygon_mesh_processing/clip.h>
 #include <CGAL/Polygon_mesh_processing/connected_components.h>
 #include <CGAL/Polygon_mesh_processing/corefinement.h>
+#include <CGAL/Polygon_mesh_processing/distance.h>
 #include <CGAL/Polygon_mesh_processing/measure.h>
 #include <CGAL/Polygon_mesh_processing/orient_polygon_soup.h>
 #include <CGAL/Polygon_mesh_processing/orientation.h>
@@ -25,12 +34,14 @@
 #include <CGAL/Polygon_mesh_processing/repair_polygon_soup.h>
 #include <CGAL/Polygon_mesh_processing/self_intersections.h>
 #include <CGAL/Polygon_mesh_processing/stitch_borders.h>
+#include <CGAL/Polygon_mesh_processing/tangential_relaxation.h>
 #include <CGAL/Polygon_mesh_processing/triangulate_faces.h>
 #include <CGAL/Polygon_mesh_processing/triangulate_hole.h>
 #include <CGAL/Surface_mesh.h>
 #include <CGAL/Surface_mesh_simplification/Policies/Edge_collapse/Edge_count_ratio_stop_predicate.h>
 #include <CGAL/Surface_mesh_simplification/edge_collapse.h>
 #include <CGAL/boost/graph/helpers.h>
+#include <CGAL/boost/graph/split_graph_into_polylines.h>
 
 #include <algorithm>
 #include <array>
@@ -901,4 +912,480 @@ extern "C" int sc_cgal_platonic_mesh3(
         clearOutput(outMesh);
         return 3;
     }
+}
+
+namespace {
+
+double computeBboxDiag(const std::vector<EpickPoint>& pts) {
+    if (pts.empty()) return 1.0;
+    const auto bb = CGAL::bbox_3(pts.begin(), pts.end());
+    const double dx = bb.xmax() - bb.xmin();
+    const double dy = bb.ymax() - bb.ymin();
+    const double dz = bb.zmax() - bb.zmin();
+    const double diag = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return (diag > 1e-9) ? diag : 1.0;
+}
+
+EpickMesh makeCleanEpickMesh(const MeshInput& input) {
+    try {
+        EpickMesh sm = makeMesh<EpickMesh>(input);
+        if (!CGAL::is_triangle_mesh(sm)) PMP::triangulate_faces(sm);
+        return sm;
+    } catch (...) {
+        std::vector<EpickPoint> pts;
+        pts.reserve(input.positions.size() / 3);
+        for (std::size_t i = 0; i < input.positions.size(); i += 3) {
+            pts.emplace_back(input.positions[i], input.positions[i + 1], input.positions[i + 2]);
+        }
+        std::vector<std::array<std::size_t, 3>> faces;
+        faces.reserve(input.indices.size() / 3);
+        for (std::size_t i = 0; i < input.indices.size(); i += 3) {
+            faces.push_back({input.indices[i], input.indices[i + 1], input.indices[i + 2]});
+        }
+        PMP::repair_polygon_soup(pts, faces);
+        PMP::orient_polygon_soup(pts, faces);
+        EpickMesh sm;
+        PMP::polygon_soup_to_polygon_mesh(pts, faces, sm);
+        if (!CGAL::is_triangle_mesh(sm)) PMP::triangulate_faces(sm);
+        return sm;
+    }
+}
+
+} // namespace
+
+extern "C" int sc_cgal_alpha_wrap_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    double relative_alpha, double relative_offset,
+    ScMeshBuffer* out_mesh) {
+    clearOutput(out_mesh);
+    if (out_mesh == nullptr || vertex_count == 0 || triangle_count == 0) return 1;
+    try {
+        const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
+        std::vector<EpickPoint> pts;
+        pts.reserve(input.positions.size() / 3);
+        for (std::size_t i = 0; i < input.positions.size(); i += 3) {
+            pts.emplace_back(input.positions[i], input.positions[i + 1], input.positions[i + 2]);
+        }
+        std::vector<std::array<std::size_t, 3>> faces;
+        faces.reserve(input.indices.size() / 3);
+        for (std::size_t i = 0; i < input.indices.size(); i += 3) {
+            faces.push_back({input.indices[i], input.indices[i + 1], input.indices[i + 2]});
+        }
+        const double diag = computeBboxDiag(pts);
+        const double alpha = diag / std::max(relative_alpha, 1.0);
+        const double offset = diag / std::max(relative_offset, 2.0);
+        EpickMesh wrap;
+        CGAL::alpha_wrap_3(pts, faces, alpha, offset, wrap);
+        if (wrap.is_empty()) return 3;
+        return exportMesh(wrap, out_mesh);
+    } catch (...) {
+        clearOutput(out_mesh);
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_alpha_wrap_points3(
+    const double* points_xyz, std::uint64_t point_count,
+    double relative_alpha, double relative_offset,
+    ScMeshBuffer* out_mesh) {
+    clearOutput(out_mesh);
+    if (out_mesh == nullptr || points_xyz == nullptr || point_count < 4) return 1;
+    try {
+        std::vector<EpickPoint> pts;
+        pts.reserve(static_cast<std::size_t>(point_count));
+        for (std::uint64_t i = 0; i < point_count; ++i) {
+            const double x = points_xyz[i * 3 + 0];
+            const double y = points_xyz[i * 3 + 1];
+            const double z = points_xyz[i * 3 + 2];
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return 1;
+            pts.emplace_back(x, y, z);
+        }
+        const double diag = computeBboxDiag(pts);
+        const double alpha = diag / std::max(relative_alpha, 1.0);
+        const double offset = diag / std::max(relative_offset, 2.0);
+        EpickMesh wrap;
+        CGAL::alpha_wrap_3(pts, alpha, offset, wrap);
+        if (wrap.is_empty()) return 3;
+        return exportMesh(wrap, out_mesh);
+    } catch (...) {
+        clearOutput(out_mesh);
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_advancing_front_points3(
+    const double* points_xyz, std::uint64_t point_count,
+    double radius_ratio_bound, double beta,
+    ScMeshBuffer* out_mesh) {
+    clearOutput(out_mesh);
+    if (out_mesh == nullptr || points_xyz == nullptr || point_count < 3) return 1;
+    try {
+        std::vector<EpickPoint> pts;
+        pts.reserve(static_cast<std::size_t>(point_count));
+        for (std::uint64_t i = 0; i < point_count; ++i) {
+            const double x = points_xyz[i * 3 + 0];
+            const double y = points_xyz[i * 3 + 1];
+            const double z = points_xyz[i * 3 + 2];
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return 1;
+            pts.emplace_back(x, y, z);
+        }
+        std::vector<std::array<std::size_t, 3>> facets;
+        CGAL::advancing_front_surface_reconstruction(
+            pts.begin(), pts.end(), std::back_inserter(facets),
+            std::max(radius_ratio_bound, 1.0), std::clamp(beta, 0.05, 1.5));
+        if (facets.empty()) return 3;
+        PMP::repair_polygon_soup(pts, facets);
+        PMP::orient_polygon_soup(pts, facets);
+        EpickMesh sm;
+        PMP::polygon_soup_to_polygon_mesh(pts, facets, sm);
+        if (sm.is_empty()) return 3;
+        if (!CGAL::is_triangle_mesh(sm)) PMP::triangulate_faces(sm);
+        return exportMesh(sm, out_mesh);
+    } catch (...) {
+        clearOutput(out_mesh);
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_clip_plane_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    double ox, double oy, double oz,
+    double nx, double ny, double nz,
+    std::uint8_t close_clip,
+    ScMeshBuffer* out_mesh) {
+    clearOutput(out_mesh);
+    if (out_mesh == nullptr || vertex_count == 0 || triangle_count == 0) return 1;
+    const double nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (!(nlen > 1e-12)) return 1;
+    try {
+        const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
+        Mesh sm = makeMesh<Mesh>(input);
+        const Kernel::Plane_3 plane(
+            Point(ox, oy, oz),
+            Kernel::Vector_3(nx / nlen, ny / nlen, nz / nlen));
+        const bool ok = PMP::clip(
+            sm, plane,
+            CGAL::parameters::clip_volume(close_clip != 0U)
+                .use_compact_clipper(true));
+        if (!ok || sm.is_empty()) return 3;
+        sm.collect_garbage();
+        if (!CGAL::is_triangle_mesh(sm)) PMP::triangulate_faces(sm);
+        if (close_clip != 0U && CGAL::is_closed(sm)) {
+            PMP::orient_to_bound_a_volume(sm);
+        }
+        return exportMesh(sm, out_mesh);
+    } catch (...) {
+        clearOutput(out_mesh);
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_clip_mesh_by_mesh3(
+    const double* a_positions_xyz, std::uint64_t a_vertex_count,
+    const std::uint32_t* a_triangle_indices, std::uint64_t a_triangle_count,
+    const double* b_positions_xyz, std::uint64_t b_vertex_count,
+    const std::uint32_t* b_triangle_indices, std::uint64_t b_triangle_count,
+    std::uint8_t close_clip,
+    ScMeshBuffer* out_mesh) {
+    clearOutput(out_mesh);
+    if (out_mesh == nullptr || a_vertex_count == 0 || a_triangle_count == 0 ||
+        b_vertex_count == 0 || b_triangle_count == 0) return 1;
+    try {
+        const auto inA = copyInput(a_positions_xyz, a_vertex_count, a_triangle_indices, a_triangle_count);
+        const auto inB = copyInput(b_positions_xyz, b_vertex_count, b_triangle_indices, b_triangle_count);
+        Mesh smA = makeMesh<Mesh>(inA);
+        Mesh smB = makeMesh<Mesh>(inB);
+        const bool ok = PMP::clip(
+            smA, smB,
+            CGAL::parameters::clip_volume(close_clip != 0U));
+        if (!ok || smA.is_empty()) return 3;
+        smA.collect_garbage();
+        if (!CGAL::is_triangle_mesh(smA)) PMP::triangulate_faces(smA);
+        if (close_clip != 0U && CGAL::is_closed(smA)) {
+            PMP::orient_to_bound_a_volume(smA);
+        }
+        return exportMesh(smA, out_mesh);
+    } catch (...) {
+        clearOutput(out_mesh);
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_tangential_relax_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    std::uint32_t iterations,
+    ScMeshBuffer* out_mesh) {
+    clearOutput(out_mesh);
+    if (out_mesh == nullptr || vertex_count == 0 || triangle_count == 0) return 1;
+    try {
+        const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
+        EpickMesh sm = makeCleanEpickMesh(input);
+        PMP::tangential_relaxation(
+            sm, CGAL::parameters::number_of_iterations(std::max<std::uint32_t>(1U, iterations)));
+        return exportMesh(sm, out_mesh);
+    } catch (...) {
+        clearOutput(out_mesh);
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_optimal_bounding_box_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    ScMeshBuffer* out_mesh) {
+    clearOutput(out_mesh);
+    if (out_mesh == nullptr || vertex_count < 4 || triangle_count == 0) return 1;
+    try {
+        const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
+        EpickMesh sm = makeCleanEpickMesh(input);
+        EpickMesh obb;
+        CGAL::oriented_bounding_box(sm, obb, CGAL::parameters::use_convex_hull(true));
+        if (obb.is_empty()) return 3;
+        if (!CGAL::is_triangle_mesh(obb)) PMP::triangulate_faces(obb);
+        return exportMesh(obb, out_mesh);
+    } catch (...) {
+        clearOutput(out_mesh);
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_signed_distance_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    double px, double py, double pz,
+    std::uint8_t* out_inside, double* out_signed_distance) {
+    if (vertex_count == 0 || triangle_count == 0) return 1;
+    try {
+        const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
+        EpickMesh sm = makeCleanEpickMesh(input);
+        using Primitive = CGAL::AABB_face_graph_triangle_primitive<EpickMesh>;
+        using Traits = CGAL::AABB_traits_3<EpickKernel, Primitive>;
+        using Tree = CGAL::AABB_tree<Traits>;
+        Tree tree(faces(sm).first, faces(sm).second, sm);
+        tree.accelerate_distance_queries();
+        const EpickPoint q(px, py, pz);
+        const double dist = std::sqrt(CGAL::to_double(tree.squared_distance(q)));
+        bool inside = false;
+        if (CGAL::is_closed(sm)) {
+            CGAL::Side_of_triangle_mesh<EpickMesh, EpickKernel> side(tree);
+            const auto res = side(q);
+            inside = (res == CGAL::ON_BOUNDED_SIDE || res == CGAL::ON_BOUNDARY);
+        }
+        if (out_inside != nullptr) *out_inside = inside ? 1U : 0U;
+        if (out_signed_distance != nullptr) *out_signed_distance = inside ? -dist : dist;
+        return 0;
+    } catch (...) {
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_hausdorff_distance_mesh3(
+    const double* a_positions_xyz, std::uint64_t a_vertex_count,
+    const std::uint32_t* a_triangle_indices, std::uint64_t a_triangle_count,
+    const double* b_positions_xyz, std::uint64_t b_vertex_count,
+    const std::uint32_t* b_triangle_indices, std::uint64_t b_triangle_count,
+    double* out_distance) {
+    if (out_distance == nullptr || a_vertex_count == 0 || a_triangle_count == 0 ||
+        b_vertex_count == 0 || b_triangle_count == 0) return 1;
+    try {
+        const auto inA = copyInput(a_positions_xyz, a_vertex_count, a_triangle_indices, a_triangle_count);
+        const auto inB = copyInput(b_positions_xyz, b_vertex_count, b_triangle_indices, b_triangle_count);
+        EpickMesh smA = makeCleanEpickMesh(inA);
+        EpickMesh smB = makeCleanEpickMesh(inB);
+        *out_distance = PMP::approximate_symmetric_Hausdorff_distance<CGAL::Sequential_tag>(
+            smA, smB, CGAL::parameters::number_of_points_per_area_unit(400.0));
+        return 0;
+    } catch (...) {
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_geodesic_distances_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    double sx, double sy, double sz,
+    float* out_distances) {
+    if (out_distances == nullptr || vertex_count == 0 || triangle_count == 0) return 1;
+    try {
+        const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
+        EpickMesh sm = makeMesh<EpickMesh>(input);
+        auto vdist = sm.add_property_map<EpickMesh::Vertex_index, double>("v:dist", 0.0).first;
+        // Pick the vertex closest to (sx, sy, sz) as the heat source.
+        EpickMesh::Vertex_index bestV = *sm.vertices_begin();
+        double bestD2 = std::numeric_limits<double>::max();
+        for (const auto vh : sm.vertices()) {
+            const auto& p = sm.point(vh);
+            const double dx = p.x() - sx;
+            const double dy = p.y() - sy;
+            const double dz = p.z() - sz;
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                bestV = vh;
+            }
+        }
+        CGAL::Heat_method_3::estimate_geodesic_distances(sm, vdist, bestV);
+        for (std::uint64_t i = 0; i < vertex_count; ++i) {
+            const auto vh = EpickMesh::Vertex_index(static_cast<std::uint32_t>(i));
+            const double d = get(vdist, vh);
+            out_distances[i] = std::isfinite(d) ? static_cast<float>(std::max(0.0, d)) : 0.0f;
+        }
+        return 0;
+    } catch (...) {
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_sdf_segmentation_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    std::uint32_t clusters, double smoothing_lambda,
+    float* out_vertex_segments, std::uint32_t* out_num_segments) {
+    if (out_vertex_segments == nullptr || vertex_count == 0 || triangle_count == 0) return 1;
+    try {
+        const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
+        EpickMesh sm = makeMesh<EpickMesh>(input);
+        auto sdfMap = sm.add_property_map<EpickMesh::Face_index, double>("f:sdf", 0.0).first;
+        auto segMap = sm.add_property_map<EpickMesh::Face_index, std::size_t>("f:seg", 0U).first;
+        CGAL::sdf_values(sm, sdfMap);
+        const std::size_t nSegs = CGAL::segmentation_from_sdf_values(
+            sm, sdfMap, segMap,
+            static_cast<std::size_t>(std::max<std::uint32_t>(1U, clusters)),
+            std::max(0.0, smoothing_lambda));
+        if (out_num_segments != nullptr) *out_num_segments = static_cast<std::uint32_t>(nSegs);
+        // Project face segment IDs onto incident vertices (lowest incident face ID for determinism).
+        std::vector<std::uint32_t> vSeg(static_cast<std::size_t>(vertex_count), std::numeric_limits<std::uint32_t>::max());
+        for (const auto fh : sm.faces()) {
+            const auto sid = static_cast<std::uint32_t>(get(segMap, fh));
+            for (const auto vh : CGAL::vertices_around_face(sm.halfedge(fh), sm)) {
+                const auto idx = static_cast<std::size_t>(vh.idx());
+                if (idx < vSeg.size() && sid < vSeg[idx]) vSeg[idx] = sid;
+            }
+        }
+        for (std::size_t i = 0; i < vSeg.size(); ++i) {
+            out_vertex_segments[i] = (vSeg[i] == std::numeric_limits<std::uint32_t>::max())
+                ? 0.0f : static_cast<float>(vSeg[i]);
+        }
+        return 0;
+    } catch (...) {
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_split_components_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    ScMeshListBuffer* out_list) {
+    if (out_list == nullptr) return 1;
+    out_list->meshes = nullptr;
+    out_list->count = 0;
+    if (vertex_count == 0 || triangle_count == 0) return 0;
+    try {
+        const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
+        EpickMesh sm = makeCleanEpickMesh(input);
+        std::vector<EpickMesh> parts;
+        PMP::split_connected_components(sm, parts);
+        if (parts.empty()) return 0;
+        out_list->meshes = new (std::nothrow) ScMeshBuffer[parts.size()]();
+        if (out_list->meshes == nullptr) return 3;
+        out_list->count = static_cast<std::uint64_t>(parts.size());
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (exportMesh(parts[i], &out_list->meshes[i]) != 0) {
+                sc_cgal_release_mesh_list(out_list);
+                return 3;
+            }
+        }
+        return 0;
+    } catch (...) {
+        sc_cgal_release_mesh_list(out_list);
+        return 3;
+    }
+}
+
+extern "C" void sc_cgal_release_mesh_list(ScMeshListBuffer* list) {
+    if (list == nullptr) return;
+    if (list->meshes != nullptr) {
+        for (std::uint64_t i = 0; i < list->count; ++i) {
+            sc_cgal_epeck_release_mesh(&list->meshes[i]);
+        }
+        delete[] list->meshes;
+    }
+    list->meshes = nullptr;
+    list->count = 0;
+}
+
+extern "C" int sc_cgal_extract_skeleton_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    ScPolylineListBuffer* out_polylines) {
+    if (out_polylines == nullptr) return 1;
+    out_polylines->points_xyz = nullptr;
+    out_polylines->polyline_offsets = nullptr;
+    out_polylines->polyline_count = 0;
+    if (vertex_count == 0 || triangle_count == 0) return 1;
+    try {
+        const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
+        EpickMesh sm = makeCleanEpickMesh(input);
+        if (!CGAL::is_closed(sm)) return 2;
+        using Skeletonization = CGAL::Mean_curvature_flow_skeletonization<EpickMesh>;
+        using Skeleton = Skeletonization::Skeleton;
+        Skeleton skeleton;
+        CGAL::extract_mean_curvature_flow_skeleton(sm, skeleton);
+
+        struct PolylineCollector {
+            const Skeleton& skel;
+            std::vector<std::vector<EpickPoint>> polylines;
+            void start_new_polyline() { polylines.emplace_back(); }
+            void add_node(Skeleton::vertex_descriptor v) { polylines.back().push_back(skel[v].point); }
+            void end_polyline() {}
+        };
+        PolylineCollector collector{skeleton, {}};
+        CGAL::split_graph_into_polylines(skeleton, collector);
+
+        std::size_t totalPts = 0;
+        std::size_t validLines = 0;
+        for (const auto& pl : collector.polylines) {
+            if (pl.size() >= 2U) {
+                totalPts += pl.size();
+                ++validLines;
+            }
+        }
+        if (validLines == 0U) return 0;
+        out_polylines->points_xyz = new (std::nothrow) double[totalPts * 3U];
+        out_polylines->polyline_offsets = new (std::nothrow) std::uint64_t[validLines + 1U];
+        if (out_polylines->points_xyz == nullptr || out_polylines->polyline_offsets == nullptr) {
+            sc_cgal_release_polyline_list(out_polylines);
+            return 3;
+        }
+        out_polylines->polyline_count = static_cast<std::uint64_t>(validLines);
+        std::size_t ptCursor = 0;
+        std::size_t lineIdx = 0;
+        out_polylines->polyline_offsets[0] = 0;
+        for (const auto& pl : collector.polylines) {
+            if (pl.size() < 2U) continue;
+            for (const auto& p : pl) {
+                out_polylines->points_xyz[ptCursor * 3U + 0] = p.x();
+                out_polylines->points_xyz[ptCursor * 3U + 1] = p.y();
+                out_polylines->points_xyz[ptCursor * 3U + 2] = p.z();
+                ++ptCursor;
+            }
+            out_polylines->polyline_offsets[++lineIdx] = static_cast<std::uint64_t>(ptCursor);
+        }
+        return 0;
+    } catch (...) {
+        sc_cgal_release_polyline_list(out_polylines);
+        return 3;
+    }
+}
+
+extern "C" void sc_cgal_release_polyline_list(ScPolylineListBuffer* list) {
+    if (list == nullptr) return;
+    delete[] list->points_xyz;
+    delete[] list->polyline_offsets;
+    list->points_xyz = nullptr;
+    list->polyline_offsets = nullptr;
+    list->polyline_count = 0;
 }

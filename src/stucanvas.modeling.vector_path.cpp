@@ -11,11 +11,11 @@ module;
 #include <utility>
 #include <vector>
 
-module stucanvas.geometry;
+module stucanvas.modeling;
 
-#include "geometry_vector_path_ops.h"
+#include "modeling_vector_path.h"
 
-namespace stucanvas::geometry::detail {
+namespace stucanvas::modeling::detail {
 namespace {
 
 Point3d subtract(Point3d a, Point3d b) {
@@ -383,4 +383,4 @@ SCanvasAsset applySCanvasWriteAnimation(const SCanvasAsset& source, double progr
     return out;
 }
 
-} // namespace stucanvas::geometry::detail
+} // namespace stucanvas::modeling::detail

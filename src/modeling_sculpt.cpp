@@ -1,4 +1,4 @@
-#include "geometry_artistic_mesh_ops.h"
+#include "modeling_sculpt.h"
 
 #include <CGAL/AABB_face_graph_triangle_primitive.h>
 #include <CGAL/AABB_traits_3.h>
