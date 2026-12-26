@@ -133,6 +133,7 @@ cp "$build/libstucanvas_imgui.a" "$opt/lib/"
 cp "$build/libstucanvas_modeling_kernels.a" "$opt/lib/"
 cp "$build/libstucanvas_physics_solvers.a" "$opt/lib/"
 cp "$build/third_party/vortex/libvortex_core.a" "$opt/lib/"
+cp "$build/third_party/vortex/libvortex_optix.a" "$opt/lib/"
 cp "$build/rust-target/release/libstucanvas_backend_ffi.a" "$opt/lib/"
 for lib in "${physics[@]}"; do
     src_lib=$(resolve_phys_lib "$lib")
@@ -154,9 +155,12 @@ cp -a "${slang_libs[@]}" "$opt/lib/"
 slang_modules=("$third"/slang/lib/slang-standard-module-*)
 if ((${#slang_modules[@]})); then cp -a "${slang_modules[@]}" "$opt/lib/"; fi
 
-# Strict non-redistribution check: forbid any NVIDIA proprietary SDK files.
-if find "$opt" \( -iname '*nvngx*' -o -iname '*optix*' -o -iname '*libcuda*' -o -iname '*libcudart*' \) | grep -q .; then
+# Strict non-redistribution check: forbid any NVIDIA proprietary SDK files or symbols.
+if find "$opt" \( -iname '*nvngx*' -o \( -iname '*optix*' ! -name 'libvortex_optix.a' \) -o -iname '*libcuda*' -o -iname '*libcudart*' \) | grep -q .; then
     fail 'proprietary NVIDIA SDK artifact detected in staging tree; aborting'
+fi
+if nm -u "$opt/lib/libvortex_optix.a" 2>/dev/null | grep -Eq 'optixQueryFunctionTable|cudaMalloc|NVSDK_NGX'; then
+    fail 'libvortex_optix.a links proprietary CUDA/OptiX/NGX symbols; build SDK with -DVORTEX_ENABLE_OPTIX=OFF'
 fi
 
 source_epoch=$(git -C "$root" log -1 --format=%ct 2>/dev/null || date +%s)

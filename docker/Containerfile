@@ -27,7 +27,7 @@ COPY opt_stucanvas /opt/stucanvas
 # Verify zero proprietary NVIDIA SDK redistribution and run an independent
 # C++23 module consumer smoke test without the source checkout or a GPU.
 RUN set -eux; \
-    ! find /opt/stucanvas -iname '*nvngx*' -o -iname '*optix*' -o -iname '*libcuda*' | grep -q .; \
+    ! find /opt/stucanvas \( -iname '*nvngx*' -o \( -iname '*optix*' ! -name 'libvortex_optix.a' \) -o -iname '*libcuda*' \) | grep -q .; \
     slangc -version; \
     smoke=/opt/stucanvas/share/stucanvas/sdk-smoke; \
     cmake -S "$smoke" -B "$smoke/build" -G Ninja \

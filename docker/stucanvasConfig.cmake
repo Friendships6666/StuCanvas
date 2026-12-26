@@ -45,7 +45,7 @@ endforeach()
 
 set(_sc_archives)
 foreach(_sc_name IN ITEMS
-    stucanvas_imgui stucanvas_modeling_kernels stucanvas_physics_solvers vortex_core
+    stucanvas_imgui stucanvas_modeling_kernels stucanvas_physics_solvers vortex_optix vortex_core
     Jolt box2d ipc_toolkit predicates tight_inclusion scalable_ccd spdlog TinyAD geogram_multi_precision
     skparagraph skshaper skunicode_icu skunicode_core svg skresources skia skcms wuffs
     stucanvas_backend_ffi)
@@ -54,7 +54,7 @@ endforeach()
 foreach(_sc_path IN LISTS _sc_interfaces _sc_archives ITEMS
     "${_sc_lib}/libstucanvas.a"
     "${_sc_modules}/designated_init_only.h"
-    "${_sc_modules}/utils/cow_pool.hpp" "${_sc_modules}/utils/pinned_vector.hpp"
+    "${_sc_modules}/utils/flex_vector.hpp" "${_sc_modules}/utils/pinned_vector.hpp"
     "${_sc_prefix}/include/imgui/imgui.h" "${_sc_prefix}/include/stuplot/utils/interval.hpp")
     if(NOT EXISTS "${_sc_path}")
         set(stucanvas_FOUND FALSE)

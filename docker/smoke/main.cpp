@@ -38,7 +38,7 @@ int main() {
     (void)physics;
     const auto uiDoc = stucanvas::shadow::Column(
         stucanvas::shadow::Text("SDK OK")
-    ).compile({.widthPx = 320.0, .heightPx = 120.0});
+    ).toSvgXDocument();
     if (uiDoc.width <= 0.0 || uiDoc.height <= 0.0) {
         throw std::runtime_error("Unexpected Shadow UI compile result");
     }
