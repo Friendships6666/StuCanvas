@@ -380,7 +380,7 @@ int main() {
 
     {
         // Orthogonal Physics Iteration Center tests (Jolt Physics 3D + Box2D v3 2D)
-        using namespace stucanvas::physics;
+        using namespace stucanvas::storm;
 
         // 1. 3D Rigid Body (Jolt)
         PhysicsWorld3D world3d;
@@ -496,19 +496,19 @@ int main() {
         const Mesh3d floorMesh = Brep3d::boxBounds({-8.0, -0.5, -8.0}, {8.0, 0.0, 8.0}).tessellate(0.05);
         const auto floorPos = floorMesh.positions();
 
-        stucanvas::physics::PhysicsWorld3D world3d;
-        stucanvas::physics::RigidBody3DDesc floorDesc{};
-        floorDesc.motionType = stucanvas::physics::BodyMotionType::Static;
-        floorDesc.shape.kind = stucanvas::physics::Shape3DKind::TriangleMesh;
+        stucanvas::storm::PhysicsWorld3D world3d;
+        stucanvas::storm::RigidBody3DDesc floorDesc{};
+        floorDesc.motionType = stucanvas::storm::BodyMotionType::Static;
+        floorDesc.shape.kind = stucanvas::storm::Shape3DKind::TriangleMesh;
         floorDesc.shape.meshPositions = floorPos;
         floorDesc.shape.meshIndices = floorMesh.indices();
         const auto floorBodyId = world3d.addBody(floorDesc);
         (void)floorBodyId;
 
         const auto icoPos = m1.positions();
-        stucanvas::physics::RigidBody3DDesc icoDesc{};
-        icoDesc.motionType = stucanvas::physics::BodyMotionType::Dynamic;
-        icoDesc.shape.kind = stucanvas::physics::Shape3DKind::ConvexHull;
+        stucanvas::storm::RigidBody3DDesc icoDesc{};
+        icoDesc.motionType = stucanvas::storm::BodyMotionType::Dynamic;
+        icoDesc.shape.kind = stucanvas::storm::Shape3DKind::ConvexHull;
         icoDesc.shape.meshPositions = icoPos;
         icoDesc.position = {0.0, 6.0, 0.0};
         const auto icoBodyId = world3d.addBody(icoDesc);
@@ -580,10 +580,23 @@ int main() {
             using namespace stucanvas::modeling;
             using namespace stucanvas::graphics;
             const SvgX2d svg = SvgX2d::fromSvg(R"svg(<svg xmlns="http://www.w3.org/2000/svg" width="128" height="96"><path fill="none" stroke="#a04060" stroke-width="2" d="M10 16 H118 M10 32 H118 M10 48 H118 M20 8 V58 M40 8 V58 M60 8 V58"/><path fill="#ff4050" fill-rule="evenodd" d="M72 25 Q94 4 116 25 L116 80 C105 88 82 88 72 80 Z M84 40 H104 V66 H84 Z"/></svg>)svg");
-            const SCanvas vector = svg.toSCanvas();
+            const Vector vector = svg.toVector();
+            const Mat4dColMajor orthoVp{.cols = {
+                2.0 / 128.0, 0.0, 0.0, 0.0,
+                0.0, 2.0 / 96.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                -1.0, -1.0, 0.5, 1.0,
+            }};
             const auto render = [&](const DrawGeometryVariant& g) {
-                return svgHub.readbackRgba(svgHub.cmdDraw({.width = 128, .height = 96,
-                    .items = {{.geometry = g}}, .clearColor = {0, 0, 0, 0}}));
+                const bool isVec = std::holds_alternative<Vector>(g);
+                return svgHub.readbackRgba(svgHub.cmdDraw({
+                    .width = 128,
+                    .height = 96,
+                    .items = {{.geometry = g}},
+                    .viewProjectionMatrixColMajor = orthoVp,
+                    .useExplicitViewProjection = isVec,
+                    .clearColor = {0, 0, 0, 0},
+                }));
             };
             const auto gpu = render(vector);
             const auto skia = render(svg);
@@ -594,7 +607,7 @@ int main() {
             assert(pixel(gpu, 94, 54, 3) == 0 && pixel(skia, 94, 54, 3) == 0);
             assert(pixel(gpu, 50, 16, 0) > 70 && pixel(skia, 50, 16, 0) > 70);
             const SvgX2d thin = SvgX2d::fromSvg(R"svg(<svg xmlns="http://www.w3.org/2000/svg" width="128" height="96"><path fill="none" stroke="white" stroke-width="0.85" d="M10 20 H110"/></svg>)svg");
-            const auto thinGpu = render(thin.toSCanvas());
+            const auto thinGpu = render(thin.toVector());
             const auto thinSkia = render(thin);
             for (const auto y : {19U, 20U}) {
                 const int actual = pixel(thinGpu, 50, y, 3);
@@ -602,7 +615,7 @@ int main() {
                 assert(actual > 70 && std::abs(actual - reference) <= 32);
             }
             const SvgX2d writable = SvgX2d::fromSvg(R"svg(<svg xmlns="http://www.w3.org/2000/svg" width="128" height="96"><path fill="none" stroke="white" stroke-width="3" d="M10 20 H30 V80 H110"/></svg>)svg");
-            const SCanvas writableCanvas = writable.toSCanvas();
+            const Vector writableCanvas = writable.toVector();
             const SvgXWriteAnimationConfig wAnim{.strokeRatio = 1.0, .strokeEasing = SvgXWriteEasing::Linear};
             const auto emptyWrite = render(writableCanvas.write(0.0, wAnim));
             assert(pixel(emptyWrite, 20, 20, 3) == 0);
@@ -612,7 +625,7 @@ int main() {
             assert(pixel(halfWrite, 80, 80, 3) == 0);
             assert(pixel(render(writableCanvas.write(1.0, wAnim)), 80, 80, 3) > 200);
             assert(render(writableCanvas.write(0.0, wAnim)) == emptyWrite);
-            const SCanvas native = SCanvas::fromVectorPath({
+            const Vector native = Vector::fromVectorPath({
                 .segments = {{.verb = VectorPathVerb::MoveTo, .p0 = {-0.65, -0.6, 0}},
                              {.verb = VectorPathVerb::ConicTo, .p0 = {0.8, -0.6, 0.2}, .p1 = {0.65, 0.6, 0.2}, .weight = 0.7},
                              {.verb = VectorPathVerb::CubicTo, .p0 = {0.3, 0.7, 0.2}, .p1 = {-0.7, 0.7, 0}, .p2 = {-0.65, -0.6, 0}},
@@ -625,8 +638,8 @@ int main() {
             for (std::size_t i = 1; i < curve.size(); i += 4) greenStroke |= curve[i] > 245;
             assert(greenStroke);
 
-            SCanvasAsset mixedAsset{};
-            mixedAsset.draws = SCanvas::fromVectorPath({
+            VectorAsset mixedAsset{};
+            mixedAsset.draws = Vector::fromVectorPath({
                 .segments = {{.verb = VectorPathVerb::MoveTo, .p0 = {0, -0.6, 0.2}},
                              {.verb = VectorPathVerb::LineTo, .p0 = {0.8, -0.6, 0.4}},
                              {.verb = VectorPathVerb::QuadTo, .p0 = {0.4, 0.5, 0.3}, .p1 = {0, 0.2, 0.2}},
@@ -637,7 +650,7 @@ int main() {
                                        .style = {.primaryColor = {0, 1, 0, 1}, .strokeWidthPx = 6, .enableLighting = false}}};
             mixedAsset.meshes = {{.positions = {{-0.9, -0.8, 0.2}, {-0.25, -0.8, 0.2}, {-0.6, -0.15, 0.2}},
                                   .indices = {0, 1, 2}, .style = {.primaryColor = {0, 0, 1, 1}, .enableLighting = false}}};
-            const SCanvas mixed(std::move(mixedAsset));
+            const Vector mixed(std::move(mixedAsset));
             const auto combined = svgHub.readbackRgba(svgHub.cmdDraw({.width = 128, .height = 96,
                 .items = {{.geometry = mixed}}, .useExplicitViewProjection = true, .clearColor = {0, 0, 0, 0}}));
             assert(pixel(combined, 82, 30, 0) > 230);
@@ -713,6 +726,33 @@ int main() {
             });
             const auto vortexPx = svgHub.readbackRgba(unifiedVortex);
             assert(vortexPx.size() == 128U * 128U * 4U);
+
+            // Native Vortex HDR path: an unreachable threshold must suppress only its own effect.
+            const auto emitter = artStore.addOpenPbrMaterial({
+                .baseWeight = 0.0f, .specularWeight = 0.0f, .emissionLuminance = 3.0f,
+            });
+            DrawRequest photo{
+                .width = 128, .height = 128, .art = &artStore,
+                .items = {{.geometry = uBox.withMaterial(emitter)}},
+                .camera = {.eyePositionMeters = {2.4, 1.8, 3.0}, .targetPositionMeters = {0.0, 0.0, 0.0}},
+                .rayTraceSamplesPerPixelOverride = 4,
+                .rayTraceMaxTotalBouncesOverride = 2,
+                .rayTraceDenoiseEnabledOverride = false,
+            };
+            photo.sceneSettings.environment.environmentIntensityScale = 0.0f;
+            auto renderPhoto = [&](float bloom, float bloomThreshold, float glare, float glareThreshold) {
+                photo.sceneSettings.postProcess = PostProcessConfig{}
+                    .withBloom(bloom, bloomThreshold, 6.0f)
+                    .withGlare(glare, glareThreshold);
+                return svgHub.readbackRgba(svgHub.cmdDraw(photo));
+            };
+            const auto bloomOnly = renderPhoto(0.4f, 0.42f, 0.0f, 0.7f);
+            const auto glareOnly = renderPhoto(0.0f, 0.42f, 0.3f, 0.7f);
+            const auto both = renderPhoto(0.4f, 0.42f, 0.3f, 0.7f);
+            assert(both != bloomOnly && both != glareOnly);
+            assert(renderPhoto(0.4f, 0.42f, 0.3f, 100.0f) == bloomOnly);
+            assert(renderPhoto(0.4f, 100.0f, 0.3f, 0.7f) == glareOnly);
+            assert(renderPhoto(0.4f, 0.42f, 0.3f, 0.42f) != bloomOnly);
 
             // 3. CustomShaderArtNode (Slang runtime compilation + memory/disk SPIR-V cache)
             const auto customId = artStore.addCustomShaderArt(CustomShaderArtNode{
@@ -802,7 +842,7 @@ float4 shadeCustom(CustomFragIn input) {
 
         // Jolt SoftBody3D simulation (consistent with PhysicsWorld3D rigid body API)
         {
-            using namespace stucanvas::physics;
+            using namespace stucanvas::storm;
             PhysicsWorld3D pw(PhysicsWorld3DConfig{
                 .gravityMps2 = {0.0, -9.81, 0.0},
                 .fixedTimeStepSeconds = 1.0 / 60.0,

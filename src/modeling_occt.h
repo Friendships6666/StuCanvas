@@ -43,6 +43,8 @@ int sc_occt_loft_rectangles(double min_x0, double min_y0, double max_x0, double 
                             std::uint32_t* out_shape);
 int sc_occt_revolve_circle(double x, double y, double radius, double angle_radians,
                            std::uint32_t* out_shape);
+int sc_occt_revolve_polygon(const double* xy, std::uint64_t count,
+                               double radians, std::uint32_t* out);
 int sc_occt_revolve_rectangle(double min_x, double min_y, double max_x,
                               double max_y, double angle_radians,
                               std::uint32_t* out_shape);
@@ -125,6 +127,7 @@ int sc_occt_tessellate(std::uint32_t shape, double linear_tolerance,
 int sc_occt_shape_stats(std::uint32_t shape, std::uint32_t* out_solids,
                         std::uint32_t* out_shells, std::uint32_t* out_faces,
                         std::uint32_t* out_edges);
+int sc_occt_bounds(std::uint32_t shape, double* out_min_xyz, double* out_max_xyz);
 int sc_occt_measure_shape(std::uint32_t shape, double* out_volume, double* out_surface_area);
 int sc_occt_tangent_plane_at_point(std::uint32_t shape, double px, double py, double pz,
                                    double* out_px, double* out_py, double* out_pz,

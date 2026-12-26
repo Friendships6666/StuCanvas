@@ -10,6 +10,7 @@ module;
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
@@ -111,6 +112,7 @@ struct ArtStore::Impl {
     StuCanvas::utils::PinnedVector<VectorArtNode, 1> vectorArts;
     StuCanvas::utils::PinnedVector<CustomShaderArtNode, 1> customShaderArts;
     boost::unordered_flat_map<std::uint32_t, std::uint32_t> geometryBindings;
+    boost::unordered_flat_map<std::uint32_t, std::vector<std::uint32_t>> artToGeometries;
     boost::unordered_flat_map<std::uint64_t, std::vector<std::uint32_t>> textureBuckets;
 
     std::uint32_t insertOrReuseTexture(TextureAsset tex) {
@@ -598,11 +600,105 @@ void ArtStore::bindMaterialToGeometry(std::uint32_t geometryNodeId, std::uint32_
     if (impl_ == nullptr || geometryNodeId == 0) {
         return;
     }
+    if (const auto prevIt = impl_->geometryBindings.find(geometryNodeId); prevIt != impl_->geometryBindings.end()) {
+        const std::uint32_t oldArtId = prevIt->second;
+        if (oldArtId == materialId) {
+            return;
+        }
+        if (const auto revIt = impl_->artToGeometries.find(oldArtId); revIt != impl_->artToGeometries.end()) {
+            std::erase(revIt->second, geometryNodeId);
+            if (revIt->second.empty()) {
+                impl_->artToGeometries.erase(revIt);
+            }
+        }
+    }
     if (materialId == 0) {
         impl_->geometryBindings.erase(geometryNodeId);
     } else {
         impl_->geometryBindings[geometryNodeId] = materialId;
+        auto& vec = impl_->artToGeometries[materialId];
+        if (std::find(vec.begin(), vec.end(), geometryNodeId) == vec.end()) {
+            vec.push_back(geometryNodeId);
+        }
     }
+}
+
+void ArtStore::unbindGeometry(std::uint32_t geometryNodeId) {
+    bindMaterialToGeometry(geometryNodeId, 0U);
+}
+
+std::vector<std::uint32_t> ArtStore::boundGeometriesForArt(std::uint32_t artId) const {
+    if (impl_ == nullptr || artId == 0) {
+        return {};
+    }
+    if (const auto it = impl_->artToGeometries.find(artId); it != impl_->artToGeometries.end()) {
+        return it->second;
+    }
+    return {};
+}
+
+bool ArtStore::updateOpenPbrMaterial(std::uint32_t materialId, OpenPbrMaterialNode material) {
+    if (!impl_ || (materialId & kOpenPbrArtIdTag) == 0U) {
+        return false;
+    }
+    const std::uint32_t idx = materialId & ~kOpenPbrArtIdTag;
+    if (idx == 0U || idx > impl_->openPbrMaterials.size()) {
+        return false;
+    }
+    material.id = materialId;
+    impl_->openPbrMaterials[idx - 1U] = std::move(material);
+    return true;
+}
+
+bool ArtStore::updateAnimeMaterial(std::uint32_t materialId, AnimeMaterialNode material) {
+    if (!impl_ || (materialId & kAnimeArtIdTag) == 0U) {
+        return false;
+    }
+    const std::uint32_t idx = materialId & ~kAnimeArtIdTag;
+    if (idx == 0U || idx > impl_->animeMaterials.size()) {
+        return false;
+    }
+    material.id = materialId;
+    impl_->animeMaterials[idx - 1U] = std::move(material);
+    return true;
+}
+
+bool ArtStore::updateVolumeMaterial(std::uint32_t materialId, VolumeMaterialNode material) {
+    if (!impl_ || (materialId & kVolumeArtIdTag) == 0U) {
+        return false;
+    }
+    const std::uint32_t idx = materialId & ~kVolumeArtIdTag;
+    if (idx == 0U || idx > impl_->volumeMaterials.size()) {
+        return false;
+    }
+    validateVolumeMaterial(material);
+    material.id = materialId;
+    impl_->volumeMaterials[idx - 1U] = std::move(material);
+    return true;
+}
+
+bool ArtStore::updateVectorArt(std::uint32_t artId, VectorArtNode vectorArt) {
+    if (!impl_ || (artId & kVectorArtIdTag) == 0U) {
+        return false;
+    }
+    const std::uint32_t idx = artId & ~kVectorArtIdTag;
+    if (idx == 0U || idx > impl_->vectorArts.size()) {
+        return false;
+    }
+    impl_->vectorArts[idx - 1U] = std::move(vectorArt);
+    return true;
+}
+
+bool ArtStore::updateCustomShaderArt(std::uint32_t artId, CustomShaderArtNode customArt) {
+    if (!impl_ || (artId & kCustomShaderArtIdTag) == 0U) {
+        return false;
+    }
+    const std::uint32_t idx = artId & ~kCustomShaderArtIdTag;
+    if (idx == 0U || idx > impl_->customShaderArts.size()) {
+        return false;
+    }
+    impl_->customShaderArts[idx - 1U] = std::move(customArt);
+    return true;
 }
 
 std::uint32_t ArtStore::boundMaterialForGeometry(std::uint32_t geometryNodeId) const noexcept {
@@ -755,6 +851,142 @@ std::optional<ArtPayload> ArtStore::findArt(std::uint32_t id) const {
 
 std::size_t ArtStore::vectorArtCount() const noexcept {
     return impl_ ? impl_->vectorArts.size() : 0U;
+}
+
+VectorArtNode lerpVectorArt(const VectorArtNode& a, const VectorArtNode& b, float t) noexcept {
+    const float u = std::clamp(t, 0.0f, 1.0f);
+    const auto mixF = [u](float x, float y) noexcept { return x + (y - x) * u; };
+    const auto mixC = [u](const std::array<float, 4>& x, const std::array<float, 4>& y) noexcept {
+        return std::array<float, 4>{
+            x[0] + (y[0] - x[0]) * u,
+            x[1] + (y[1] - x[1]) * u,
+            x[2] + (y[2] - x[2]) * u,
+            x[3] + (y[3] - x[3]) * u,
+        };
+    };
+    VectorArtNode out = (u < 0.5f) ? a : b;
+    out.primaryColor = mixC(a.primaryColor, b.primaryColor);
+    out.secondaryColor = mixC(a.secondaryColor, b.secondaryColor);
+    out.accentColor = mixC(a.accentColor, b.accentColor);
+    out.strokeWidthPx = mixF(a.strokeWidthPx, b.strokeWidthPx);
+    out.aaFeatherPx = mixF(a.aaFeatherPx, b.aaFeatherPx);
+    out.glowIntensity = mixF(a.glowIntensity, b.glowIntensity);
+    out.ringThicknessRatio = mixF(a.ringThicknessRatio, b.ringThicknessRatio);
+    out.outlineWidthPx = mixF(a.outlineWidthPx, b.outlineWidthPx);
+    out.dashPeriodPx = mixF(a.dashPeriodPx, b.dashPeriodPx);
+    out.dashDuty = mixF(a.dashDuty, b.dashDuty);
+    out.dashPhase = mixF(a.dashPhase, b.dashPhase);
+    out.pulsePhase = mixF(a.pulsePhase, b.pulsePhase);
+    out.pulseWidth = mixF(a.pulseWidth, b.pulseWidth);
+    out.pulseIntensity = mixF(a.pulseIntensity, b.pulseIntensity);
+    out.ambientStrength = mixF(a.ambientStrength, b.ambientStrength);
+    out.diffuseStrength = mixF(a.diffuseStrength, b.diffuseStrength);
+    out.specularStrength = mixF(a.specularStrength, b.specularStrength);
+    out.shininess = mixF(a.shininess, b.shininess);
+    out.emissiveIntensity = mixF(a.emissiveIntensity, b.emissiveIntensity);
+    out.backlightWrap = mixF(a.backlightWrap, b.backlightWrap);
+    out.fresnelStrength = mixF(a.fresnelStrength, b.fresnelStrength);
+    out.fresnelPower = mixF(a.fresnelPower, b.fresnelPower);
+    out.gridScale = mixF(a.gridScale, b.gridScale);
+    out.contourSpacingMeters = mixF(a.contourSpacingMeters, b.contourSpacingMeters);
+    out.contourLineWidthPx = mixF(a.contourLineWidthPx, b.contourLineWidthPx);
+    return out;
+}
+
+VectorArtNode VectorArtNode::lerpTo(this VectorArtNode self, const VectorArtNode& target, float t) noexcept {
+    return lerpVectorArt(self, target, t);
+}
+
+OpenPbrMaterialNode lerpOpenPbrMaterial(const OpenPbrMaterialNode& a, const OpenPbrMaterialNode& b, float t) noexcept {
+    const float u = std::clamp(t, 0.0f, 1.0f);
+    const auto mixF = [u](float x, float y) noexcept { return x + (y - x) * u; };
+    const auto mix3 = [u](const std::array<float, 3>& x, const std::array<float, 3>& y) noexcept {
+        return std::array<float, 3>{x[0] + (y[0] - x[0]) * u, x[1] + (y[1] - x[1]) * u, x[2] + (y[2] - x[2]) * u};
+    };
+    const auto mix4 = [u](const std::array<float, 4>& x, const std::array<float, 4>& y) noexcept {
+        return std::array<float, 4>{x[0] + (y[0] - x[0]) * u, x[1] + (y[1] - x[1]) * u, x[2] + (y[2] - x[2]) * u, x[3] + (y[3] - x[3]) * u};
+    };
+    OpenPbrMaterialNode out = (u < 0.5f) ? a : b;
+    out.baseColor = mix4(a.baseColor, b.baseColor);
+    out.metallic = mixF(a.metallic, b.metallic);
+    out.roughness = mixF(a.roughness, b.roughness);
+    out.ior = mixF(a.ior, b.ior);
+    out.coatWeight = mixF(a.coatWeight, b.coatWeight);
+    out.coatRoughness = mixF(a.coatRoughness, b.coatRoughness);
+    out.transmissionWeight = mixF(a.transmissionWeight, b.transmissionWeight);
+    out.subsurfaceWeight = mixF(a.subsurfaceWeight, b.subsurfaceWeight);
+    out.emissionColor = mix3(a.emissionColor, b.emissionColor);
+    out.emissionLuminance = mixF(a.emissionLuminance, b.emissionLuminance);
+    out.opacity = mixF(a.opacity, b.opacity);
+    out.specularWeight = mixF(a.specularWeight, b.specularWeight);
+    out.specularColor = mix3(a.specularColor, b.specularColor);
+    out.coatColor = mix3(a.coatColor, b.coatColor);
+    out.fuzzWeight = mixF(a.fuzzWeight, b.fuzzWeight);
+    out.fuzzColor = mix3(a.fuzzColor, b.fuzzColor);
+    out.subsurfaceColor = mix3(a.subsurfaceColor, b.subsurfaceColor);
+    return out;
+}
+
+OpenPbrMaterialNode OpenPbrMaterialNode::lerpTo(this OpenPbrMaterialNode self, const OpenPbrMaterialNode& target, float t) noexcept {
+    return lerpOpenPbrMaterial(self, target, t);
+}
+
+AnimeMaterialNode lerpAnimeMaterial(const AnimeMaterialNode& a, const AnimeMaterialNode& b, float t) noexcept {
+    const float u = std::clamp(t, 0.0f, 1.0f);
+    const auto mixF = [u](float x, float y) noexcept { return x + (y - x) * u; };
+    const auto mix3 = [u](const std::array<float, 3>& x, const std::array<float, 3>& y) noexcept {
+        return std::array<float, 3>{x[0] + (y[0] - x[0]) * u, x[1] + (y[1] - x[1]) * u, x[2] + (y[2] - x[2]) * u};
+    };
+    AnimeMaterialNode out = (u < 0.5f) ? a : b;
+    out.baseColor = mix3(a.baseColor, b.baseColor);
+    out.shadowColor = mix3(a.shadowColor, b.shadowColor);
+    out.deepShadowColor = mix3(a.deepShadowColor, b.deepShadowColor);
+    out.threshold = mixF(a.threshold, b.threshold);
+    out.opacity = mixF(a.opacity, b.opacity);
+    out.sssColor = mix3(a.sssColor, b.sssColor);
+    out.sssIntensity = mixF(a.sssIntensity, b.sssIntensity);
+    out.metalness = mixF(a.metalness, b.metalness);
+    out.roughness = mixF(a.roughness, b.roughness);
+    out.specularColor = mix3(a.specularColor, b.specularColor);
+    out.specularIntensity = mixF(a.specularIntensity, b.specularIntensity);
+    out.rimColor = mix3(a.rimColor, b.rimColor);
+    out.rimIntensity = mixF(a.rimIntensity, b.rimIntensity);
+    out.outlineColor = mix3(a.outlineColor, b.outlineColor);
+    out.outlineWidth = mixF(a.outlineWidth, b.outlineWidth);
+    out.emissionColor = mix3(a.emissionColor, b.emissionColor);
+    out.emissionIntensity = mixF(a.emissionIntensity, b.emissionIntensity);
+    return out;
+}
+
+AnimeMaterialNode AnimeMaterialNode::lerpTo(this AnimeMaterialNode self, const AnimeMaterialNode& target, float t) noexcept {
+    return lerpAnimeMaterial(self, target, t);
+}
+
+VolumeMaterialNode lerpVolumeMaterial(const VolumeMaterialNode& a, const VolumeMaterialNode& b, float t) noexcept {
+    const float u = std::clamp(t, 0.0f, 1.0f);
+    const auto mixF = [u](float x, float y) noexcept { return x + (y - x) * u; };
+    const auto mix3 = [u](const std::array<float, 3>& x, const std::array<float, 3>& y) noexcept {
+        return std::array<float, 3>{x[0] + (y[0] - x[0]) * u, x[1] + (y[1] - x[1]) * u, x[2] + (y[2] - x[2]) * u};
+    };
+    const auto mix4 = [u](const std::array<float, 4>& x, const std::array<float, 4>& y) noexcept {
+        return std::array<float, 4>{x[0] + (y[0] - x[0]) * u, x[1] + (y[1] - x[1]) * u, x[2] + (y[2] - x[2]) * u, x[3] + (y[3] - x[3]) * u};
+    };
+    VolumeMaterialNode out = (u < 0.5f) ? a : b;
+    out.scatteringColorLinearRgb = mix4(a.scatteringColorLinearRgb, b.scatteringColorLinearRgb);
+    out.absorptionColorLinearRgb = mix3(a.absorptionColorLinearRgb, b.absorptionColorLinearRgb);
+    out.densityPerMeter = mixF(a.densityPerMeter, b.densityPerMeter);
+    out.henyeyGreensteinG = mixF(a.henyeyGreensteinG, b.henyeyGreensteinG);
+    out.emissionIntensityScale = mixF(a.emissionIntensityScale, b.emissionIntensityScale);
+    out.emissionColorLinearRgb = mix3(a.emissionColorLinearRgb, b.emissionColorLinearRgb);
+    out.blackbodyEmissionScale = mixF(a.blackbodyEmissionScale, b.blackbodyEmissionScale);
+    out.temperatureScaleKelvin = mixF(a.temperatureScaleKelvin, b.temperatureScaleKelvin);
+    out.temperatureOffsetKelvin = mixF(a.temperatureOffsetKelvin, b.temperatureOffsetKelvin);
+    out.noiseStrength01 = mixF(a.noiseStrength01, b.noiseStrength01);
+    return out;
+}
+
+VolumeMaterialNode VolumeMaterialNode::lerpTo(this VolumeMaterialNode self, const VolumeMaterialNode& target, float t) noexcept {
+    return lerpVolumeMaterial(self, target, t);
 }
 
 OpenPbrMaterialNode makeOpenPbrMaterial(OpenPbrPrincipledDesc d) {
@@ -930,6 +1162,302 @@ VolumeMaterialNode makeFireVolume(FireVolumeDesc desc) {
     v.multiScatterBoostFactor = std::clamp(desc.multiScatterBoostFactor, 0.0f, 1.0f);
     v.rayleighPhaseMixWeight = std::clamp(desc.rayleighPhaseMixWeight, 0.0f, 1.0f);
     return v;
+}
+
+// ============================================================================
+// TextureCanvas Implementation
+// ============================================================================
+
+// Two-level tile table: a left-value FBIP edit shares the canvas, then copies
+// only the table rows and 64x64 tiles it actually touches.
+struct TextureCanvas::Storage {
+    static constexpr std::size_t side = 64;
+    using Tile = std::array<std::uint8_t, side * side * 4>;
+    using Row = std::vector<std::shared_ptr<Tile>>;
+    std::vector<std::shared_ptr<Row>> rows;
+    mutable std::mutex cacheMutex;
+    mutable std::vector<std::uint8_t> bytes;
+
+    Storage(std::uint32_t w, std::uint32_t h, const std::array<float, 4>& color) {
+        auto tile = std::make_shared<Tile>();
+        const std::array<std::uint8_t, 4> pixel{
+            floatToByte(color[0]), floatToByte(color[1]), floatToByte(color[2]), floatToByte(color[3])};
+        for (std::size_t i = 0; i < tile->size(); i += 4)
+            std::memcpy(tile->data() + i, pixel.data(), 4);
+        auto row = std::make_shared<Row>((w + side - 1) / side, tile);
+        rows.assign((h + side - 1) / side, row);
+    }
+
+    // Never copy the flattened readback cache into a new branch.
+    Storage(const Storage& other) : rows(other.rows) {}
+
+    static std::size_t offset(std::uint32_t x, std::uint32_t y) noexcept {
+        return ((y % side) * side + x % side) * 4;
+    }
+
+    const std::uint8_t* read(std::uint32_t x, std::uint32_t y) const noexcept {
+        return (*rows[y / side])[x / side]->data() + offset(x, y);
+    }
+
+    std::uint8_t* write(std::uint32_t x, std::uint32_t y) {
+        bytes.clear();
+        auto& row = rows[y / side];
+        if (row.use_count() != 1) row = std::make_shared<Row>(*row);
+        auto& tile = (*row)[x / side];
+        if (tile.use_count() != 1) tile = std::make_shared<Tile>(*tile);
+        return tile->data() + offset(x, y);
+    }
+
+    void flatten(std::vector<std::uint8_t>& dst, std::uint32_t w, std::uint32_t h) const {
+        dst.resize(static_cast<std::size_t>(w) * h * 4);
+        auto* out = dst.data();
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::size_t x = 0; x < w; x += side) {
+                const auto n = std::min(side, w - x) * 4;
+                std::memcpy(out, read(static_cast<std::uint32_t>(x), y), n);
+                out += n;
+            }
+        }
+    }
+};
+
+TextureCanvas::TextureCanvas(std::uint32_t widthPx, std::uint32_t heightPx, std::array<float, 4> clearRgba)
+    : width_(std::max(1U, widthPx)),
+      height_(std::max(1U, heightPx)),
+      storage_(std::make_shared<Storage>(width_, height_, clearRgba)) {}
+
+const std::vector<std::uint8_t>& TextureCanvas::rgbaBytes() const noexcept {
+    static const std::vector<std::uint8_t> empty;
+    if (!storage_) return empty;
+    std::lock_guard lock(storage_->cacheMutex);
+    if (storage_->bytes.empty()) storage_->flatten(storage_->bytes, width_, height_);
+    return storage_->bytes;
+}
+
+std::uint8_t* TextureCanvas::writePixel(std::uint32_t x, std::uint32_t y) {
+    if (storage_.use_count() != 1) storage_ = std::make_shared<Storage>(*storage_);
+    return storage_->write(x, y);
+}
+
+void TextureCanvas::blendPixel(int x, int y, const std::array<float, 4>& rgba) {
+    if (!storage_ || x < 0 || y < 0 || static_cast<std::uint32_t>(x) >= width_ || static_cast<std::uint32_t>(y) >= height_) {
+        return;
+    }
+    auto* pixel = writePixel(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y));
+    const float sa = std::clamp(rgba[3], 0.0f, 1.0f);
+    const float invA = 1.0f - sa;
+    const float dr = static_cast<float>(pixel[0U]) / 255.0f;
+    const float dg = static_cast<float>(pixel[1U]) / 255.0f;
+    const float db = static_cast<float>(pixel[2U]) / 255.0f;
+    const float da = static_cast<float>(pixel[3U]) / 255.0f;
+    pixel[0U] = floatToByte(rgba[0] * sa + dr * invA);
+    pixel[1U] = floatToByte(rgba[1] * sa + dg * invA);
+    pixel[2U] = floatToByte(rgba[2] * sa + db * invA);
+    pixel[3U] = floatToByte(sa + da * invA);
+}
+
+TextureCanvas TextureCanvas::fill(this TextureCanvas self, std::array<float, 4> rgba) {
+    if (self.storage_) self.storage_ = std::make_shared<Storage>(self.width_, self.height_, rgba);
+    return self;
+}
+
+TextureCanvas TextureCanvas::fillRect(this TextureCanvas self, float xPx, float yPx, float widthPx, float heightPx, std::array<float, 4> rgba) {
+    const int x0 = std::max(0, static_cast<int>(std::floor(xPx)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(yPx)));
+    const int x1 = std::min(static_cast<int>(self.width_), static_cast<int>(std::ceil(xPx + widthPx)));
+    const int y1 = std::min(static_cast<int>(self.height_), static_cast<int>(std::ceil(yPx + heightPx)));
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            self.blendPixel(x, y, rgba);
+        }
+    }
+    return self;
+}
+
+TextureCanvas TextureCanvas::strokeRect(this TextureCanvas self, float xPx, float yPx, float widthPx, float heightPx, float thicknessPx, std::array<float, 4> rgba) {
+    const float t = std::max(1.0f, thicknessPx);
+    self = std::move(self).fillRect(xPx, yPx, widthPx, t, rgba);
+    self = std::move(self).fillRect(xPx, yPx + heightPx - t, widthPx, t, rgba);
+    self = std::move(self).fillRect(xPx, yPx + t, t, std::max(0.0f, heightPx - 2.0f * t), rgba);
+    self = std::move(self).fillRect(xPx + widthPx - t, yPx + t, t, std::max(0.0f, heightPx - 2.0f * t), rgba);
+    return self;
+}
+
+TextureCanvas TextureCanvas::fillCircle(this TextureCanvas self, float cxPx, float cyPx, float radiusPx, std::array<float, 4> rgba) {
+    const float r = std::max(0.5f, radiusPx);
+    const int x0 = std::max(0, static_cast<int>(std::floor(cxPx - r - 1.0f)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(cyPx - r - 1.0f)));
+    const int x1 = std::min(static_cast<int>(self.width_), static_cast<int>(std::ceil(cxPx + r + 1.0f)));
+    const int y1 = std::min(static_cast<int>(self.height_), static_cast<int>(std::ceil(cyPx + r + 1.0f)));
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const float dx = (static_cast<float>(x) + 0.5f) - cxPx;
+            const float dy = (static_cast<float>(y) + 0.5f) - cyPx;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            const float cov = std::clamp(r + 0.5f - dist, 0.0f, 1.0f);
+            if (cov > 0.0f) {
+                self.blendPixel(x, y, {rgba[0], rgba[1], rgba[2], rgba[3] * cov});
+            }
+        }
+    }
+    return self;
+}
+
+TextureCanvas TextureCanvas::drawLine(this TextureCanvas self, float x0Px, float y0Px, float x1Px, float y1Px, float thicknessPx, std::array<float, 4> rgba) {
+    const float halfW = std::max(0.5f, thicknessPx * 0.5f);
+    const int minX = std::max(0, static_cast<int>(std::floor(std::min(x0Px, x1Px) - halfW - 1.0f)));
+    const int minY = std::max(0, static_cast<int>(std::floor(std::min(y0Px, y1Px) - halfW - 1.0f)));
+    const int maxX = std::min(static_cast<int>(self.width_), static_cast<int>(std::ceil(std::max(x0Px, x1Px) + halfW + 1.0f)));
+    const int maxY = std::min(static_cast<int>(self.height_), static_cast<int>(std::ceil(std::max(y0Px, y1Px) + halfW + 1.0f)));
+    const float abx = x1Px - x0Px;
+    const float aby = y1Px - y0Px;
+    const float abLen2 = std::max(1e-6f, abx * abx + aby * aby);
+    for (int y = minY; y < maxY; ++y) {
+        for (int x = minX; x < maxX; ++x) {
+            const float px = static_cast<float>(x) + 0.5f;
+            const float py = static_cast<float>(y) + 0.5f;
+            const float t = std::clamp(((px - x0Px) * abx + (py - y0Px) * aby) / abLen2, 0.0f, 1.0f);
+            const float dx = px - (x0Px + abx * t);
+            const float dy = py - (y0Px + aby * t);
+            const float d = std::sqrt(dx * dx + dy * dy);
+            const float cov = std::clamp(halfW + 0.5f - d, 0.0f, 1.0f);
+            if (cov > 0.0f) {
+                self.blendPixel(x, y, {rgba[0], rgba[1], rgba[2], rgba[3] * cov});
+            }
+        }
+    }
+    return self;
+}
+
+TextureCanvas TextureCanvas::fillGradientY(this TextureCanvas self, std::array<float, 4> topRgba, std::array<float, 4> bottomRgba) {
+    for (std::uint32_t y = 0; y < self.height_; ++y) {
+        const float t = (self.height_ > 1U) ? static_cast<float>(y) / static_cast<float>(self.height_ - 1U) : 0.0f;
+        const std::array<float, 4> col{
+            topRgba[0] + (bottomRgba[0] - topRgba[0]) * t,
+            topRgba[1] + (bottomRgba[1] - topRgba[1]) * t,
+            topRgba[2] + (bottomRgba[2] - topRgba[2]) * t,
+            topRgba[3] + (bottomRgba[3] - topRgba[3]) * t,
+        };
+        for (std::uint32_t x = 0; x < self.width_; ++x) {
+            self.blendPixel(static_cast<int>(x), static_cast<int>(y), col);
+        }
+    }
+    return self;
+}
+
+TextureCanvas TextureCanvas::fillNoise(this TextureCanvas self,
+                                       float scale,
+                                       std::uint32_t octaves,
+                                       std::uint32_t seed,
+                                       std::array<float, 4> lowRgba,
+                                       std::array<float, 4> highRgba) {
+    auto hash2 = [seed](int ix, int iy) noexcept -> float {
+        std::uint32_t h = static_cast<std::uint32_t>(ix) * 374761393U
+                        + static_cast<std::uint32_t>(iy) * 668265263U
+                        + seed * 1442695041U;
+        h = (h ^ (h >> 13U)) * 1274126177U;
+        h ^= (h >> 16U);
+        return static_cast<float>(h & 0x00FFFFFFU) / static_cast<float>(0x01000000U);
+    };
+    auto noise2 = [&](float x, float y) noexcept -> float {
+        const int ix = static_cast<int>(std::floor(x));
+        const int iy = static_cast<int>(std::floor(y));
+        const float fx = x - static_cast<float>(ix);
+        const float fy = y - static_cast<float>(iy);
+        const float ux = fx * fx * (3.0f - 2.0f * fx);
+        const float uy = fy * fy * (3.0f - 2.0f * fy);
+        const float a = hash2(ix, iy);
+        const float b = hash2(ix + 1, iy);
+        const float c = hash2(ix, iy + 1);
+        const float d = hash2(ix + 1, iy + 1);
+        const float ab = a + (b - a) * ux;
+        const float cd = c + (d - c) * ux;
+        return ab + (cd - ab) * uy;
+    };
+    const std::uint32_t oct = std::clamp(octaves, 1U, 8U);
+    const float sc = std::max(1e-4f, scale);
+    for (std::uint32_t y = 0; y < self.height_; ++y) {
+        const float fy = static_cast<float>(y) / static_cast<float>(self.height_);
+        for (std::uint32_t x = 0; x < self.width_; ++x) {
+            const float fx = static_cast<float>(x) / static_cast<float>(self.width_);
+            float sum = 0.0f, amp = 0.5f, norm = 0.0f, freq = sc;
+            for (std::uint32_t o = 0; o < oct; ++o) {
+                sum += amp * noise2(fx * freq, fy * freq);
+                norm += amp;
+                freq *= 2.0f;
+                amp *= 0.5f;
+            }
+            const float t = (norm > 1e-6f) ? (sum / norm) : 0.0f;
+            self.blendPixel(static_cast<int>(x), static_cast<int>(y), {
+                lowRgba[0] + (highRgba[0] - lowRgba[0]) * t,
+                lowRgba[1] + (highRgba[1] - lowRgba[1]) * t,
+                lowRgba[2] + (highRgba[2] - lowRgba[2]) * t,
+                lowRgba[3] + (highRgba[3] - lowRgba[3]) * t,
+            });
+        }
+    }
+    return self;
+}
+
+TextureCanvas TextureCanvas::setPixel(this TextureCanvas self, std::uint32_t x, std::uint32_t y, std::array<float, 4> rgba) {
+    if (self.storage_ && x < self.width_ && y < self.height_) {
+        auto* pixel = self.writePixel(x, y);
+        pixel[0U] = floatToByte(rgba[0]);
+        pixel[1U] = floatToByte(rgba[1]);
+        pixel[2U] = floatToByte(rgba[2]);
+        pixel[3U] = floatToByte(rgba[3]);
+    }
+    return self;
+}
+
+std::array<float, 4> TextureCanvas::sampleBilinear(float u, float v) const noexcept {
+    if (width_ == 0U || height_ == 0U || !storage_) {
+        return {0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    const float uu = u - std::floor(u);
+    const float vv = v - std::floor(v);
+    const float fx = uu * static_cast<float>(width_ - 1U);
+    const float fy = vv * static_cast<float>(height_ - 1U);
+    const std::uint32_t x0 = static_cast<std::uint32_t>(fx);
+    const std::uint32_t y0 = static_cast<std::uint32_t>(fy);
+    const std::uint32_t x1 = std::min(width_ - 1U, x0 + 1U);
+    const std::uint32_t y1 = std::min(height_ - 1U, y0 + 1U);
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+    auto at = [&](std::uint32_t x, std::uint32_t y) -> std::array<float, 4> {
+        const auto* pixel = storage_->read(x, y);
+        return {
+            static_cast<float>(pixel[0U]) / 255.0f,
+            static_cast<float>(pixel[1U]) / 255.0f,
+            static_cast<float>(pixel[2U]) / 255.0f,
+            static_cast<float>(pixel[3U]) / 255.0f,
+        };
+    };
+    const auto c00 = at(x0, y0), c10 = at(x1, y0), c01 = at(x0, y1), c11 = at(x1, y1);
+    std::array<float, 4> out{};
+    for (std::size_t c = 0; c < 4U; ++c) {
+        const float top = c00[c] + (c10[c] - c00[c]) * tx;
+        const float bot = c01[c] + (c11[c] - c01[c]) * tx;
+        out[c] = top + (bot - top) * ty;
+    }
+    return out;
+}
+
+TextureRgba8Desc TextureCanvas::toRgba8Desc(bool srgb, TextureWrap wrap) const {
+    std::vector<std::uint8_t> rgba;
+    if (storage_) storage_->flatten(rgba, width_, height_);
+    return TextureRgba8Desc{
+        .width = width_,
+        .height = height_,
+        .rgba = std::move(rgba),
+        .srgb = srgb,
+        .wrapU = wrap,
+        .wrapV = wrap,
+    };
+}
+
+std::uint32_t ArtStore::addTextureCanvas(const TextureCanvas& canvas, bool srgb, TextureWrap wrap) {
+    return addTextureRgba8(canvas.toRgba8Desc(srgb, wrap));
 }
 
 } // namespace stucanvas::art

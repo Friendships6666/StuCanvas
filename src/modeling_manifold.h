@@ -39,6 +39,8 @@ int sc_manifold_extrude_square(double size_x, double size_y, double height,
 int sc_manifold_revolve_circle(double center_x, double center_y, double radius,
                                std::int32_t circular_segments,
                                double revolve_degrees, ScMeshBuffer* out_mesh);
+int sc_manifold_revolve_polygon(const double* xy, std::uint64_t count,
+                               std::int32_t segments, double degrees, ScMeshBuffer* out);
 int sc_manifold_revolve_rectangle(double min_x, double min_y, double max_x, double max_y,
                                   std::int32_t circular_segments,
                                   double revolve_degrees, ScMeshBuffer* out_mesh);

@@ -1,4 +1,4 @@
-// SCanvas SDF Points (BDA + ShaderObject + Dynamic Rendering)
+// Vector SDF Points (BDA + ShaderObject + Dynamic Rendering)
 struct PointData {
     float3 worldPos;
     float  _pad0;

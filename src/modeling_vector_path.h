@@ -3,13 +3,13 @@
 // Include after the module declaration in geometry implementation units only.
 namespace stucanvas::modeling::detail {
 
-[[nodiscard]] SCanvasAsset buildVectorPaths(const VectorPath3dDesc& desc);
+[[nodiscard]] VectorAsset buildVectorPaths(const VectorPath3dDesc& desc);
 // Solid fills and strokes only. Group opacity is applied to individual draws;
 // isolated group compositing and Skia-specific render effects are not reproduced.
-[[nodiscard]] SCanvasAsset buildVectorPathsFromSvgX(
-    const svgx::SvgXDocument& doc, const SvgXToSCanvasDesc& desc);
+[[nodiscard]] VectorAsset buildVectorPathsFromSvgX(
+    const svgx::SvgXDocument& doc, const SvgXToVectorDesc& desc);
 
-[[nodiscard]] SCanvasAsset applySCanvasWriteAnimation(
-    const SCanvasAsset& source, double progress, const SvgXWriteAnimationConfig& config);
+[[nodiscard]] VectorAsset applyVectorWriteAnimation(
+    const VectorAsset& source, double progress, const SvgXWriteAnimationConfig& config);
 
 } // namespace stucanvas::modeling::detail

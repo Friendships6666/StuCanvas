@@ -1,0 +1,6 @@
+{
+    global:
+        sc_*;
+    local:
+        *;
+};

@@ -241,6 +241,20 @@ extern "C" int sc_manifold_revolve_circle(double centerX, double centerY, double
     } catch (...) { clear(out); return 2; }
 }
 
+extern "C" int sc_manifold_revolve_polygon(const double* xy, std::uint64_t count,
+                               std::int32_t segments, double degrees, ScMeshBuffer* out) {
+    if (!out || !xy || count < 3 || segments < 3 || !(degrees > 0 && degrees <= 360)) return 1;
+    *out = ScMeshBuffer{};
+    try {
+        manifold::SimplePolygon polygon;
+        polygon.reserve(count);
+        for (std::uint64_t i = 0; i < count; ++i)
+            polygon.emplace_back(xy[2 * i], xy[2 * i + 1]);
+        const CrossSection section({polygon});
+        return exportManifold(Manifold::Revolve(section.ToPolygons(), segments, degrees), out);
+    } catch (...) { clear(out); return 2; }
+}
+
 extern "C" int sc_manifold_revolve_rectangle(double minX, double minY, double maxX, double maxY,
                                                std::int32_t segments, double degrees,
                                                ScMeshBuffer* out) {

@@ -584,6 +584,93 @@ struct AntiAliasingSettings3D {
     bool roughnessAntialiasingEnabled{true};
 };
 
+enum class ToneMapOperator : std::uint8_t {
+    AgX = 0,
+    ACES = 1,
+    Reinhard = 2,
+    Filmic = 3,
+    LinearClamp = 4
+};
+
+struct PostProcessConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<PostProcessConfig> designatedInitOnly{};
+    bool enabled{false};
+    float exposureEv{0.0f};
+    ToneMapOperator tonemap{ToneMapOperator::AgX};
+    float bloomIntensity{0.0f};
+    float bloomThreshold{1.0f};
+    float bloomRadiusPx{16.0f};
+    float glareIntensity{0.0f};
+    float glareThreshold{2.0f};
+    float vignetteStrength{0.0f};
+    float chromaticAberration{0.0f};
+    float filmGrainStrength{0.0f};
+    std::uint32_t filmGrainSeed{42U};
+    float contrast{1.0f};
+    float saturation{1.0f};
+    float temperature{0.0f};
+    float tint{0.0f};
+
+    [[nodiscard]] PostProcessConfig withExposure(this PostProcessConfig self, float ev) noexcept {
+        self.enabled = true;
+        self.exposureEv = ev;
+        return self;
+    }
+    [[nodiscard]] PostProcessConfig withTonemap(this PostProcessConfig self, ToneMapOperator op) noexcept {
+        self.enabled = true;
+        self.tonemap = op;
+        return self;
+    }
+    [[nodiscard]] PostProcessConfig withBloom(this PostProcessConfig self,
+                                              float intensity,
+                                              float threshold = 1.0f,
+                                              float radiusPx = 16.0f) noexcept {
+        self.enabled = true;
+        self.bloomIntensity = intensity;
+        self.bloomThreshold = threshold;
+        self.bloomRadiusPx = radiusPx;
+        return self;
+    }
+    [[nodiscard]] PostProcessConfig withGlare(this PostProcessConfig self,
+                                              float intensity,
+                                              float threshold = 2.0f) noexcept {
+        self.enabled = true;
+        self.glareIntensity = intensity;
+        self.glareThreshold = threshold;
+        return self;
+    }
+    [[nodiscard]] PostProcessConfig withVignette(this PostProcessConfig self, float strength) noexcept {
+        self.enabled = true;
+        self.vignetteStrength = strength;
+        return self;
+    }
+    [[nodiscard]] PostProcessConfig withChromaticAberration(this PostProcessConfig self, float strength) noexcept {
+        self.enabled = true;
+        self.chromaticAberration = strength;
+        return self;
+    }
+    [[nodiscard]] PostProcessConfig withFilmGrain(this PostProcessConfig self,
+                                                  float strength,
+                                                  std::uint32_t seed = 42U) noexcept {
+        self.enabled = true;
+        self.filmGrainStrength = strength;
+        self.filmGrainSeed = seed;
+        return self;
+    }
+    [[nodiscard]] PostProcessConfig withColorGrade(this PostProcessConfig self,
+                                                   float contrastVal,
+                                                   float saturationVal = 1.0f,
+                                                   float temperatureVal = 0.0f,
+                                                   float tintVal = 0.0f) noexcept {
+        self.enabled = true;
+        self.contrast = contrastVal;
+        self.saturation = saturationVal;
+        self.temperature = temperatureVal;
+        self.tint = tintVal;
+        return self;
+    }
+};
+
 struct SceneSettings3D {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SceneSettings3D> designatedInitOnly{};
     SceneEnvironment3D environment{};
@@ -593,6 +680,7 @@ struct SceneSettings3D {
     SceneDlss3D dlss{};
     SceneAiGen3D aiGen{};
     AntiAliasingSettings3D antiAliasing{};
+    PostProcessConfig postProcess{};
 };
 
 // Lighting rig presets operating on global Graphics scene settings.
@@ -644,7 +732,7 @@ using DrawGeometryVariant = std::variant<
     stucanvas::modeling::Brep3d,
     stucanvas::modeling::Volume3d,
     stucanvas::modeling::SvgX2d,
-    stucanvas::modeling::SCanvas,
+    stucanvas::modeling::Vector,
     stucanvas::modeling::PointCloud3d,
     stucanvas::modeling::Polyline3d>;
 
@@ -673,7 +761,8 @@ struct GeometryRenderItem {
 };
 
 enum class Scene3DBackend : std::uint8_t {
-    Vortex = 1
+    Vortex = 1,
+    Vector = 2
 };
 
 struct ArtScene3DConfig {
@@ -860,8 +949,8 @@ struct WindowEvent {
     std::uint32_t height{0};
 };
 
-struct VectorScene3DItem {
-    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorScene3DItem> designatedInitOnly{};
+struct VectorSceneItem {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorSceneItem> designatedInitOnly{};
     DrawGeometryVariant geometry{};
     Mat4dColMajor modelMatrixColMajor{Mat4dColMajor::identity()};
     std::uint32_t overrideVectorArtId{0};
@@ -882,8 +971,8 @@ struct VectorLight {
     float range{12.0f};
 };
 
-struct VectorScene3DConfig {
-    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorScene3DConfig> designatedInitOnly{};
+struct VectorSceneConfig {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorSceneConfig> designatedInitOnly{};
     Mat4dColMajor viewProjectionMatrixColMajor{Mat4dColMajor::identity()};
     Vec3d cameraPosition{0.0, 2.0, 5.0};
     Vec3d lightDirection{-0.45, -0.80, -0.45};
@@ -891,7 +980,8 @@ struct VectorScene3DConfig {
     float ambientIntensityScale{1.0f};
     std::vector<VectorLight> lights{};
     std::array<float, 4> clearColor{0.03f, 0.05f, 0.10f, 1.0f};
-    std::vector<VectorScene3DItem> items{};
+    std::uint8_t msaaSamples{1};
+    std::vector<VectorSceneItem> items{};
 };
 
 enum class CompositeOpKind : std::uint8_t {
@@ -948,6 +1038,8 @@ struct DrawRequest {
     std::uint32_t height{720};
     const stucanvas::art::ArtStore* art{nullptr};
     std::vector<DrawItem> items{};
+    // Resource-Art-Binding render objects produced by FBIP animation/deform APIs.
+    std::vector<stucanvas::modeling::RenderObject> objects{};
 
     Camera3DConfig camera{};
     Mat4dColMajor viewProjectionMatrixColMajor{Mat4dColMajor::identity()};
@@ -967,7 +1059,7 @@ struct DrawRequest {
     // Global per-draw scene settings: environment, lights, integrator, denoiser, DLSS, AI gen.
     SceneSettings3D sceneSettings{};
 
-    // Optional ImGui UI overlay rendered inside cmdDraw (blended on top if items is non-empty).
+    // Optional ImGui UI overlay rendered inside cmdDraw (blended on top if items/objects is non-empty).
     PresentWindowHandle imguiWindow{};
     std::function<void()> imguiCallback{};
 };
@@ -989,6 +1081,7 @@ public:
                                                 std::uint32_t height = 0,
                                                 std::uint8_t msaaSamples = 1,
                                                 const BlendCustomShader* customShader = nullptr);
+    [[nodiscard]] GpuImageHandle cmdPostProcess(GpuImageHandle input, const PostProcessConfig& config);
     void cmdPresentImage(PresentWindowHandle window, GpuImageHandle image);
     void cmdEncodeVideoFrame(const VideoEncoder& encoder, GpuImageHandle frameImage, std::int64_t pts);
 
@@ -1082,11 +1175,11 @@ private:
         std::uint32_t height,
         const stucanvas::art::ArtStore* art,
         const ArtScene3DConfig& config);
-    [[nodiscard]] GpuImageHandle drawVector3D(
+    [[nodiscard]] GpuImageHandle drawVector(
         std::uint32_t width,
         std::uint32_t height,
         const stucanvas::art::ArtStore* art,
-        const VectorScene3DConfig& config);
+        const VectorSceneConfig& config);
 
     std::shared_ptr<Impl> impl_{};
 };

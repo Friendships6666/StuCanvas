@@ -36,7 +36,8 @@ endif()
 
 set(_sc_module_names
     stucanvas stucanvas.algebra stucanvas.timeline stucanvas.modeling
-    stucanvas.art stucanvas.svgx stucanvas.graphics stucanvas.sound stucanvas.physics)
+    stucanvas.art stucanvas.svgx stucanvas.shadow stucanvas.graphics
+    stucanvas.sound stucanvas.storm stucanvas.storm.bridge)
 set(_sc_interfaces)
 foreach(_sc_name IN LISTS _sc_module_names)
     list(APPEND _sc_interfaces "${_sc_modules}/${_sc_name}.cppm")
@@ -91,7 +92,7 @@ if(NOT TARGET OpenVDB::openvdb)
 endif()
 
 set(_sc_system_libs)
-foreach(_sc_name IN ITEMS vulkan fontconfig freetype expat z png16 icuuc icui18n harfbuzz jpeg
+foreach(_sc_name IN ITEMS vulkan fontconfig freetype expat z zstd png16 icuuc icui18n harfbuzz jpeg
     webp webpdemux webpmux avformat avcodec swresample avutil ssl crypto)
     unset(_sc_system_lib)
     find_library(_sc_system_lib NAMES "${_sc_name}" NO_CACHE)
@@ -111,7 +112,7 @@ target_include_directories(stucanvas_core_imp INTERFACE
 target_link_libraries(stucanvas_core_imp INTERFACE
     ${_sc_archives} TBB::tbb cpptrace::cpptrace CGAL::CGAL manifold::manifold OpenVDB::openvdb
     ${OpenCASCADE_FoundationClasses_LIBRARIES} ${OpenCASCADE_ModelingData_LIBRARIES}
-    ${OpenCASCADE_ModelingAlgorithms_LIBRARIES}
+    ${OpenCASCADE_ModelingAlgorithms_LIBRARIES} TKDESTEP TKXSBase
     Boost::headers SDL3::SDL3 Threads::Threads ${_sc_system_libs} ${CMAKE_DL_LIBS} m)
 add_library(stucanvas::core ALIAS stucanvas_core_imp)
 

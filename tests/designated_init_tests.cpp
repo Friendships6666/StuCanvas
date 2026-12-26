@@ -29,7 +29,7 @@ static_assert(namedOnly<
     stucanvas::graphics::SceneDenoiser3D, stucanvas::graphics::SceneDlss3D,
     stucanvas::graphics::SceneAiGen3D, stucanvas::graphics::SceneSettings3D,
     stucanvas::graphics::ArtScene3DConfig,
-    stucanvas::physics::RigidBody3DDesc, stucanvas::timeline::Clip,
+    stucanvas::storm::RigidBody3DDesc, stucanvas::timeline::Clip,
     stucanvas::svgx::SvgXFromTypstDesc, stucanvas::svgx::SvgXFromTypstStringDesc,
     stucanvas::svgx::SvgXFromTypstFileDesc>);
 

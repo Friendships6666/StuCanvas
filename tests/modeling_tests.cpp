@@ -500,7 +500,7 @@ void testAllVolumeVdbOps() {
     std::cout << "  [PASS] testAllVolumeVdbOps\n";
 }
 
-void testAllSvgXAndSCanvasOps() {
+void testAllSvgXAndVectorOps() {
     // All factories
     SvgX2d circle = SvgX2d::fromCircle({{50.0, 50.0}, 30.0}, {255, 128, 0, 255}, 3.0);
     SvgX2d rect = SvgX2d::fromRectangle({{40.0, 40.0}, {90.0, 90.0}});
@@ -539,14 +539,14 @@ void testAllSvgXAndSCanvasOps() {
     const auto m3 = circle.toMesh3d(10.0, 16U);
     assert(!ls.empty() && !pc.empty() && !m2.empty() && m2.art().vectorArtId == 33U && !m3.empty());
 
-    // SCanvas
-    SCanvas sc1 = circle.toSCanvas().write(0.5).withVectorArt(32U);
-    SCanvas sc2 = SCanvas::fromSvgX(rect);
-    SCanvas scMix = sc1.morphTo(sc2, 0.5);
+    // Vector
+    Vector sc1 = circle.toVector().write(0.5).withVectorArt(32U);
+    Vector sc2 = Vector::fromSvgX(rect);
+    Vector scMix = sc1.morphTo(sc2, 0.5);
     assert(sc1.art().vectorArtId == 32U);
     assert(!sc1.asset().draws.empty() && !sc2.asset().draws.empty() && !scMix.asset().draws.empty());
 
-    SCanvas vp = SCanvas::fromVectorPath(VectorPath3dDesc{
+    Vector vp = Vector::fromVectorPath(VectorPath3dDesc{
         .segments = {
             VectorPathSegment{.verb = VectorPathVerb::MoveTo, .p0 = {0.0, 0.0, 0.0}},
             VectorPathSegment{.verb = VectorPathVerb::LineTo, .p0 = {1.0, 0.0, 0.0}},
@@ -582,7 +582,7 @@ void testAllSvgXAndSCanvasOps() {
     const SvgX2d col = SvgX2d::layoutColumn(rowItems, 15.0, SvgXAlign::Center);
     assert(row.size().x > 100.0 && col.size().y > 100.0);
 
-    std::cout << "  [PASS] testAllSvgXAndSCanvasOps\n";
+    std::cout << "  [PASS] testAllSvgXAndVectorOps\n";
 }
 
 void testAdvancedCgalMeshOperators() {
@@ -681,7 +681,7 @@ int main() {
     testAdvancedCgalMeshOperators();
     testAllBrepOps();
     testAllVolumeVdbOps();
-    testAllSvgXAndSCanvasOps();
+    testAllSvgXAndVectorOps();
     std::cout << "All geometry tests passed!\n";
     return 0;
 }

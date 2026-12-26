@@ -6,6 +6,7 @@ module;
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -19,9 +20,9 @@ module;
 #include <unistd.h>
 #include <vector>
 
-module stucanvas.physics;
+module stucanvas.storm;
 
-namespace stucanvas::physics {
+namespace stucanvas::storm {
 
 namespace {
 
@@ -71,9 +72,9 @@ std::string resolvePhysicsCacheDir() {
     std::array<char, 4096> pwBuf{};
     if (::getpwuid_r(::getuid(), &pw, pwBuf.data(), pwBuf.size(), &pwPtr) == 0 &&
         pwPtr != nullptr && pwPtr->pw_dir != nullptr && pwPtr->pw_dir[0] != '\0') {
-        base = std::filesystem::path(pwPtr->pw_dir) / ".StuCanvas" / "cache" / "physics";
+        base = std::filesystem::path(pwPtr->pw_dir) / ".StuCanvas" / "cache" / "storm";
     } else {
-        base = std::filesystem::current_path() / ".StuCanvas" / "cache" / "physics";
+        base = std::filesystem::current_path() / ".StuCanvas" / "cache" / "storm";
     }
     return base.string();
 }
@@ -319,6 +320,18 @@ PhysicsWorld3D::PhysicsWorld3D(const PhysicsWorld3DConfig& config) {
     cfg.collisionSteps = config.collisionSteps;
     cfg.maxBodies = config.maxBodies;
     cfg.workerThreads = config.workerThreads;
+    const auto& contact = config.softBodyContact;
+    cfg.ipc = contact.backend == SoftBodyContact::JoltIPC;
+    cfg.activationDistance = contact.activationDistanceMeters;
+    cfg.minimumGap = contact.minimumGapMeters;
+    cfg.stiffness = contact.barrierStiffness;
+    cfg.contactIterations = contact.maxIterations;
+    if ((!cfg.ipc && contact.backend != SoftBodyContact::Jolt) ||
+        (cfg.ipc && (!(cfg.activationDistance > 0) || !(cfg.minimumGap >= 0) ||
+                     !(cfg.stiffness > 0) || !std::isfinite(cfg.activationDistance + cfg.minimumGap + cfg.stiffness) ||
+                     !cfg.contactIterations))) {
+        throw std::invalid_argument("Invalid soft body contact settings");
+    }
     ownedImpl->backend = std::make_unique<detail::JoltWorldBackend>(cfg);
     ownedImpl->fixedTimeStepSeconds = config.fixedTimeStepSeconds;
     ownedImpl->enableCache = config.enableCache;
@@ -329,6 +342,11 @@ PhysicsWorld3D::PhysicsWorld3D(const PhysicsWorld3DConfig& config) {
     fnv1a64Pod(ownedImpl->simHash, config.fixedTimeStepSeconds);
     fnv1a64Pod(ownedImpl->simHash, config.collisionSteps);
     fnv1a64Pod(ownedImpl->simHash, config.maxBodies);
+    fnv1a64Pod(ownedImpl->simHash, contact.backend);
+    fnv1a64Pod(ownedImpl->simHash, cfg.activationDistance);
+    fnv1a64Pod(ownedImpl->simHash, cfg.minimumGap);
+    fnv1a64Pod(ownedImpl->simHash, cfg.stiffness);
+    fnv1a64Pod(ownedImpl->simHash, cfg.contactIterations);
     impl_ = ownedImpl.release();
 }
 
@@ -436,6 +454,14 @@ std::uint32_t PhysicsWorld3D::addSoftBody(const SoftBody3DDesc& desc) {
     d.vertexRadius = desc.vertexRadius;
     d.numIterations = desc.numIterations;
     d.facesDoubleSided = desc.facesDoubleSided;
+    const auto& air = desc.aerodynamics;
+    d.surfaceDensity = air.surfaceDensityKgPerM2;
+    d.airDensity = air.airDensityKgPerM3;
+    d.normalDrag = air.normalDrag;
+    d.tangentialDrag = air.tangentialDrag;
+    if (!(d.surfaceDensity > 0) || !(d.airDensity >= 0) || !(d.normalDrag >= 0) || !(d.tangentialDrag >= 0) ||
+        !std::isfinite(d.surfaceDensity + d.airDensity + d.normalDrag + d.tangentialDrag))
+        throw std::invalid_argument("Invalid cloth aerodynamics");
 
     const std::uint8_t tag = 0x5BU;
     fnv1a64Pod(impl_->simHash, tag);
@@ -454,10 +480,117 @@ std::uint32_t PhysicsWorld3D::addSoftBody(const SoftBody3DDesc& desc) {
     fnv1a64Pod(impl_->simHash, desc.vertexRadius);
     fnv1a64Pod(impl_->simHash, desc.numIterations);
     fnv1a64Pod(impl_->simHash, desc.facesDoubleSided);
+    fnv1a64Pod(impl_->simHash, d.surfaceDensity);
+    fnv1a64Pod(impl_->simHash, d.airDensity);
+    fnv1a64Pod(impl_->simHash, d.normalDrag);
+    fnv1a64Pod(impl_->simHash, d.tangentialDrag);
 
     const std::uint32_t id = impl_->backend->addSoftBody(d);
     impl_->syncOut();
     return id;
+}
+
+std::uint32_t PhysicsWorld3D::addJoint(std::uint32_t bodyAId, std::uint32_t bodyBId, const Joint3DDesc& desc) {
+    if (impl_ == nullptr) {
+        throw std::runtime_error("PhysicsWorld3D::addJoint: null world");
+    }
+    impl_->replayPending();
+    detail::ScJoint3DDesc d{};
+    d.kind = static_cast<std::uint8_t>(desc.kind);
+    d.bodyA = bodyAId;
+    d.bodyB = bodyBId;
+    std::memcpy(d.anchorA, desc.anchorAMeters.data(), sizeof(d.anchorA));
+    std::memcpy(d.anchorB, desc.anchorBMeters.data(), sizeof(d.anchorB));
+    std::memcpy(d.axis, desc.axis.data(), sizeof(d.axis));
+    std::memcpy(d.axisB, desc.axisB.data(), sizeof(d.axisB));
+    std::memcpy(d.fixedPointA, desc.fixedPointAMeters.data(), sizeof(d.fixedPointA));
+    std::memcpy(d.fixedPointB, desc.fixedPointBMeters.data(), sizeof(d.fixedPointB));
+    d.ratio = desc.ratio;
+    d.swingHalfConeRad = desc.swingHalfConeRad;
+    d.enableLimits = desc.enableLimits;
+    d.limitMin = desc.limitMin;
+    d.limitMax = desc.limitMax;
+    d.springFrequencyHz = desc.springFrequencyHz;
+    d.springDampingRatio = desc.springDampingRatio;
+    d.enableMotor = desc.enableMotor;
+    d.motorTargetVelocity = desc.motorTargetVelocity;
+    d.motorMaxForceOrTorque = desc.motorMaxForceOrTorque;
+    const std::uint8_t tag = 0x3AU;
+    fnv1a64Pod(impl_->simHash, tag);
+    fnv1a64Pod(impl_->simHash, d);
+    return impl_->backend->addJoint(d);
+}
+
+std::uint32_t PhysicsWorld3D::addForceField(const ForceField3DDesc& desc) {
+    if (impl_ == nullptr) {
+        throw std::runtime_error("PhysicsWorld3D::addForceField: null world");
+    }
+    impl_->replayPending();
+    detail::ScForceField3DDesc d{};
+    d.kind = static_cast<std::uint8_t>(desc.kind);
+    std::memcpy(d.origin, desc.originMeters.data(), sizeof(d.origin));
+    std::memcpy(d.direction, desc.direction.data(), sizeof(d.direction));
+    d.strength = desc.strength;
+    d.radiusMeters = desc.radiusMeters;
+    d.falloffPower = desc.falloffPower;
+    d.turbulenceFrequency = desc.turbulenceFrequency;
+    d.gustFrequencyHz = desc.gustFrequencyHz;
+    d.gustAmplitude = desc.gustAmplitude;
+    d.affectRigidBodies = desc.affectRigidBodies;
+    d.affectSoftBodies = desc.affectSoftBodies;
+    const std::uint8_t tag = 0x3BU;
+    fnv1a64Pod(impl_->simHash, tag);
+    // Do not hash the ABI struct's padding bytes.
+    fnv1a64Pod(impl_->simHash, desc.kind);
+    fnv1a64Pod(impl_->simHash, desc.originMeters);
+    fnv1a64Pod(impl_->simHash, desc.direction);
+    fnv1a64Pod(impl_->simHash, desc.strength);
+    fnv1a64Pod(impl_->simHash, desc.radiusMeters);
+    fnv1a64Pod(impl_->simHash, desc.falloffPower);
+    fnv1a64Pod(impl_->simHash, desc.turbulenceFrequency);
+    fnv1a64Pod(impl_->simHash, desc.gustFrequencyHz);
+    fnv1a64Pod(impl_->simHash, desc.gustAmplitude);
+    fnv1a64Pod(impl_->simHash, desc.affectRigidBodies);
+    fnv1a64Pod(impl_->simHash, desc.affectSoftBodies);
+    return impl_->backend->addForceField(d);
+}
+
+void PhysicsWorld3D::applyForce(std::uint32_t bodyId, std::array<double, 3> forceN) {
+    if (impl_ == nullptr || bodyId == 0 || bodyId > impl_->backend->bodyCount()) {
+        throw std::out_of_range("PhysicsWorld3D::applyForce: invalid bodyId");
+    }
+    impl_->replayPending();
+    const std::uint8_t tag = 0xD4U;
+    fnv1a64Pod(impl_->simHash, tag);
+    fnv1a64Pod(impl_->simHash, bodyId);
+    fnv1a64Pod(impl_->simHash, forceN);
+    impl_->backend->applyForce(bodyId, forceN.data());
+}
+
+void PhysicsWorld3D::applyTorque(std::uint32_t bodyId, std::array<double, 3> torqueNm) {
+    if (impl_ == nullptr || bodyId == 0 || bodyId > impl_->backend->bodyCount()) {
+        throw std::out_of_range("PhysicsWorld3D::applyTorque: invalid bodyId");
+    }
+    impl_->replayPending();
+    const std::uint8_t tag = 0xD5U;
+    fnv1a64Pod(impl_->simHash, tag);
+    fnv1a64Pod(impl_->simHash, bodyId);
+    fnv1a64Pod(impl_->simHash, torqueNm);
+    impl_->backend->applyTorque(bodyId, torqueNm.data());
+}
+
+RaycastHit3D PhysicsWorld3D::raycast(std::array<double, 3> originMeters,
+                                     std::array<double, 3> direction,
+                                     double maxDistanceMeters) const {
+    if (impl_ == nullptr) return {};
+    const auto raw = impl_->backend->raycast(originMeters.data(), direction.data(), maxDistanceMeters);
+    RaycastHit3D out{};
+    out.hit = raw.hit;
+    out.bodyId = raw.bodyId;
+    out.fraction = raw.fraction;
+    std::memcpy(out.positionMeters.data(), raw.position, sizeof(raw.position));
+    std::memcpy(out.normal.data(), raw.normal, sizeof(raw.normal));
+    return out;
 }
 
 void PhysicsWorld3D::setVelocity(std::uint32_t bodyId,
@@ -814,6 +947,32 @@ std::uint32_t PhysicsWorld2D::addBody(const RigidBody2DDesc& desc) {
     return id;
 }
 
+std::uint32_t PhysicsWorld2D::addJoint(std::uint32_t bodyAId, std::uint32_t bodyBId, const Joint2DDesc& desc) {
+    if (impl_ == nullptr) {
+        throw std::runtime_error("PhysicsWorld2D::addJoint: null world");
+    }
+    impl_->replayPending();
+    detail::ScJoint2DDesc d{};
+    d.kind = static_cast<std::uint8_t>(desc.kind);
+    d.bodyA = bodyAId;
+    d.bodyB = bodyBId;
+    std::memcpy(d.anchorA, desc.anchorAMeters.data(), sizeof(d.anchorA));
+    std::memcpy(d.anchorB, desc.anchorBMeters.data(), sizeof(d.anchorB));
+    std::memcpy(d.axis, desc.axis.data(), sizeof(d.axis));
+    d.enableLimits = desc.enableLimits;
+    d.limitMin = desc.limitMin;
+    d.limitMax = desc.limitMax;
+    d.springFrequencyHz = desc.springFrequencyHz;
+    d.springDampingRatio = desc.springDampingRatio;
+    d.enableMotor = desc.enableMotor;
+    d.motorSpeed = desc.motorSpeed;
+    d.motorMaxForceOrTorque = desc.motorMaxForceOrTorque;
+    const std::uint8_t tag = 0x2EU;
+    fnv1a64Pod(impl_->simHash, tag);
+    fnv1a64Pod(impl_->simHash, d);
+    return impl_->backend->addJoint(d);
+}
+
 void PhysicsWorld2D::setVelocity(std::uint32_t bodyId,
                                  std::array<double, 2> linear,
                                  double angular) {
@@ -984,6 +1143,7 @@ FluidWorld3D::FluidWorld3D(const FluidWorld3DConfig& config) {
     cfg.smokePerBurn = config.smokePerBurn;
     cfg.divergencePerBurn = config.divergencePerBurn;
     cfg.combustionEnabled = config.combustionEnabled;
+    cfg.readbackVelocity = config.readbackVelocity;
     impl_ = new Impl(cfg);
 }
 
@@ -1061,6 +1221,10 @@ void FluidWorld3D::step(double dt) {
     impl_->backend.step(dt);
 }
 
+std::optional<std::array<double, 3>> FluidWorld3D::sampleVelocityMps(std::array<double, 3> positionMeters) const {
+    return impl_->backend.sampleVelocityMps(positionMeters);
+}
+
 FluidVoxelGrid FluidWorld3D::readbackVoxelGrid(std::uint32_t maxDim) const {
     const auto raw = impl_->backend.readbackVoxelGrid(maxDim);
     FluidVoxelGrid out{};
@@ -1090,4 +1254,4 @@ bool FluidWorld3D::usingGpuBackend() const noexcept {
     return impl_ != nullptr && impl_->backend.usingGpuBackend();
 }
 
-} // namespace stucanvas::physics
+} // namespace stucanvas::storm

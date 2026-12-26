@@ -1,4 +1,4 @@
-// SCanvas Industrial Miter-Joint Screen-Space SDF Polyline Strip (BDA + ShaderObject + Dynamic Rendering)
+// Vector Industrial Miter-Joint Screen-Space SDF Polyline Strip (BDA + ShaderObject + Dynamic Rendering)
 struct SegmentData {
     float3 pPrev;
     float  u0;

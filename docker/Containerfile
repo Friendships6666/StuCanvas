@@ -17,7 +17,7 @@ ENV CMAKE_PREFIX_PATH=/opt/stucanvas \
 RUN pacman -Syu --noconfirm --needed \
         clang llvm gcc lld mold cmake ninja pkgconf \
         onetbb opencascade cgal eigen manifold openvdb boost xxhash sdl3 ffmpeg cpptrace \
-        vulkan-icd-loader vulkan-tools fontconfig freetype2 expat zlib libpng \
+        vulkan-icd-loader vulkan-tools fontconfig freetype2 expat zlib zstd libpng \
         icu harfbuzz libjpeg-turbo libwebp openssl libsm libice \
         noto-fonts noto-fonts-cjk && \
     pacman -Scc --noconfirm

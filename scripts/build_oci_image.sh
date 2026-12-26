@@ -70,7 +70,8 @@ cache_value() { sed -n "s/^$1:[^=]*=//p" "$cache"; }
 [[ $(cache_value CMAKE_HOME_DIRECTORY) == "$root" ]] || fail 'build directory belongs to another source tree'
 [[ $(cache_value STUCANVAS_BUILD_RUST_FFI) == ON ]] || fail 'SDK requires STUCANVAS_BUILD_RUST_FFI=ON'
 [[ $(cache_value STUCANVAS_ENABLE_LTO) == OFF ]] || fail 'SDK requires STUCANVAS_ENABLE_LTO=OFF'
-[[ $(cache_value STUCANVAS_USE_PREBUILT_PHYSICS) == ON ]] || fail 'SDK requires STUCANVAS_USE_PREBUILT_PHYSICS=ON'
+use_prebuilt_phys=$(cache_value STUCANVAS_USE_PREBUILT_PHYSICS)
+[[ -n $use_prebuilt_phys ]] || use_prebuilt_phys=OFF
 
 compiler=$(cache_value CMAKE_CXX_COMPILER)
 compiler_ver_out=$("$compiler" --version)
@@ -83,10 +84,24 @@ fi
 third="$root/third_party"
 physics=(Jolt box2d ipc_toolkit predicates tight_inclusion scalable_ccd spdlog TinyAD geogram_multi_precision)
 skia=(skparagraph skshaper skunicode_icu skunicode_core svg skresources skia skcms wuffs)
-for lib in "${physics[@]}"; do [[ -s $third/prebuilt_physics/lib/lib$lib.a ]] || fail "missing prebuilt physics lib$lib.a"; done
+resolve_phys_lib() {
+    local lib="$1"
+    if [[ $use_prebuilt_phys == ON && -s "$third/prebuilt_physics/lib/lib${lib}.a" ]]; then
+        printf '%s\n' "$third/prebuilt_physics/lib/lib${lib}.a"
+        return 0
+    fi
+    local found
+    found=$(find "$build" -maxdepth 6 -type f -name "lib${lib}.a" -print -quit 2>/dev/null || true)
+    if [[ -n $found && -s $found ]]; then
+        printf '%s\n' "$found"
+        return 0
+    fi
+    return 1
+}
 for lib in "${skia[@]}"; do [[ -s $third/skia/out/Release/lib$lib.a ]] || fail "missing Skia lib$lib.a"; done
 
 cmake --build "$build" --target stucanvas -j "$(nproc)"
+for lib in "${physics[@]}"; do resolve_phys_lib "$lib" >/dev/null || fail "missing physics archive lib${lib}.a"; done
 
 stage=$(mktemp -d "$root/build-oci-stage.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -101,6 +116,10 @@ cp -a "$third/vulkan-headers/include/vulkan" "$third/vulkan-headers/include/vk_v
 cp "$root/docker/stucanvasConfig.cmake" "$opt/lib/cmake/stucanvas/"
 cp "$root/docker/Containerfile" "$stage/"
 cp -a "$root/docker/smoke" "$opt/share/stucanvas/sdk-smoke"
+if [[ -f "$root/LICENSE" ]]; then
+    mkdir -p "$opt/share/licenses/stucanvas"
+    cp "$root/LICENSE" "$opt/share/licenses/stucanvas/LICENSE"
+fi
 
 compiler_version=$(sed -n 's/^set(CMAKE_CXX_COMPILER_VERSION "\([0-9.]*\)")$/\1/p' "$build"/CMakeFiles/*/CMakeCXXCompiler.cmake | sort -u)
 [[ $compiler_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'cannot identify configured compiler version'
@@ -115,8 +134,18 @@ cp "$build/libstucanvas_modeling_kernels.a" "$opt/lib/"
 cp "$build/libstucanvas_physics_solvers.a" "$opt/lib/"
 cp "$build/third_party/vortex/libvortex_core.a" "$opt/lib/"
 cp "$build/rust-target/release/libstucanvas_backend_ffi.a" "$opt/lib/"
-for lib in "${physics[@]}"; do cp "$third/prebuilt_physics/lib/lib$lib.a" "$opt/lib/"; done
+for lib in "${physics[@]}"; do
+    src_lib=$(resolve_phys_lib "$lib")
+    cp "$src_lib" "$opt/lib/"
+done
 for lib in "${skia[@]}"; do cp "$third/skia/out/Release/lib$lib.a" "$opt/lib/"; done
+if [[ -d "$build/physics_plugins" ]]; then
+    plugins=("$build"/physics_plugins/*.so)
+    if ((${#plugins[@]})); then
+        mkdir -p "$opt/lib/physics_plugins"
+        cp -a "${plugins[@]}" "$opt/lib/physics_plugins/"
+    fi
+fi
 
 cp "$third/slang/bin/slangc" "$opt/bin/"
 slang_libs=("$third"/slang/lib/*.so*)

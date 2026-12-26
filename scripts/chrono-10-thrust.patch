@@ -1,0 +1,16 @@
+diff --git a/src/chrono/multicore_math/thrust.h b/src/chrono/multicore_math/thrust.h
+index ecef339..dd2e73e 100644
+--- a/src/chrono/multicore_math/thrust.h
++++ b/src/chrono/multicore_math/thrust.h
+@@ -31,6 +31,11 @@
+ 
+ // Always include ChConfig.h *before* any Thrust headers!
+ #include "chrono/ChConfig.h"
++#include <thrust/pair.h>
++#include <thrust/tuple.h>
++#include <thrust/iterator/zip_iterator.h>
++#include <thrust/advance.h>
++#include <thrust/distance.h>
+ #include <thrust/reduce.h>
+ #include <thrust/gather.h>
+ #include <thrust/scan.h>

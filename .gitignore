@@ -48,7 +48,14 @@ exports/
 
 # Internal development notes/records (keep explicitly maintained docs)
 *.md
+!/AGENT.md
 !README.md
 !BUILDING.md
 !/DEPENDENCIES.md
 !/CYCLES_NODE_AUDIT.md
+
+# Python API discovery
+__pycache__/
+.ruff_cache/
+
+/third_party/physics_deps/

@@ -6,15 +6,15 @@ module;
 #include "graphics_ffmpeg.h"
 #include "image_blend_spv.h"
 #include "rgba_to_nv12_spv.h"
-#include "scanvas_sdf_points_vert_spv.h"
-#include "scanvas_sdf_points_frag_spv.h"
-#include "scanvas_sdf_lines_vert_spv.h"
-#include "scanvas_sdf_lines_frag_spv.h"
-#include "scanvas_mesh_vert_spv.h"
-#include "scanvas_mesh_frag_spv.h"
-#include "scanvas_path_fill_vert_spv.h"
-#include "scanvas_path_fill_frag_spv.h"
-#include "scanvas_path_sample_spv.h"
+#include "vector_sdf_points_vert_spv.h"
+#include "vector_sdf_points_frag_spv.h"
+#include "vector_sdf_lines_vert_spv.h"
+#include "vector_sdf_lines_frag_spv.h"
+#include "vector_mesh_vert_spv.h"
+#include "vector_mesh_frag_spv.h"
+#include "vector_path_fill_vert_spv.h"
+#include "vector_path_fill_frag_spv.h"
+#include "vector_path_sample_spv.h"
 
 #include <cerrno>
 #include <chrono>
@@ -1387,16 +1387,16 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
     PFN_vkCmdSetColorWriteMaskEXT pfnCmdSetColorWriteMaskEXT{nullptr};
     PFN_vkCmdSetVertexInputEXT pfnCmdSetVertexInputEXT{nullptr};
 
-    VkPipelineLayout scanvasPipeLayout{VK_NULL_HANDLE};
-    VkShaderEXT scanvasPointVert{VK_NULL_HANDLE};
-    VkShaderEXT scanvasPointFrag{VK_NULL_HANDLE};
-    VkShaderEXT scanvasLineVert{VK_NULL_HANDLE};
-    VkShaderEXT scanvasLineFrag{VK_NULL_HANDLE};
-    VkShaderEXT scanvasMeshVert{VK_NULL_HANDLE};
-    VkShaderEXT scanvasMeshFrag{VK_NULL_HANDLE};
-    VkShaderEXT scanvasPathFillVert{VK_NULL_HANDLE}, scanvasPathFillFrag{VK_NULL_HANDLE};
-    VkShaderEXT scanvasPathSample{VK_NULL_HANDLE};
-    VkPipelineLayout scanvasPathSampleLayout{VK_NULL_HANDLE};
+    VkPipelineLayout vectorPipeLayout{VK_NULL_HANDLE};
+    VkShaderEXT vectorPointVert{VK_NULL_HANDLE};
+    VkShaderEXT vectorPointFrag{VK_NULL_HANDLE};
+    VkShaderEXT vectorLineVert{VK_NULL_HANDLE};
+    VkShaderEXT vectorLineFrag{VK_NULL_HANDLE};
+    VkShaderEXT vectorMeshVert{VK_NULL_HANDLE};
+    VkShaderEXT vectorMeshFrag{VK_NULL_HANDLE};
+    VkShaderEXT vectorPathFillVert{VK_NULL_HANDLE}, vectorPathFillFrag{VK_NULL_HANDLE};
+    VkShaderEXT vectorPathSample{VK_NULL_HANDLE};
+    VkPipelineLayout vectorPathSampleLayout{VK_NULL_HANDLE};
 
     struct CustomShaderPair {
         VkShaderEXT vert{VK_NULL_HANDLE};
@@ -1668,7 +1668,7 @@ struct GraphicsHub::Impl : public std::enable_shared_from_this<GraphicsHub::Impl
 
     CustomShaderPair getOrCompileCustomSlangShader(const stucanvas::art::CustomShaderArtNode& customArt) {
         if (!shaderObjectEnabled || pfnCreateShaders == nullptr || device == VK_NULL_HANDLE) {
-            throw std::runtime_error("GraphicsHub: SCanvas VK_EXT_shader_object not active for CustomShaderArtNode");
+            throw std::runtime_error("GraphicsHub: Vector VK_EXT_shader_object not active for CustomShaderArtNode");
         }
         if (customArt.slangSource.empty()) {
             throw std::invalid_argument("CustomShaderArtNode: slangSource must not be empty");
@@ -1686,6 +1686,7 @@ struct MeshVertex {
     float  _pad1;
     float2 uv;
     float2 _pad2;
+    float4 color;
 };
 
 struct VectorLightGpu {
@@ -1724,6 +1725,7 @@ struct CustomFragIn {
     float3 worldPos : TEXCOORD0;
     float3 worldNormal : TEXCOORD1;
     float2 uv : TEXCOORD2;
+    float4 vertColor : TEXCOORD3;
 };
 
 [shader("vertex")]
@@ -1735,6 +1737,7 @@ CustomFragIn vertexMain(uint vId : SV_VertexID) {
     outVert.worldPos = v.pos;
     outVert.worldNormal = v.normal;
     outVert.uv = v.uv;
+    outVert.vertColor = v.color;
     return outVert;
 }
 )SLANG";
@@ -2513,7 +2516,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         if (shaderObjectEnabled) {
             initBlendPipeline();
             initNv12Pipeline();
-            initScanvasPipelines();
+            initVectorPipelines();
         }
 
         if (videoEncodeQueueFamily != UINT32_MAX && videoEncodeQueueCount > 0) {
@@ -2891,26 +2894,27 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
                 sh = VK_NULL_HANDLE;
             }
         };
-        destroyScShader(scanvasPointVert);
-        destroyScShader(scanvasPointFrag);
-        destroyScShader(scanvasLineVert);
-        destroyScShader(scanvasLineFrag);
-        destroyScShader(scanvasMeshVert);
-        destroyScShader(scanvasMeshFrag);
-        destroyScShader(scanvasPathFillVert);
-        destroyScShader(scanvasPathFillFrag);
-        destroyScShader(scanvasPathSample);
-        if (scanvasPathSampleLayout != VK_NULL_HANDLE) {
-            vkDestroyPipelineLayout(device, scanvasPathSampleLayout, nullptr);
+        destroyScShader(vectorPointVert);
+        destroyScShader(vectorPointFrag);
+        destroyScShader(vectorLineVert);
+        destroyScShader(vectorLineFrag);
+        destroyScShader(vectorMeshVert);
+        destroyScShader(vectorMeshFrag);
+        destroyScShader(vectorPathFillVert);
+        destroyScShader(vectorPathFillFrag);
+        destroyScShader(vectorPathSample);
+        if (vectorPathSampleLayout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device, vectorPathSampleLayout, nullptr);
+            vectorPathSampleLayout = VK_NULL_HANDLE;
         }
         for (auto& [_, pair] : customShaderCache) {
             destroyScShader(pair.vert);
             destroyScShader(pair.frag);
         }
         customShaderCache.clear();
-        if (scanvasPipeLayout != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
-            vkDestroyPipelineLayout(device, scanvasPipeLayout, nullptr);
-            scanvasPipeLayout = VK_NULL_HANDLE;
+        if (vectorPipeLayout != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device, vectorPipeLayout, nullptr);
+            vectorPipeLayout = VK_NULL_HANDLE;
         }
         if (nv12DescPool != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
             vkDestroyDescriptorPool(device, nv12DescPool, nullptr);
@@ -3122,7 +3126,7 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             "GraphicsHub: vkCreateShadersEXT (nv12 SPIR-V) failed");
     }
 
-    void initScanvasPipelines() {
+    void initVectorPipelines() {
         if (!shaderObjectEnabled || pfnCreateShaders == nullptr || device == VK_NULL_HANDLE) {
             return;
         }
@@ -3136,8 +3140,8 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
         plInfo.setLayoutCount = 0;
         plInfo.pushConstantRangeCount = 1;
         plInfo.pPushConstantRanges = &pcRange;
-        if (vkCreatePipelineLayout(device, &plInfo, nullptr, &scanvasPipeLayout) != VK_SUCCESS) {
-            throw std::runtime_error("GraphicsHub: vkCreatePipelineLayout (SCanvas) failed");
+        if (vkCreatePipelineLayout(device, &plInfo, nullptr, &vectorPipeLayout) != VK_SUCCESS) {
+            throw std::runtime_error("GraphicsHub: vkCreatePipelineLayout (Vector) failed");
         }
 
         auto createLinkedPair = [&](std::string_view cachePrefix,
@@ -3155,36 +3159,36 @@ float4 fragmentMain(CustomFragIn input) : SV_Target {
             if (!tryLoadLinkedShaderPairFromBin(binPath, spirvHash, pcRange, pair)) {
                 pair = createLinkedShaderPairFromSpirv(
                     vCode, vSize, fCode, fSize, pcRange,
-                    "GraphicsHub: vkCreateShadersEXT (SCanvas graphics pair) failed");
+                    "GraphicsHub: vkCreateShadersEXT (Vector graphics pair) failed");
                 saveLinkedShaderPairToBin(binPath, spirvHash, pair);
             }
             outVert = pair.vert;
             outFrag = pair.frag;
         };
 
-        createLinkedPair("scanvas_points",
-                         kScanvasSdfPointsVertSpirv, sizeof(kScanvasSdfPointsVertSpirv),
-                         kScanvasSdfPointsFragSpirv, sizeof(kScanvasSdfPointsFragSpirv),
-                         scanvasPointVert, scanvasPointFrag);
-        createLinkedPair("scanvas_lines",
-                         kScanvasSdfLinesVertSpirv, sizeof(kScanvasSdfLinesVertSpirv),
-                         kScanvasSdfLinesFragSpirv, sizeof(kScanvasSdfLinesFragSpirv),
-                         scanvasLineVert, scanvasLineFrag);
-        createLinkedPair("scanvas_mesh",
-                         kScanvasMeshVertSpirv, sizeof(kScanvasMeshVertSpirv),
-                         kScanvasMeshFragSpirv, sizeof(kScanvasMeshFragSpirv),
-                         scanvasMeshVert, scanvasMeshFrag);
-        createLinkedPair("scanvas_path_fill",
-                         kScanvasPathFillVertSpirv, sizeof(kScanvasPathFillVertSpirv),
-                         kScanvasPathFillFragSpirv, sizeof(kScanvasPathFillFragSpirv),
-                         scanvasPathFillVert, scanvasPathFillFrag);
+        createLinkedPair("vector_points",
+                         kVectorSdfPointsVertSpirv, sizeof(kVectorSdfPointsVertSpirv),
+                         kVectorSdfPointsFragSpirv, sizeof(kVectorSdfPointsFragSpirv),
+                         vectorPointVert, vectorPointFrag);
+        createLinkedPair("vector_lines",
+                         kVectorSdfLinesVertSpirv, sizeof(kVectorSdfLinesVertSpirv),
+                         kVectorSdfLinesFragSpirv, sizeof(kVectorSdfLinesFragSpirv),
+                         vectorLineVert, vectorLineFrag);
+        createLinkedPair("vector_mesh",
+                         kVectorMeshVertSpirv, sizeof(kVectorMeshVertSpirv),
+                         kVectorMeshFragSpirv, sizeof(kVectorMeshFragSpirv),
+                         vectorMeshVert, vectorMeshFrag);
+        createLinkedPair("vector_path_fill",
+                         kVectorPathFillVertSpirv, sizeof(kVectorPathFillVertSpirv),
+                         kVectorPathFillFragSpirv, sizeof(kVectorPathFillFragSpirv),
+                         vectorPathFillVert, vectorPathFillFrag);
         const VkPushConstantRange sampleRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
         plInfo.pPushConstantRanges = &sampleRange;
-        if (vkCreatePipelineLayout(device, &plInfo, nullptr, &scanvasPathSampleLayout) != VK_SUCCESS) {
+        if (vkCreatePipelineLayout(device, &plInfo, nullptr, &vectorPathSampleLayout) != VK_SUCCESS) {
             throw std::runtime_error("GraphicsHub: failed to create the path compute layout");
         }
-        scanvasPathSample = createOrLoadComputeShader("scanvas_path_sample", kScanvasPathSampleSpirv,
-            sizeof(kScanvasPathSampleSpirv), VK_NULL_HANDLE, sampleRange, "GraphicsHub: failed to load the path compute shader");
+        vectorPathSample = createOrLoadComputeShader("vector_path_sample", kVectorPathSampleSpirv,
+            sizeof(kVectorPathSampleSpirv), VK_NULL_HANDLE, sampleRange, "GraphicsHub: failed to load the path compute shader");
     }
 
     ImageSlot& getImageSlot(const GpuImageHandle& handle) {
@@ -4066,16 +4070,16 @@ namespace {
 
 } // namespace
 
-GpuImageHandle GraphicsHub::drawVector3D(
+GpuImageHandle GraphicsHub::drawVector(
     std::uint32_t width,
     std::uint32_t height,
     const stucanvas::art::ArtStore* artPtr,
-    const VectorScene3DConfig& config) {
+    const VectorSceneConfig& config) {
     if (impl_ == nullptr) {
-        throw std::runtime_error("GraphicsHub::drawVector3D: null hub");
+        throw std::runtime_error("GraphicsHub::drawVector: null hub");
     }
-    if (!impl_->shaderObjectEnabled || impl_->scanvasPointVert == VK_NULL_HANDLE) {
-        throw std::runtime_error("GraphicsHub::drawVector3D: SCanvas VK_EXT_shader_object pipelines not active");
+    if (!impl_->shaderObjectEnabled || impl_->vectorPointVert == VK_NULL_HANDLE) {
+        throw std::runtime_error("GraphicsHub::drawVector: Vector VK_EXT_shader_object pipelines not active");
     }
     static const stucanvas::art::ArtStore kEmptyArt{};
     const auto& art = artPtr ? *artPtr : kEmptyArt;
@@ -4092,15 +4096,16 @@ GpuImageHandle GraphicsHub::drawVector3D(
     double sumX = 0.0, sumY = 0.0, sumZ = 0.0;
     std::size_t sampleCount = 0;
 
-    enum class VecKind : std::uint8_t { SCanvas, PointCloud3d, Polyline3d, Mesh3d };
+    enum class VecKind : std::uint8_t { Vector, PointCloud3d, Polyline3d, Mesh3d };
     struct ResolvedItem {
         VecKind kind{VecKind::Mesh3d};
-        const stucanvas::modeling::SCanvas* scanvas{nullptr};
+        const stucanvas::modeling::Vector* vector{nullptr};
         const stucanvas::modeling::PointCloud3d* cloud3{nullptr};
         const stucanvas::modeling::Polyline3d* poly3{nullptr};
         stucanvas::modeling::Mesh3d mesh3{};
         Mat4dColMajor model;
         stucanvas::art::VectorArtNode art;
+        bool hasArtOverride{false};
         bool isCustom{false};
         stucanvas::art::CustomShaderArtNode customArt{};
     };
@@ -4116,9 +4121,24 @@ GpuImageHandle GraphicsHub::drawVector3D(
         std::visit([&](const auto& g) {
             using T = std::decay_t<decltype(g)>;
             if constexpr (std::is_same_v<T, std::monostate>) {
-                throw std::invalid_argument("GraphicsHub::drawVector3D: empty DrawGeometryVariant");
-            } else if constexpr (std::is_same_v<T, stucanvas::modeling::SCanvas>) {
-                resolved.push_back(ResolvedItem{VecKind::SCanvas, &g, nullptr, nullptr, {}, item.modelMatrixColMajor, {}, false, {}});
+                throw std::invalid_argument("GraphicsHub::drawVector: empty DrawGeometryVariant");
+            } else if constexpr (std::is_same_v<T, stucanvas::modeling::Vector>) {
+                const stucanvas::art::VectorArtNode* vArt = nullptr;
+                stucanvas::art::VectorArtNode resolvedArt{};
+                bool hasArt = false;
+                if (item.overrideVectorArtId != 0U) {
+                    vArt = art.findVectorArt(item.overrideVectorArtId);
+                    if (vArt) { resolvedArt = *vArt; hasArt = true; }
+                } else if (g.art().inlineVectorArt.has_value()) {
+                    resolvedArt = *g.art().inlineVectorArt;
+                    hasArt = true;
+                } else if (g.art().vectorArtId != 0U) {
+                    vArt = art.findVectorArt(g.art().vectorArtId);
+                    if (vArt) { resolvedArt = *vArt; hasArt = true; }
+                }
+                resolved.push_back(ResolvedItem{
+                    VecKind::Vector, &g, nullptr, nullptr, {}, item.modelMatrixColMajor,
+                    resolvedArt, hasArt, false, {}});
                 const auto& canvas = g.asset();
                 const auto addPoint = [&](const auto& p) { accum(xformPt(item.modelMatrixColMajor, p.x, p.y, p.z)); };
                 for (const auto& cloud : canvas.pointClouds) for (const auto& p : cloud.points) addPoint(p);
@@ -4126,23 +4146,25 @@ GpuImageHandle GraphicsHub::drawVector3D(
                 for (const auto& draw : canvas.draws) {
                     for (const auto& cmd : draw.segments) accum(xformPt(item.modelMatrixColMajor, cmd.p0.x, cmd.p0.y, cmd.p0.z));
                 }
-            } else if constexpr (std::is_same_v<T, stucanvas::modeling::SvgX2d> ||
-                                 std::is_same_v<T, stucanvas::modeling::Volume3d>) {
-                throw std::invalid_argument("GraphicsHub::drawVector3D: SvgX2d and Volume3d are not valid vector 3D items");
+            } else if constexpr (std::is_same_v<T, stucanvas::modeling::SvgX2d>) {
+                throw std::invalid_argument("GraphicsHub::drawVector: SvgX2d is rendered via Skia; convert with .toVector() for Vector 3D");
             } else if constexpr (std::is_same_v<T, stucanvas::modeling::Mesh3d> ||
-                                 std::is_same_v<T, stucanvas::modeling::Brep3d>) {
+                                 std::is_same_v<T, stucanvas::modeling::Brep3d> ||
+                                 std::is_same_v<T, stucanvas::modeling::Volume3d>) {
                 std::uint32_t vArtId = item.overrideVectorArtId;
-                if (vArtId == 0) {
+                const bool useInline = (vArtId == 0U) && g.art().inlineVectorArt.has_value();
+                if (!useInline && vArtId == 0) {
                     vArtId = (g.art().customShaderArtId != 0) ? g.art().customShaderArtId : g.art().vectorArtId;
                 }
                 stucanvas::modeling::Mesh3d m = [&]() {
                     if constexpr (std::is_same_v<T, stucanvas::modeling::Brep3d>) return g.tessellate();
+                    else if constexpr (std::is_same_v<T, stucanvas::modeling::Volume3d>) return g.toMesh();
                     else return g;
                 }();
-                const auto* cArt = art.findCustomShaderArt(vArtId);
-                const auto* vArt = cArt ? nullptr : art.findVectorArt(vArtId);
+                const auto* cArt = useInline ? nullptr : art.findCustomShaderArt(vArtId);
+                const auto* vArt = useInline ? &*g.art().inlineVectorArt : (cArt ? nullptr : art.findVectorArt(vArtId));
                 if (!cArt && !vArt) {
-                    throw std::invalid_argument("GraphicsHub::drawVector3D: missing or invalid VectorArtNode / CustomShaderArtNode");
+                    throw std::invalid_argument("GraphicsHub::drawVector: missing or invalid VectorArtNode / CustomShaderArtNode");
                 }
                 const auto& pos = m.rawPositions();
                 if (!pos.empty()) {
@@ -4152,20 +4174,22 @@ GpuImageHandle GraphicsHub::drawVector3D(
                 resolved.push_back(ResolvedItem{
                     VecKind::Mesh3d, nullptr, nullptr, nullptr, std::move(m),
                     item.modelMatrixColMajor, vArt ? *vArt : stucanvas::art::VectorArtNode{},
-                    cArt != nullptr, cArt ? *cArt : stucanvas::art::CustomShaderArtNode{}
+                    vArt != nullptr, cArt != nullptr, cArt ? *cArt : stucanvas::art::CustomShaderArtNode{}
                 });
             } else if constexpr (std::is_same_v<T, stucanvas::modeling::PointCloud3d>) {
-                const std::uint32_t vArtId = item.overrideVectorArtId != 0 ? item.overrideVectorArtId : g.art().vectorArtId;
-                const auto* vArt = art.findVectorArt(vArtId);
-                if (!vArt) throw std::invalid_argument("GraphicsHub::drawVector3D: missing VectorArtNode for PointCloud3d");
+                const auto* vArt = (item.overrideVectorArtId == 0U && g.art().inlineVectorArt.has_value())
+                    ? &*g.art().inlineVectorArt
+                    : art.findVectorArt(item.overrideVectorArtId != 0 ? item.overrideVectorArtId : g.art().vectorArtId);
+                if (!vArt) throw std::invalid_argument("GraphicsHub::drawVector: missing VectorArtNode for PointCloud3d");
                 if (!g.points().empty()) accum(xformPt(item.modelMatrixColMajor, g.points()[0].x, g.points()[0].y, g.points()[0].z));
-                resolved.push_back(ResolvedItem{VecKind::PointCloud3d, nullptr, &g, nullptr, {}, item.modelMatrixColMajor, *vArt, false, {}});
+                resolved.push_back(ResolvedItem{VecKind::PointCloud3d, nullptr, &g, nullptr, {}, item.modelMatrixColMajor, *vArt, true, false, {}});
             } else if constexpr (std::is_same_v<T, stucanvas::modeling::Polyline3d>) {
-                const std::uint32_t vArtId = item.overrideVectorArtId != 0 ? item.overrideVectorArtId : g.art().vectorArtId;
-                const auto* vArt = art.findVectorArt(vArtId);
-                if (!vArt) throw std::invalid_argument("GraphicsHub::drawVector3D: missing VectorArtNode for Polyline3d");
+                const auto* vArt = (item.overrideVectorArtId == 0U && g.art().inlineVectorArt.has_value())
+                    ? &*g.art().inlineVectorArt
+                    : art.findVectorArt(item.overrideVectorArtId != 0 ? item.overrideVectorArtId : g.art().vectorArtId);
+                if (!vArt) throw std::invalid_argument("GraphicsHub::drawVector: missing VectorArtNode for Polyline3d");
                 if (!g.points().empty()) accum(xformPt(item.modelMatrixColMajor, g.points()[0].x, g.points()[0].y, g.points()[0].z));
-                resolved.push_back(ResolvedItem{VecKind::Polyline3d, nullptr, nullptr, &g, {}, item.modelMatrixColMajor, *vArt, false, {}});
+                resolved.push_back(ResolvedItem{VecKind::Polyline3d, nullptr, nullptr, &g, {}, item.modelMatrixColMajor, *vArt, true, false, {}});
             }
         }, item.geometry);
     }
@@ -4289,7 +4313,10 @@ GpuImageHandle GraphicsHub::drawVector3D(
         auto emitMeshTri = [&](const std::array<double, 3>& p0,
                                const std::array<double, 3>& p1,
                                const std::array<double, 3>& p2,
-                               float u0, float v0, float u1, float v1, float u2, float v2) {
+                               float u0, float v0, float u1, float v1, float u2, float v2,
+                               const std::array<float, 4>& c0 = {1.0f, 1.0f, 1.0f, 1.0f},
+                               const std::array<float, 4>& c1 = {1.0f, 1.0f, 1.0f, 1.0f},
+                               const std::array<float, 4>& c2 = {1.0f, 1.0f, 1.0f, 1.0f}) {
             const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
             const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
             double nx = e1y * e2z - e1z * e2y;
@@ -4297,8 +4324,8 @@ GpuImageHandle GraphicsHub::drawVector3D(
             double nz = e1x * e2y - e1y * e2x;
             const double nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
             if (nlen > 1e-12) { nx /= nlen; ny /= nlen; nz /= nlen; } else { nx = 0; ny = 1; nz = 0; }
-            const std::uint32_t base = static_cast<std::uint32_t>(batch.data.size() / 12U);
-            auto pushV = [&](const std::array<double, 3>& p, float u, float v) {
+            const std::uint32_t base = static_cast<std::uint32_t>(batch.data.size() / 16U);
+            auto pushV = [&](const std::array<double, 3>& p, float u, float v, const std::array<float, 4>& col) {
                 batch.data.push_back(static_cast<float>(p[0] - cx));
                 batch.data.push_back(static_cast<float>(p[1] - cy));
                 batch.data.push_back(static_cast<float>(p[2] - cz));
@@ -4311,16 +4338,20 @@ GpuImageHandle GraphicsHub::drawVector3D(
                 batch.data.push_back(v);
                 batch.data.push_back(0.0f);
                 batch.data.push_back(0.0f);
+                batch.data.push_back(col[0]);
+                batch.data.push_back(col[1]);
+                batch.data.push_back(col[2]);
+                batch.data.push_back(col[3]);
             };
-            pushV(p0, u0, v0);
-            pushV(p1, u1, v1);
-            pushV(p2, u2, v2);
+            pushV(p0, u0, v0, c0);
+            pushV(p1, u1, v1, c1);
+            pushV(p2, u2, v2, c2);
             batch.indices.push_back(base + 0);
             batch.indices.push_back(base + 1);
             batch.indices.push_back(base + 2);
             batch.count += 3U;
         };
-        if (r.kind == VecKind::SCanvas) {
+        if (r.kind == VecKind::Vector) {
             using stucanvas::modeling::Point3d;
             using stucanvas::modeling::VectorPathVerb;
             const auto color = [](stucanvas::svgx::SvgXColor value) {
@@ -4332,31 +4363,67 @@ GpuImageHandle GraphicsHub::drawVector3D(
                 for (std::size_t k = 0; k < 3; ++k) q[k] -= r.model.cols[12 + k];
                 return q;
             };
-            const auto& canvas = r.scanvas->asset();
+            const auto& canvas = r.vector->asset();
             for (const auto& mesh : canvas.meshes) {
                 batch = {};
                 batch.kind = BK::Mesh;
-                batch.art = mesh.style;
-                for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
-                    emitMeshTri(world(mesh.positions[mesh.indices[i]]), world(mesh.positions[mesh.indices[i + 1]]),
-                                world(mesh.positions[mesh.indices[i + 2]]), 0, 0, 1, 0, 0, 1);
+                batch.art = r.hasArtOverride ? r.art : mesh.style;
+                const bool hasVCol = (mesh.vertexColors.size() >= mesh.positions.size() * 4U);
+                double mnX = 1e30, mxX = -1e30, mnZ = 1e30, mxZ = -1e30;
+                for (const auto& p : mesh.positions) {
+                    mnX = std::min(mnX, p.x); mxX = std::max(mxX, p.x);
+                    mnZ = std::min(mnZ, p.z); mxZ = std::max(mxZ, p.z);
+                }
+                const double spX = std::max(1e-6, mxX - mnX);
+                const double spZ = std::max(1e-6, mxZ - mnZ);
+                auto vertCol = [&](std::uint32_t vi) -> std::array<float, 4> {
+                    if (!hasVCol) return {1.0f, 1.0f, 1.0f, 1.0f};
+                    const std::size_t k = static_cast<std::size_t>(vi) * 4U;
+                    return {mesh.vertexColors[k], mesh.vertexColors[k + 1U], mesh.vertexColors[k + 2U], mesh.vertexColors[k + 3U]};
+                };
+                for (std::size_t i = 0; i + 2U < mesh.indices.size(); i += 3U) {
+                    const std::uint32_t i0 = mesh.indices[i];
+                    const std::uint32_t i1 = mesh.indices[i + 1U];
+                    const std::uint32_t i2 = mesh.indices[i + 2U];
+                    const auto& q0 = mesh.positions[i0];
+                    const auto& q1 = mesh.positions[i1];
+                    const auto& q2 = mesh.positions[i2];
+                    emitMeshTri(world(q0), world(q1), world(q2),
+                                static_cast<float>((q0.x - mnX) / spX), static_cast<float>((q0.z - mnZ) / spZ),
+                                static_cast<float>((q1.x - mnX) / spX), static_cast<float>((q1.z - mnZ) / spZ),
+                                static_cast<float>((q2.x - mnX) / spX), static_cast<float>((q2.z - mnZ) / spZ),
+                                vertCol(i0), vertCol(i1), vertCol(i2));
                 }
                 if (batch.count) vpOut.batches.push_back(std::move(batch));
             }
             for (const auto& cloud : canvas.pointClouds) {
                 batch = {};
                 batch.kind = BK::Points;
-                batch.art = cloud.style;
-                for (const auto& p : cloud.points) pushPoint(p.x, p.y, p.z, 0.5f);
+                batch.art = r.hasArtOverride ? r.art : cloud.style;
+                for (std::size_t pi = 0; pi < cloud.points.size(); ++pi) {
+                    const float u = cloud.points.size() > 1U
+                        ? static_cast<float>(pi) / static_cast<float>(cloud.points.size() - 1U)
+                        : 0.5f;
+                    pushPoint(cloud.points[pi].x, cloud.points[pi].y, cloud.points[pi].z, u);
+                }
                 if (batch.count) vpOut.batches.push_back(std::move(batch));
             }
             for (const auto& draw : canvas.draws) {
                 batch = {};
                 batch.kind = BK::Path;
-                batch.art.enableLighting = false;
-                batch.art.aaFeatherPx = 0.5f;
-                batch.art.strokeWidthPx = static_cast<float>(draw.style.strokeWidth);
-                batch.art.primaryColor = draw.style.stroke ? color(*draw.style.stroke) : std::array<float, 4>{};
+                if (r.hasArtOverride) {
+                    batch.art = r.art;
+                    batch.art.enableLighting = false;
+                    batch.art.aaFeatherPx = std::max(0.5f, r.art.aaFeatherPx);
+                    if (batch.art.strokeWidthPx <= 0.0f) {
+                        batch.art.strokeWidthPx = static_cast<float>(draw.style.strokeWidth);
+                    }
+                } else {
+                    batch.art.enableLighting = false;
+                    batch.art.aaFeatherPx = 0.5f;
+                    batch.art.strokeWidthPx = static_cast<float>(draw.style.strokeWidth);
+                    batch.art.primaryColor = draw.style.stroke ? color(*draw.style.stroke) : std::array<float, 4>{};
+                }
                 batch.hasPathFill = draw.style.fill && draw.style.fill->a != 0;
                 batch.strokeProgress = static_cast<float>(std::clamp(draw.strokeProgress, 0.0, 1.0));
                 batch.strokeCap = draw.style.strokeCap;
@@ -4452,8 +4519,10 @@ GpuImageHandle GraphicsHub::drawVector3D(
             const double* pPtr = posVec.data();
             const std::uint32_t* iPtr = idxVec.data();
             if (tCount > 0 && pPtr != nullptr && iPtr != nullptr) {
-                batch.data.reserve(tCount * 36U);
+                batch.data.reserve(tCount * 48U);
                 batch.indices.reserve(tCount * 3U);
+                const auto& vColors = r.mesh3.vertexColors();
+                const bool hasVColors = (vColors.size() >= static_cast<std::size_t>(vCount) * 4U);
                 std::vector<float> cornerNormals;
                 Impl::computeCreaseSplitCornerNormals(
                     pPtr, vCount, iPtr, tCount, cornerNormals);
@@ -4491,7 +4560,7 @@ GpuImageHandle GraphicsHub::drawVector3D(
                 const double spanX = std::max(1e-6, maxX - minX);
                 const double spanZ = std::max(1e-6, maxZ - minZ);
                 for (std::uint32_t ti = 0; ti < tCount; ++ti) {
-                    const std::uint32_t base = static_cast<std::uint32_t>(batch.data.size() / 12U);
+                    const std::uint32_t base = static_cast<std::uint32_t>(batch.data.size() / 16U);
                     for (std::uint32_t c = 0; c < 3U; ++c) {
                         const std::uint32_t vi = iPtr[ti * 3U + c];
                         const auto pos = xformPt(r.model, pPtr[vi * 3 + 0], pPtr[vi * 3 + 1], pPtr[vi * 3 + 2]);
@@ -4511,6 +4580,17 @@ GpuImageHandle GraphicsHub::drawVector3D(
                         batch.data.push_back(v);
                         batch.data.push_back(0.0f);
                         batch.data.push_back(0.0f);
+                        if (hasVColors) {
+                            batch.data.push_back(vColors[static_cast<std::size_t>(vi) * 4U + 0U]);
+                            batch.data.push_back(vColors[static_cast<std::size_t>(vi) * 4U + 1U]);
+                            batch.data.push_back(vColors[static_cast<std::size_t>(vi) * 4U + 2U]);
+                            batch.data.push_back(vColors[static_cast<std::size_t>(vi) * 4U + 3U]);
+                        } else {
+                            batch.data.push_back(1.0f);
+                            batch.data.push_back(1.0f);
+                            batch.data.push_back(1.0f);
+                            batch.data.push_back(1.0f);
+                        }
                     }
                     batch.indices.push_back(base + 0);
                     batch.indices.push_back(base + 1);
@@ -4524,7 +4604,7 @@ GpuImageHandle GraphicsHub::drawVector3D(
             if (batch.kind == BK::Mesh) {
                 for (auto& prev : vpOut.batches) {
                     if (prev.kind == BK::Mesh && prev.art == batch.art) {
-                        const std::uint32_t vOffset = static_cast<std::uint32_t>(prev.data.size() / 12U);
+                        const std::uint32_t vOffset = static_cast<std::uint32_t>(prev.data.size() / 16U);
                         prev.data.insert(prev.data.end(), batch.data.begin(), batch.data.end());
                         prev.indices.reserve(prev.indices.size() + batch.indices.size());
                         for (const auto idx : batch.indices) {
@@ -4547,7 +4627,7 @@ GpuImageHandle GraphicsHub::drawVector3D(
 }
 
 GpuImageHandle GraphicsHub::cmdDraw(const DrawRequest& request) {
-    if (request.items.empty() && request.imguiCallback) {
+    if (request.items.empty() && request.objects.empty() && request.imguiCallback) {
         return drawImGui(request.imguiWindow, request.width, request.height, request.imguiCallback);
     }
     const GpuImageHandle sceneImg = draw(request);
@@ -4700,14 +4780,14 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
         return vp;
     };
 
-    if (request.items.empty()) {
-        throw std::invalid_argument("GraphicsHub::draw: items must not be empty");
+    if (request.items.empty() && request.objects.empty()) {
+        throw std::invalid_argument("GraphicsHub::draw: items and objects must not both be empty");
     }
 
     static const stucanvas::art::ArtStore kEmptyArt{};
     const auto& art = request.art ? *request.art : kEmptyArt;
 
-    enum class TargetEngine : std::uint8_t { Unset, SvgX, Vortex, SCanvasVector };
+    enum class TargetEngine : std::uint8_t { Unset, SvgX, Vortex, Vector };
     TargetEngine chosenEngine = TargetEngine::Unset;
     auto bindEngine = [&](TargetEngine eng) {
         if (chosenEngine == TargetEngine::Unset) {
@@ -4719,8 +4799,141 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
     };
 
     std::vector<GeometryRenderItem> pbrItems;
-    std::vector<VectorScene3DItem> vectorItems;
+    std::vector<VectorSceneItem> vectorItems;
     std::vector<std::size_t> svgxIndices;
+
+    // Unpack stateless Resource-Art-Binding RenderObjects into unified DrawItems
+    auto rowMajorToColMajor = [](const stucanvas::modeling::Mat4d& rm) -> Mat4dColMajor {
+        Mat4dColMajor cm = Mat4dColMajor::identity();
+        for (std::size_t row = 0; row < 4U; ++row) {
+            for (std::size_t col = 0; col < 4U; ++col) {
+                cm.cols[col * 4U + row] = rm.m[row * 4U + col];
+            }
+        }
+        return cm;
+    };
+
+    for (const auto& obj : request.objects) {
+        if (obj.empty()) {
+            throw std::invalid_argument("GraphicsHub::draw: RenderObject resource must not be empty");
+        }
+        const Mat4dColMajor modelMat = rowMajorToColMajor(obj.modelMatrix());
+        const auto& b = obj.binding();
+        const std::uint32_t boundArtId = (b.customShaderArtId != 0U)
+            ? b.customShaderArtId
+            : ((b.vectorArtId != 0U) ? b.vectorArtId : b.materialId);
+
+        std::visit([&](const auto& res) {
+            using R = std::decay_t<decltype(res)>;
+            if constexpr (std::is_same_v<R, std::monostate>) {
+                return;
+            } else if constexpr (std::is_same_v<R, stucanvas::modeling::Vector>) {
+                bindEngine(TargetEngine::Vector);
+                stucanvas::modeling::Vector v = res;
+                if (obj.art().has_value() && std::holds_alternative<stucanvas::art::VectorArtNode>(*obj.art())) {
+                    v = std::move(v).withVectorArt(std::get<stucanvas::art::VectorArtNode>(*obj.art()));
+                }
+                vectorItems.push_back(VectorSceneItem{
+                    .geometry = std::move(v),
+                    .modelMatrixColMajor = modelMat,
+                    .overrideVectorArtId = obj.art().has_value() ? 0U : boundArtId,
+                });
+            } else {
+                RenderPayloadFormat fmt = RenderPayloadFormat::Mesh3d;
+                if constexpr (std::is_same_v<R, stucanvas::modeling::Volume3d>) fmt = RenderPayloadFormat::Volume3d;
+                else if constexpr (std::is_same_v<R, stucanvas::modeling::Brep3d>) fmt = RenderPayloadFormat::Brep3d;
+                else if constexpr (std::is_same_v<R, stucanvas::modeling::PointCloud3d>) fmt = RenderPayloadFormat::PointCloud3d;
+                else if constexpr (std::is_same_v<R, stucanvas::modeling::Polyline3d>) fmt = RenderPayloadFormat::Polyline3d;
+
+                if (obj.art().has_value()) {
+                    std::visit([&](const auto& artNode) {
+                        using A = std::decay_t<decltype(artNode)>;
+                        if constexpr (std::is_same_v<A, stucanvas::art::VectorArtNode>) {
+                            bindEngine(TargetEngine::Vector);
+                            R copy = res;
+                            copy = std::move(copy).withVectorArt(artNode);
+                            vectorItems.push_back(VectorSceneItem{
+                                .geometry = std::move(copy),
+                                .modelMatrixColMajor = modelMat,
+                            });
+                        } else if constexpr (std::is_same_v<A, stucanvas::art::OpenPbrMaterialNode>) {
+                            if constexpr (std::is_same_v<R, stucanvas::modeling::Mesh3d> ||
+                                          std::is_same_v<R, stucanvas::modeling::Brep3d>) {
+                                bindEngine(TargetEngine::Vortex);
+                                R copy = res;
+                                copy = std::move(copy).withOpenPbr(artNode);
+                                pbrItems.push_back(GeometryRenderItem{
+                                    .geometry = std::move(copy),
+                                    .modelMatrixColMajor = modelMat,
+                                    .formatHint = fmt,
+                                });
+                            } else {
+                                throw std::invalid_argument("GraphicsHub::draw: OpenPbrMaterialNode requires Mesh3d or Brep3d");
+                            }
+                        } else if constexpr (std::is_same_v<A, stucanvas::art::AnimeMaterialNode>) {
+                            if constexpr (std::is_same_v<R, stucanvas::modeling::Mesh3d> ||
+                                          std::is_same_v<R, stucanvas::modeling::Brep3d>) {
+                                bindEngine(TargetEngine::Vortex);
+                                R copy = res;
+                                copy = std::move(copy).withAnimeMaterial(artNode);
+                                pbrItems.push_back(GeometryRenderItem{
+                                    .geometry = std::move(copy),
+                                    .modelMatrixColMajor = modelMat,
+                                    .formatHint = fmt,
+                                });
+                            } else {
+                                throw std::invalid_argument("GraphicsHub::draw: AnimeMaterialNode requires Mesh3d or Brep3d");
+                            }
+                        } else if constexpr (std::is_same_v<A, stucanvas::art::VolumeMaterialNode>) {
+                            if constexpr (std::is_same_v<R, stucanvas::modeling::Volume3d>) {
+                                bindEngine(TargetEngine::Vortex);
+                                R copy = res;
+                                copy = std::move(copy).withVolumeMaterial(artNode);
+                                pbrItems.push_back(GeometryRenderItem{
+                                    .geometry = std::move(copy),
+                                    .modelMatrixColMajor = modelMat,
+                                    .formatHint = fmt,
+                                });
+                            } else {
+                                throw std::invalid_argument("GraphicsHub::draw: VolumeMaterialNode requires Volume3d");
+                            }
+                        } else {
+                            throw std::invalid_argument("GraphicsHub::draw: CustomShaderArtNode must be registered in ArtStore and bound by ID");
+                        }
+                    }, *obj.art());
+                    return;
+                }
+
+                if (boundArtId == 0U) {
+                    throw std::invalid_argument("GraphicsHub::draw: RenderObject has neither inline art nor ArtStore binding");
+                }
+                const auto artOpt = art.findArt(boundArtId);
+                if (!artOpt.has_value()) {
+                    throw std::invalid_argument("GraphicsHub::draw: RenderObject ArtId not found in ArtStore");
+                }
+                std::visit([&](const auto& artVal) {
+                    using A = std::decay_t<decltype(artVal)>;
+                    if constexpr (std::is_same_v<A, stucanvas::art::VectorArtNode> ||
+                                  std::is_same_v<A, stucanvas::art::CustomShaderArtNode>) {
+                        bindEngine(TargetEngine::Vector);
+                        vectorItems.push_back(VectorSceneItem{
+                            .geometry = res,
+                            .modelMatrixColMajor = modelMat,
+                            .overrideVectorArtId = boundArtId,
+                        });
+                    } else {
+                        bindEngine(TargetEngine::Vortex);
+                        pbrItems.push_back(GeometryRenderItem{
+                            .geometry = res,
+                            .modelMatrixColMajor = modelMat,
+                            .overrideMaterialId = boundArtId,
+                            .formatHint = fmt,
+                        });
+                    }
+                }, *artOpt);
+            }
+        }, obj.resource());
+    }
 
     for (std::size_t idx = 0; idx < request.items.size(); ++idx) {
         const auto& item = request.items[idx];
@@ -4731,27 +4944,15 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
             } else if constexpr (std::is_same_v<T, stucanvas::modeling::SvgX2d>) {
                 bindEngine(TargetEngine::SvgX);
                 svgxIndices.push_back(idx);
-            } else if constexpr (std::is_same_v<T, stucanvas::modeling::SCanvas>) {
-                bindEngine(TargetEngine::SCanvasVector);
-                vectorItems.push_back(VectorScene3DItem{
+            } else if constexpr (std::is_same_v<T, stucanvas::modeling::Vector>) {
+                bindEngine(TargetEngine::Vector);
+                vectorItems.push_back(VectorSceneItem{
                     .geometry = g,
                     .modelMatrixColMajor = item.modelMatrixColMajor,
+                    .overrideVectorArtId = item.overrideMaterialId,
                 });
             } else {
                 const stucanvas::modeling::ArtBinding& binding = g.art();
-                const std::uint32_t artId = (item.overrideMaterialId != 0U)
-                    ? item.overrideMaterialId
-                    : ((binding.customShaderArtId != 0U)
-                        ? binding.customShaderArtId
-                        : ((binding.vectorArtId != 0U) ? binding.vectorArtId : binding.materialId));
-                if (artId == 0U) {
-                    throw std::invalid_argument(
-                        "GraphicsHub::draw: geometry has no Art mounted; call .withMaterial()/.withVectorArt()/.withCustomShader()");
-                }
-                const auto artOpt = art.findArt(artId);
-                if (!artOpt.has_value()) {
-                    throw std::invalid_argument("GraphicsHub::draw: mounted ArtId not found in ArtStore");
-                }
                 RenderPayloadFormat fmt = item.formatHint;
                 if (fmt == RenderPayloadFormat::Auto) {
                     if constexpr (std::is_same_v<T, stucanvas::modeling::Volume3d>) fmt = RenderPayloadFormat::Volume3d;
@@ -4760,12 +4961,52 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
                     else if constexpr (std::is_same_v<T, stucanvas::modeling::Polyline3d>) fmt = RenderPayloadFormat::Polyline3d;
                     else fmt = RenderPayloadFormat::Mesh3d;
                 }
+                if (item.overrideMaterialId == 0U && binding.inlineVectorArt.has_value()) {
+                    bindEngine(TargetEngine::Vector);
+                    vectorItems.push_back(VectorSceneItem{
+                        .geometry = g,
+                        .modelMatrixColMajor = item.modelMatrixColMajor,
+                    });
+                    return;
+                }
+                if (item.overrideMaterialId == 0U &&
+                    (binding.inlineOpenPbr.has_value() || binding.inlineAnime.has_value() || binding.inlineVolume.has_value())) {
+                    bindEngine(TargetEngine::Vortex);
+                    pbrItems.push_back(GeometryRenderItem{
+                        .geometry = g,
+                        .modelMatrixColMajor = item.modelMatrixColMajor,
+                        .overrideMaterialId = 0U,
+                        .formatHint = fmt,
+                        .castShadows = item.castShadows,
+                        .receiveShadows = item.receiveShadows,
+                        .customUvs = item.customUvs,
+                        .customVertexColors = item.customVertexColors,
+                        .customAttributes = item.customAttributes,
+                        .objectColor = item.objectColor,
+                        .objectPassId = item.objectPassId,
+                        .objectRandomId = item.objectRandomId,
+                    });
+                    return;
+                }
+                const std::uint32_t artId = (item.overrideMaterialId != 0U)
+                    ? item.overrideMaterialId
+                    : ((binding.customShaderArtId != 0U)
+                        ? binding.customShaderArtId
+                        : ((binding.vectorArtId != 0U) ? binding.vectorArtId : binding.materialId));
+                if (artId == 0U) {
+                    throw std::invalid_argument(
+                        "GraphicsHub::draw: geometry has no Art mounted; call .withMaterial()/.withOpenPbr()/.withVectorArt()/.withCustomShader()");
+                }
+                const auto artOpt = art.findArt(artId);
+                if (!artOpt.has_value()) {
+                    throw std::invalid_argument("GraphicsHub::draw: mounted ArtId not found in ArtStore");
+                }
                 std::visit([&](const auto& artVal) {
                     using A = std::decay_t<decltype(artVal)>;
                     if constexpr (std::is_same_v<A, stucanvas::art::VectorArtNode> ||
                                   std::is_same_v<A, stucanvas::art::CustomShaderArtNode>) {
-                        bindEngine(TargetEngine::SCanvasVector);
-                        vectorItems.push_back(VectorScene3DItem{
+                        bindEngine(TargetEngine::Vector);
+                        vectorItems.push_back(VectorSceneItem{
                             .geometry = g,
                             .modelMatrixColMajor = item.modelMatrixColMajor,
                             .overrideVectorArtId = artId,
@@ -4826,19 +5067,10 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
         return blendImages(layers.front(), overlays, request.width, request.height);
     }
 
-    if (chosenEngine == TargetEngine::SCanvasVector) {
-        VectorScene3DConfig vecCfg{};
-        const bool svgCoordinates = std::ranges::all_of(vectorItems, [](const auto& item) {
-            return std::holds_alternative<stucanvas::modeling::SCanvas>(item.geometry) &&
-                   std::get<stucanvas::modeling::SCanvas>(item.geometry).asset().svgxCanvasSize.has_value();
-        });
+    if (chosenEngine == TargetEngine::Vector) {
+        VectorSceneConfig vecCfg{};
         if (request.useExplicitViewProjection) {
             vecCfg.viewProjectionMatrixColMajor = request.viewProjectionMatrixColMajor;
-        } else if (svgCoordinates) {
-            vecCfg.viewProjectionMatrixColMajor = Mat4dColMajor{.cols = {
-                2.0 / request.width, 0, 0, 0, 0, 2.0 / request.height, 0, 0,
-                0, 0, 1, 0, -1, -1, 0.5, 1,
-            }};
         } else {
             vecCfg.viewProjectionMatrixColMajor = buildVpFromCamera(request.camera);
         }
@@ -4849,7 +5081,7 @@ GpuImageHandle GraphicsHub::draw(const DrawRequest& request) {
         vecCfg.lights = request.vectorLights;
         vecCfg.clearColor = request.clearColor;
         vecCfg.items = std::move(vectorItems);
-        return drawVector3D(request.width, request.height, request.art, vecCfg);
+        return drawVector(request.width, request.height, request.art, vecCfg);
     }
 
     ArtScene3DConfig pbrCfg{};
@@ -5123,6 +5355,26 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
     dstAa.mip_bias = srcAa.mipBias;
     dstAa.roughness_antialiasing_enabled = srcAa.roughnessAntialiasingEnabled;
 
+    // Photographic post-processing (Vortex native CUDA HDR pipeline)
+    const auto& srcPp = sceneSettings.postProcess;
+    auto& dstPp = scene->scene_settings.post_process;
+    dstPp.enabled = srcPp.enabled;
+    dstPp.exposure_ev = srcPp.exposureEv;
+    dstPp.tonemap_operator = static_cast<std::uint8_t>(srcPp.tonemap);
+    dstPp.bloom_intensity = std::max(0.0f, srcPp.bloomIntensity);
+    dstPp.bloom_threshold = std::max(0.0f, srcPp.bloomThreshold);
+    dstPp.bloom_radius_px = std::clamp(srcPp.bloomRadiusPx, 1.0f, 128.0f);
+    dstPp.glare_intensity = std::max(0.0f, srcPp.glareIntensity);
+    dstPp.glare_threshold = std::max(0.0f, srcPp.glareThreshold);
+    dstPp.vignette_strength = std::max(0.0f, srcPp.vignetteStrength);
+    dstPp.chromatic_aberration = std::max(0.0f, srcPp.chromaticAberration);
+    dstPp.film_grain_strength = std::max(0.0f, srcPp.filmGrainStrength);
+    dstPp.film_grain_seed = srcPp.filmGrainSeed;
+    dstPp.contrast = std::max(0.0f, srcPp.contrast);
+    dstPp.saturation = std::max(0.0f, srcPp.saturation);
+    dstPp.temperature = std::clamp(srcPp.temperature, -1.0f, 1.0f);
+    dstPp.tint = std::clamp(srcPp.tint, -1.0f, 1.0f);
+
     // Environment
     const auto& srcEnv = sceneSettings.environment;
     auto& dstEnv = scene->scene_settings.environment;
@@ -5252,12 +5504,17 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
     auto resolveArtProfile = [&](std::uint32_t artId,
                                  vortex::Id volumeResId = 0,
                                  vortex::Id tempResId = 0,
-                                 vortex::Id emissionResId = 0) -> vortex::Id {
-        if (const auto* vm = art.findVolumeMaterial(artId)) {
+                                 vortex::Id emissionResId = 0,
+                                 const stucanvas::art::OpenPbrMaterialNode* inlineOm = nullptr,
+                                 const stucanvas::art::AnimeMaterialNode* inlineAm = nullptr,
+                                 const stucanvas::art::VolumeMaterialNode* inlineVm = nullptr) -> vortex::Id {
+        if (const auto* vm = (inlineVm != nullptr) ? inlineVm : art.findVolumeMaterial(artId)) {
             const std::array<std::uint32_t, 4> key{
                 artId, static_cast<std::uint32_t>(volumeResId), static_cast<std::uint32_t>(tempResId),
                 static_cast<std::uint32_t>(emissionResId)};
-            if (auto it = volumeProfileMap.find(key); it != volumeProfileMap.end()) return it->second;
+            if (inlineVm == nullptr) {
+                if (auto it = volumeProfileMap.find(key); it != volumeProfileMap.end()) return it->second;
+            }
             const vortex::Id profileId = static_cast<vortex::Id>(scene->art_pool.profiles.size() + 1U);
             vortex::ArtProfile prof{};
             prof.id = profileId;
@@ -5289,15 +5546,20 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
             scene->art_pool.volumes.push_back(std::move(va));
             prof.volume_id = scene->art_pool.volumes.back().id;
             scene->art_pool.profiles.push_back(std::move(prof));
-            volumeProfileMap[key] = profileId;
+            if (inlineVm == nullptr) {
+                volumeProfileMap[key] = profileId;
+            }
             return profileId;
         }
-        if (auto it = artProfileMap.find(artId); it != artProfileMap.end()) return it->second;
+        const bool hasInlineSurface = (inlineOm != nullptr || inlineAm != nullptr);
+        if (!hasInlineSurface) {
+            if (auto it = artProfileMap.find(artId); it != artProfileMap.end()) return it->second;
+        }
         const vortex::Id profileId = static_cast<vortex::Id>(scene->art_pool.profiles.size() + 1U);
         vortex::ArtProfile prof{};
         prof.id = profileId;
 
-        if (const auto* om = art.findOpenPbrMaterial(artId)) {
+        if (const auto* om = (inlineOm != nullptr) ? inlineOm : art.findOpenPbrMaterial(artId)) {
             vortex::OpenPbrShader s{};
             const auto bindFloat = [&](const std::uint32_t texId, const float scalar, const std::uint8_t channel,
                                        const std::array<float, 4>& factor) -> vortex::FloatParam {
@@ -5397,7 +5659,7 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
             const vortex::Id surfId = static_cast<vortex::Id>(scene->art_pool.surfaces.size() + 1U);
             scene->art_pool.surfaces.push_back(vortex::SurfaceShaderAsset{.id = surfId, .surface = std::move(s)});
             prof.surface_id = surfId;
-        } else if (const auto* am = art.findAnimeMaterial(artId)) {
+        } else if (const auto* am = (inlineAm != nullptr) ? inlineAm : art.findAnimeMaterial(artId)) {
             vortex::AnimeShader s{};
             const auto bindAnimeTex = [&](const std::uint32_t texId, const std::uint8_t channel,
                                           const std::array<float, 4>& factor) {
@@ -5462,7 +5724,9 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
         }
 
         scene->art_pool.profiles.push_back(std::move(prof));
-        artProfileMap[artId] = profileId;
+        if (!hasInlineSurface) {
+            artProfileMap[artId] = profileId;
+        }
         return profileId;
     };
 
@@ -5599,7 +5863,9 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
 
             const auto& dens = vol.density();
             const std::uint32_t matId = (item.overrideMaterialId != 0U) ? item.overrideMaterialId : vol.art().materialId;
-            const auto* volumeMat = art.findVolumeMaterial(matId);
+            const auto* inlineVm = (item.overrideMaterialId == 0U && vol.art().inlineVolume.has_value())
+                ? &*vol.art().inlineVolume : nullptr;
+            const auto* volumeMat = (inlineVm != nullptr) ? inlineVm : art.findVolumeMaterial(matId);
             const bool homogeneous_volume =
                 volumeMat != nullptr && volumeMat->kind == stucanvas::art::VolumeKind::Homogeneous;
 
@@ -5658,7 +5924,7 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
                 flameResId = acquireCachedVolume(vw, vh, vd, vx, vy, vz, flame.data(), flame.size(), 3ULL);
             }
 
-            const vortex::Id profId = resolveArtProfile(matId, volResId, tempResId, flameResId);
+            const vortex::Id profId = resolveArtProfile(matId, volResId, tempResId, flameResId, nullptr, nullptr, inlineVm);
 
             vortex::RenderInstance inst{};
             inst.id = static_cast<vortex::Id>(scene->binding.instances.size() + 1U);
@@ -5704,7 +5970,8 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
         if (mesh.rawPositions().empty() || mesh.indices().empty()) continue;
 
         const auto& vcols = !item.customVertexColors.empty() ? item.customVertexColors : mesh.vertexColors();
-        const std::uint64_t meshHash = hashMeshContent(mesh, item.customUvs, item.customNormals, vcols);
+        const auto& effectiveUvs = !item.customUvs.empty() ? item.customUvs : mesh.uvs();
+        const std::uint64_t meshHash = hashMeshContent(mesh, effectiveUvs, item.customNormals, vcols);
         auto mit = vortexMeshCache.find(meshHash);
         if (mit == vortexMeshCache.end()) {
             const auto posVec = mesh.positions();
@@ -5720,10 +5987,10 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
                     static_cast<float>(posVec[vi * 3U + 2U]),
                 });
             }
-            if (!item.customUvs.empty() && item.customUvs.size() == vCount * 2U) {
+            if (!effectiveUvs.empty() && effectiveUvs.size() == vCount * 2U) {
                 std::vector<vortex::Vec2> uvs(vCount);
                 for (std::size_t vi = 0; vi < vCount; ++vi) {
-                    uvs[vi] = {item.customUvs[vi * 2U], item.customUvs[vi * 2U + 1U]};
+                    uvs[vi] = {effectiveUvs[vi * 2U], effectiveUvs[vi * 2U + 1U]};
                 }
                 vm.uv_sets.push_back(std::move(uvs));
             }
@@ -5759,7 +6026,18 @@ GpuImageHandle GraphicsHub::Impl::dispatchVortexScene3D(
         }
 
         const std::uint32_t matId = (item.overrideMaterialId != 0U) ? item.overrideMaterialId : mesh.art().materialId;
-        const vortex::Id profId = resolveArtProfile(matId, 0U, 0U);
+        const stucanvas::art::OpenPbrMaterialNode* inlineOm = nullptr;
+        const stucanvas::art::AnimeMaterialNode* inlineAm = nullptr;
+        if (item.overrideMaterialId == 0U) {
+            if (mesh.art().inlineOpenPbr.has_value()) inlineOm = &*mesh.art().inlineOpenPbr;
+            else if (mesh.art().inlineAnime.has_value()) inlineAm = &*mesh.art().inlineAnime;
+            else if (std::holds_alternative<stucanvas::modeling::Brep3d>(item.geometry)) {
+                const auto& bArt = std::get<stucanvas::modeling::Brep3d>(item.geometry).art();
+                if (bArt.inlineOpenPbr.has_value()) inlineOm = &*bArt.inlineOpenPbr;
+                else if (bArt.inlineAnime.has_value()) inlineAm = &*bArt.inlineAnime;
+            }
+        }
+        const vortex::Id profId = resolveArtProfile(matId, 0U, 0U, 0U, inlineOm, inlineAm, nullptr);
 
         vortex::RenderInstance inst{};
         inst.id = static_cast<vortex::Id>(scene->binding.instances.size() + 1U);
@@ -7648,7 +7926,7 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                     d.count = b.count;
                     if (b.kind == Impl::PendingTask::VectorBatch::Kind::Path) {
                         constexpr auto kind = Impl::PendingTask::VectorBatch::Kind::Lines;
-                        if (b.count > 262140U) throw std::length_error("SCanvas path exceeds compute dispatch limit");
+                        if (b.count > 262140U) throw std::length_error("Vector path exceeds compute dispatch limit");
                         d.path = &b;
                         d.pathInput = uploadBdaBuffer(b.data.data(), b.data.size() * sizeof(float));
                         d.count = 16U * b.count;
@@ -7713,13 +7991,13 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                 for (const auto& d : draws) {
                     if (!d.path) continue;
                     const auto stage = VK_SHADER_STAGE_COMPUTE_BIT;
-                    if (!sampledPaths) pfnCmdBindShaders(cmd, 1, &stage, &scanvasPathSample);
+                    if (!sampledPaths) pfnCmdBindShaders(cmd, 1, &stage, &vectorPathSample);
                     sampledPaths = true;
                     struct SamplePush { VkDeviceAddress src, dst, strokeDst; std::uint32_t count; float progress; };
                     static_assert(sizeof(SamplePush) == 32);
                     const SamplePush pc{d.pathInput, d.dataAddr, d.strokeAddr, d.path->count,
                                         d.strokeAddr ? d.path->strokeProgress : 1.0f};
-                    vkCmdPushConstants(cmd, scanvasPathSampleLayout, stage, 0, sizeof(pc), &pc);
+                    vkCmdPushConstants(cmd, vectorPathSampleLayout, stage, 0, sizeof(pc), &pc);
                     vkCmdDispatch(cmd, d.strokeAddr ? 1U : (d.count + 63U) / 64U, 1, 1);
                 }
                 if (sampledPaths) {
@@ -7847,13 +8125,13 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                         static_assert(sizeof(FillPush) == 160);
                         const FillPush pc{vpPayload.vp, p.pathFill, p.pathOrigin, p.pathU, p.pathV, p.pathBounds,
                                           d.dataAddr, d.count, p.pathFillRule};
-                        const VkShaderEXT shaders[5]{scanvasPathFillVert, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                                      VK_NULL_HANDLE, scanvasPathFillFrag};
+                        const VkShaderEXT shaders[5]{vectorPathFillVert, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                                      VK_NULL_HANDLE, vectorPathFillFrag};
                         pfnCmdBindShaders(cmd, 5, allStages, shaders);
                         vkCmdSetDepthTestEnable(cmd, VK_TRUE);
                         vkCmdSetDepthWriteEnable(cmd, VK_FALSE);
                         vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_LESS_OR_EQUAL);
-                        vkCmdPushConstants(cmd, scanvasPipeLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                        vkCmdPushConstants(cmd, vectorPipeLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                            0, sizeof(pc), &pc);
                         vkCmdDraw(cmd, 6, 1, 0, 0);
                     }
@@ -7871,9 +8149,9 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                         d.kind == Impl::PendingTask::VectorBatch::Kind::Lines) {
                         const bool isPts = (d.kind == Impl::PendingTask::VectorBatch::Kind::Points);
                         const VkShaderEXT shaders[5]{
-                            isPts ? scanvasPointVert : scanvasLineVert,
+                            isPts ? vectorPointVert : vectorLineVert,
                             VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                            isPts ? scanvasPointFrag : scanvasLineFrag,
+                            isPts ? vectorPointFrag : vectorLineFrag,
                         };
                         pfnCmdBindShaders(cmd, 5, allStages, shaders);
 
@@ -7939,15 +8217,15 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                         pc.emissiveIntensity = d.art.emissiveIntensity;
                         pc.ambientStrength = d.art.ambientStrength;
                         pc.diffuseStrength = d.art.diffuseStrength;
-                        vkCmdPushConstants(cmd, scanvasPipeLayout,
+                        vkCmdPushConstants(cmd, vectorPipeLayout,
                                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                            0, sizeof(pc), &pc);
                         vkCmdDraw(cmd, isPts ? 3U : 6U, d.count, 0, 0);
                     } else if (d.kind == Impl::PendingTask::VectorBatch::Kind::Mesh) {
                         const VkShaderEXT shaders[5]{
-                            scanvasMeshVert,
+                            vectorMeshVert,
                             VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                            scanvasMeshFrag,
+                            vectorMeshFrag,
                         };
                         pfnCmdBindShaders(cmd, 5, allStages, shaders);
 
@@ -7955,6 +8233,7 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                             std::array<float, 16> vp;
                             std::array<float, 4> primary;
                             std::array<float, 4> secondary;
+                            std::array<float, 4> accent;
                             std::array<float, 3> camPos;
                             float ambient;
                             std::array<float, 3> ambientColorLinearRgb;
@@ -7963,24 +8242,25 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                             float shininess;
                             std::uint32_t colorMode;
                             std::uint32_t shadingMode;
-                            std::uint32_t wireframeOverlay;
+                            std::uint32_t flags;
                             float fresnelStrength;
                             float fresnelPower;
                             float gridScale;
                             float emissiveIntensity;
                             float backlightWrap;
+                            float contourSpacing;
+                            float contourWidthPx;
                             std::uint32_t lightCount;
                             std::uint32_t pad0;
                             VkDeviceAddress vertices;
                             VkDeviceAddress indices;
                             VkDeviceAddress lights;
-                            std::uint32_t pad1;
-                            std::uint32_t pad2;
                         } pc{};
-                        static_assert(sizeof(MeshPc) == 208);
+                        static_assert(sizeof(MeshPc) == 224);
                         pc.vp = vpPayload.vp;
                         pc.primary = d.art.primaryColor;
                         pc.secondary = d.art.secondaryColor;
+                        pc.accent = d.art.accentColor;
                         pc.camPos = vpPayload.camPos;
                         pc.ambient = d.art.ambientStrength;
                         pc.ambientColorLinearRgb = vpPayload.ambientColorLinearRgb;
@@ -7989,17 +8269,21 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                         pc.shininess = d.art.shininess;
                         pc.colorMode = static_cast<std::uint32_t>(d.art.colorMode);
                         pc.shadingMode = d.art.enableLighting ? static_cast<std::uint32_t>(d.art.shadingMode) : 2U;
-                        pc.wireframeOverlay = d.art.wireframeOverlay ? 1U : 0U;
+                        pc.flags = (d.art.wireframeOverlay ? 1U : 0U)
+                                 | (d.art.contourLines ? 2U : 0U)
+                                 | (d.art.flatShading ? 4U : 0U);
                         pc.fresnelStrength = d.art.fresnelStrength;
                         pc.fresnelPower = d.art.fresnelPower;
                         pc.gridScale = d.art.gridScale;
                         pc.emissiveIntensity = d.art.emissiveIntensity;
                         pc.backlightWrap = d.art.backlightWrap;
+                        pc.contourSpacing = d.art.contourSpacingMeters;
+                        pc.contourWidthPx = d.art.contourLineWidthPx;
                         pc.lightCount = vpPayload.lightCount;
                         pc.vertices = d.dataAddr;
                         pc.indices = d.idxAddr;
                         pc.lights = lightsAddr;
-                        vkCmdPushConstants(cmd, scanvasPipeLayout,
+                        vkCmdPushConstants(cmd, vectorPipeLayout,
                                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                            0, sizeof(pc), &pc);
                         vkCmdDraw(cmd, d.count, 1, 0, 0);
@@ -8041,7 +8325,7 @@ void GraphicsHub::Impl::executeBatch(SubmittedBatch& batch) {
                         pc.vertices = d.dataAddr;
                         pc.indices = d.idxAddr;
                         pc.lights = lightsAddr;
-                        vkCmdPushConstants(cmd, scanvasPipeLayout,
+                        vkCmdPushConstants(cmd, vectorPipeLayout,
                                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                            0, sizeof(pc), &pc);
                         vkCmdDraw(cmd, d.count, 1, 0, 0);
@@ -8266,6 +8550,353 @@ void GraphicsHub::exportRgbaToPng(std::uint32_t width,
     if (!detail::stb::writePng(pathStr.c_str(), width, height, rgbaPixels)) {
         throw std::runtime_error("GraphicsHub::exportRgbaToPng: stbi_write_png failed");
     }
+}
+
+namespace {
+
+[[nodiscard]] inline float srgbToLinearScalar(float c) noexcept {
+    if (c <= 0.04045f) return c / 12.92f;
+    return std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+[[nodiscard]] inline float linearToSrgbScalar(float c) noexcept {
+    const float clamped = std::clamp(c, 0.0f, 1.0f);
+    if (clamped <= 0.0031308f) return clamped * 12.92f;
+    return 1.055f * std::pow(clamped, 1.0f / 2.4f) - 0.055f;
+}
+
+[[nodiscard]] inline std::array<float, 3> applyTonemapCpu(
+    std::array<float, 3> rgb, ToneMapOperator op) noexcept {
+    auto clamp0 = [](float v) { return std::max(0.0f, v); };
+    float r = clamp0(rgb[0]);
+    float g = clamp0(rgb[1]);
+    float b = clamp0(rgb[2]);
+    switch (op) {
+        case ToneMapOperator::ACES: {
+            auto aces = [](float x) noexcept {
+                const float a = 2.51f;
+                const float b_ = 0.03f;
+                const float c = 2.43f;
+                const float d = 0.59f;
+                const float e = 0.14f;
+                return std::clamp((x * (a * x + b_)) / (x * (c * x + d) + e), 0.0f, 1.0f);
+            };
+            return {aces(r), aces(g), aces(b)};
+        }
+        case ToneMapOperator::Reinhard:
+            return {r / (1.0f + r), g / (1.0f + g), b / (1.0f + b)};
+        case ToneMapOperator::Filmic: {
+            auto filmic = [](float x) noexcept {
+                const float v = std::max(0.0f, x - 0.004f);
+                return (v * (6.2f * v + 0.5f)) / (v * (6.2f * v + 1.7f) + 0.06f);
+            };
+            // Uncharted/Jim Hejl approximation already includes ~gamma, convert back to linear
+            return {
+                srgbToLinearScalar(std::clamp(filmic(r), 0.0f, 1.0f)),
+                srgbToLinearScalar(std::clamp(filmic(g), 0.0f, 1.0f)),
+                srgbToLinearScalar(std::clamp(filmic(b), 0.0f, 1.0f))
+            };
+        }
+        case ToneMapOperator::LinearClamp:
+            return {std::clamp(r, 0.0f, 1.0f), std::clamp(g, 0.0f, 1.0f), std::clamp(b, 0.0f, 1.0f)};
+        case ToneMapOperator::AgX:
+        default: {
+            // Minimal AgX inset + sigmoid + outset
+            const float ir = 0.84247906f * r + 0.07843360f * g + 0.07922375f * b;
+            const float ig = 0.04232824f * r + 0.87846864f * g + 0.07916613f * b;
+            const float ib = 0.04237565f * r + 0.07843360f * g + 0.87914297f * b;
+            auto agxCurve = [](float x) noexcept {
+                const float l = std::clamp((std::log2(std::max(x, 1e-6f)) + 12.47393f) / 16.5f, 0.0f, 1.0f);
+                const float l2 = l * l;
+                const float l4 = l2 * l2;
+                const float y = 15.5f * l4 * l2 - 40.14f * l4 * l + 31.96f * l4 - 6.868f * l2 * l + 0.4298f * l2 + 0.1191f * l - 0.00232f;
+                return std::clamp(y, 0.0f, 1.0f);
+            };
+            const float cr = agxCurve(ir);
+            const float cg = agxCurve(ig);
+            const float cb = agxCurve(ib);
+            const float or_ =  1.19687900f * cr - 0.09802088f * cg - 0.09902974f * cb;
+            const float og_ = -0.05289685f * cr + 1.15190313f * cg - 0.09896118f * cb;
+            const float ob_ = -0.05297163f * cr - 0.09804345f * cg + 1.15107368f * cb;
+            return {
+                srgbToLinearScalar(std::clamp(or_, 0.0f, 1.0f)),
+                srgbToLinearScalar(std::clamp(og_, 0.0f, 1.0f)),
+                srgbToLinearScalar(std::clamp(ob_, 0.0f, 1.0f))
+            };
+        }
+    }
+}
+
+void separableGaussianRgb(std::vector<float>& buf,
+                          std::vector<float>& tmp,
+                          std::uint32_t w,
+                          std::uint32_t h,
+                          float sigmaX,
+                          float sigmaY) {
+    const int rx = std::clamp(static_cast<int>(std::ceil(sigmaX * 2.5f)), 0, 64);
+    const int ry = std::clamp(static_cast<int>(std::ceil(sigmaY * 2.5f)), 0, 64);
+
+    if (rx > 0) {
+        std::vector<float> kx(static_cast<std::size_t>(rx) * 2U + 1U, 0.0f);
+        float sum = 0.0f;
+        const float inv2s2 = 1.0f / (2.0f * sigmaX * sigmaX);
+        for (int i = -rx; i <= rx; ++i) {
+            const float val = std::exp(-static_cast<float>(i * i) * inv2s2);
+            kx[static_cast<std::size_t>(i + rx)] = val;
+            sum += val;
+        }
+        for (float& v : kx) v /= sum;
+
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                for (int i = -rx; i <= rx; ++i) {
+                    const int sx = std::clamp(static_cast<int>(x) + i, 0, static_cast<int>(w) - 1);
+                    const std::size_t idx = (static_cast<std::size_t>(y) * w + static_cast<std::size_t>(sx)) * 3U;
+                    const float wt = kx[static_cast<std::size_t>(i + rx)];
+                    r += buf[idx + 0U] * wt;
+                    g += buf[idx + 1U] * wt;
+                    b += buf[idx + 2U] * wt;
+                }
+                const std::size_t oidx = (static_cast<std::size_t>(y) * w + x) * 3U;
+                tmp[oidx + 0U] = r;
+                tmp[oidx + 1U] = g;
+                tmp[oidx + 2U] = b;
+            }
+        }
+    } else {
+        tmp = buf;
+    }
+
+    if (ry > 0) {
+        std::vector<float> ky(static_cast<std::size_t>(ry) * 2U + 1U, 0.0f);
+        float sum = 0.0f;
+        const float inv2s2 = 1.0f / (2.0f * sigmaY * sigmaY);
+        for (int i = -ry; i <= ry; ++i) {
+            const float val = std::exp(-static_cast<float>(i * i) * inv2s2);
+            ky[static_cast<std::size_t>(i + ry)] = val;
+            sum += val;
+        }
+        for (float& v : ky) v /= sum;
+
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                for (int i = -ry; i <= ry; ++i) {
+                    const int sy = std::clamp(static_cast<int>(y) + i, 0, static_cast<int>(h) - 1);
+                    const std::size_t idx = (static_cast<std::size_t>(sy) * w + x) * 3U;
+                    const float wt = ky[static_cast<std::size_t>(i + ry)];
+                    r += tmp[idx + 0U] * wt;
+                    g += tmp[idx + 1U] * wt;
+                    b += tmp[idx + 2U] * wt;
+                }
+                const std::size_t oidx = (static_cast<std::size_t>(y) * w + x) * 3U;
+                buf[oidx + 0U] = r;
+                buf[oidx + 1U] = g;
+                buf[oidx + 2U] = b;
+            }
+        }
+    } else {
+        buf = tmp;
+    }
+}
+
+} // namespace
+
+GpuImageHandle GraphicsHub::cmdPostProcess(GpuImageHandle input, const PostProcessConfig& config) {
+    if (impl_ == nullptr) {
+        throw std::runtime_error("GraphicsHub::cmdPostProcess: null hub");
+    }
+    if (!config.enabled) {
+        return input;
+    }
+    if (!impl_->pendingTasks.empty()) {
+        submitAndReclaim();
+    }
+    impl_->drainGpuWorker();
+    auto& srcSlot = impl_->getImageSlot(input);
+    if (srcSlot.lastSignalVal > 0) {
+        waitTimeline(srcSlot.lastSignalVal);
+        impl_->reclaimCompleted(false);
+    }
+
+    const std::uint32_t w = srcSlot.width;
+    const std::uint32_t h = srcSlot.height;
+    const std::size_t pixelCount = static_cast<std::size_t>(w) * h;
+
+    std::vector<float> linearRgba(pixelCount * 4U, 0.0f);
+    if (!srcSlot.rawLinearRgba32f.empty() && srcSlot.rawLinearRgba32f.size() == pixelCount * 4U) {
+        linearRgba = srcSlot.rawLinearRgba32f;
+    } else {
+        const auto srgbBytes = readbackRgba(input);
+        for (std::size_t i = 0; i < pixelCount; ++i) {
+            linearRgba[i * 4U + 0U] = srgbToLinearScalar(static_cast<float>(srgbBytes[i * 4U + 0U]) / 255.0f);
+            linearRgba[i * 4U + 1U] = srgbToLinearScalar(static_cast<float>(srgbBytes[i * 4U + 1U]) / 255.0f);
+            linearRgba[i * 4U + 2U] = srgbToLinearScalar(static_cast<float>(srgbBytes[i * 4U + 2U]) / 255.0f);
+            linearRgba[i * 4U + 3U] = static_cast<float>(srgbBytes[i * 4U + 3U]) / 255.0f;
+        }
+    }
+
+    std::vector<float> bloomBuf;
+    std::vector<float> glareBuf;
+    std::vector<float> tmpBuf;
+
+    if (config.bloomIntensity > 0.0f) {
+        bloomBuf.assign(pixelCount * 3U, 0.0f);
+        tmpBuf.assign(pixelCount * 3U, 0.0f);
+        const float thresh = std::max(0.0f, config.bloomThreshold);
+        const float knee = std::max(0.15f, thresh * 0.5f);
+        for (std::size_t i = 0; i < pixelCount; ++i) {
+            const float r = linearRgba[i * 4U + 0U];
+            const float g = linearRgba[i * 4U + 1U];
+            const float b = linearRgba[i * 4U + 2U];
+            const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            float soft = lum - thresh + knee;
+            soft = std::clamp(soft, 0.0f, 2.0f * knee);
+            soft = (soft * soft) / (4.0f * knee + 1e-6f);
+            const float contrib = std::max(soft, lum - thresh) / std::max(lum, 1e-6f);
+            if (contrib > 0.0f) {
+                bloomBuf[i * 3U + 0U] = r * contrib;
+                bloomBuf[i * 3U + 1U] = g * contrib;
+                bloomBuf[i * 3U + 2U] = b * contrib;
+            }
+        }
+        const float sigma = std::clamp(config.bloomRadiusPx * 0.45f, 1.0f, 24.0f);
+        separableGaussianRgb(bloomBuf, tmpBuf, w, h, sigma, sigma);
+    }
+
+    if (config.glareIntensity > 0.0f) {
+        glareBuf.assign(pixelCount * 3U, 0.0f);
+        if (tmpBuf.size() != pixelCount * 3U) {
+            tmpBuf.assign(pixelCount * 3U, 0.0f);
+        }
+        const float thresh = std::max(0.0f, config.glareThreshold);
+        for (std::size_t i = 0; i < pixelCount; ++i) {
+            const float r = linearRgba[i * 4U + 0U];
+            const float g = linearRgba[i * 4U + 1U];
+            const float b = linearRgba[i * 4U + 2U];
+            const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            if (lum > thresh) {
+                const float scale = (lum - thresh) / std::max(lum, 1e-6f);
+                glareBuf[i * 3U + 0U] = r * scale;
+                glareBuf[i * 3U + 1U] = g * scale;
+                glareBuf[i * 3U + 2U] = b * scale;
+            }
+        }
+        const float streakSigma = std::clamp(config.bloomRadiusPx * 1.3f, 2.0f, 32.0f);
+        separableGaussianRgb(glareBuf, tmpBuf, w, h, streakSigma, 0.8f);
+    }
+
+    const float exposureScale = std::exp2(config.exposureEv);
+    const float temp = std::clamp(config.temperature, -1.0f, 1.0f);
+    const float tint = std::clamp(config.tint, -1.0f, 1.0f);
+    const float wbR = std::max(0.2f, 1.0f + temp * 0.22f + tint * 0.08f);
+    const float wbG = std::max(0.2f, 1.0f - tint * 0.14f);
+    const float wbB = std::max(0.2f, 1.0f - temp * 0.22f + tint * 0.08f);
+
+    std::vector<std::uint8_t> outRgba(pixelCount * 4U, 255U);
+    auto sampleLin = [&](float fx, float fy, int ch) noexcept -> float {
+        const int ix = std::clamp(static_cast<int>(std::round(fx)), 0, static_cast<int>(w) - 1);
+        const int iy = std::clamp(static_cast<int>(std::round(fy)), 0, static_cast<int>(h) - 1);
+        return linearRgba[(static_cast<std::size_t>(iy) * w + static_cast<std::size_t>(ix)) * 4U + static_cast<std::size_t>(ch)];
+    };
+
+    for (std::uint32_t y = 0; y < h; ++y) {
+        const float ny = (static_cast<float>(y) + 0.5f) / static_cast<float>(h) * 2.0f - 1.0f;
+        for (std::uint32_t x = 0; x < w; ++x) {
+            const float nx = (static_cast<float>(x) + 0.5f) / static_cast<float>(w) * 2.0f - 1.0f;
+            const std::size_t p = static_cast<std::size_t>(y) * w + x;
+
+            float r = linearRgba[p * 4U + 0U];
+            float g = linearRgba[p * 4U + 1U];
+            float b = linearRgba[p * 4U + 2U];
+            const float a = linearRgba[p * 4U + 3U];
+
+            if (config.chromaticAberration > 0.0f) {
+                const float caShift = config.chromaticAberration * 0.012f * static_cast<float>(w);
+                r = sampleLin(static_cast<float>(x) + nx * caShift, static_cast<float>(y) + ny * caShift, 0);
+                b = sampleLin(static_cast<float>(x) - nx * caShift, static_cast<float>(y) - ny * caShift, 2);
+            }
+
+            if (!bloomBuf.empty()) {
+                r += bloomBuf[p * 3U + 0U] * config.bloomIntensity;
+                g += bloomBuf[p * 3U + 1U] * config.bloomIntensity;
+                b += bloomBuf[p * 3U + 2U] * config.bloomIntensity;
+            }
+            if (!glareBuf.empty()) {
+                r += glareBuf[p * 3U + 0U] * config.glareIntensity * 0.85f;
+                g += glareBuf[p * 3U + 1U] * config.glareIntensity * 0.95f;
+                b += glareBuf[p * 3U + 2U] * config.glareIntensity * 1.15f;
+            }
+
+            r *= exposureScale * wbR;
+            g *= exposureScale * wbG;
+            b *= exposureScale * wbB;
+
+            if (config.vignetteStrength > 0.0f) {
+                const float r2 = nx * nx + ny * ny;
+                const float vig = std::clamp(1.0f - config.vignetteStrength * 0.45f * r2, 0.0f, 1.0f);
+                r *= vig;
+                g *= vig;
+                b *= vig;
+            }
+
+            auto tm = applyTonemapCpu({r, g, b}, config.tonemap);
+            float sr = linearToSrgbScalar(tm[0]);
+            float sg = linearToSrgbScalar(tm[1]);
+            float sb = linearToSrgbScalar(tm[2]);
+
+            // Contrast around mid-gray
+            if (std::abs(config.contrast - 1.0f) > 1e-4f) {
+                sr = std::clamp((sr - 0.5f) * config.contrast + 0.5f, 0.0f, 1.0f);
+                sg = std::clamp((sg - 0.5f) * config.contrast + 0.5f, 0.0f, 1.0f);
+                sb = std::clamp((sb - 0.5f) * config.contrast + 0.5f, 0.0f, 1.0f);
+            }
+
+            // Saturation
+            if (std::abs(config.saturation - 1.0f) > 1e-4f) {
+                const float luma = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+                sr = std::clamp(luma + (sr - luma) * config.saturation, 0.0f, 1.0f);
+                sg = std::clamp(luma + (sg - luma) * config.saturation, 0.0f, 1.0f);
+                sb = std::clamp(luma + (sb - luma) * config.saturation, 0.0f, 1.0f);
+            }
+
+            // Deterministic photographic film grain
+            if (config.filmGrainStrength > 0.0f) {
+                std::uint32_t hsh = (x * 73856093U) ^ (y * 19349663U) ^ (config.filmGrainSeed * 83492791U);
+                hsh ^= (hsh >> 16U);
+                hsh *= 0x7feb352dU;
+                hsh ^= (hsh >> 15U);
+                hsh *= 0x846ca68bU;
+                hsh ^= (hsh >> 16U);
+                const float n = (static_cast<float>(hsh & 0xFFFFU) / 32767.5f - 1.0f) * config.filmGrainStrength;
+                sr = std::clamp(sr + n, 0.0f, 1.0f);
+                sg = std::clamp(sg + n, 0.0f, 1.0f);
+                sb = std::clamp(sb + n, 0.0f, 1.0f);
+            }
+
+            outRgba[p * 4U + 0U] = static_cast<std::uint8_t>(std::round(std::clamp(sr, 0.0f, 1.0f) * 255.0f));
+            outRgba[p * 4U + 1U] = static_cast<std::uint8_t>(std::round(std::clamp(sg, 0.0f, 1.0f) * 255.0f));
+            outRgba[p * 4U + 2U] = static_cast<std::uint8_t>(std::round(std::clamp(sb, 0.0f, 1.0f) * 255.0f));
+            outRgba[p * 4U + 3U] = static_cast<std::uint8_t>(std::round(std::clamp(a, 0.0f, 1.0f) * 255.0f));
+        }
+    }
+
+    const GpuImageHandle target = impl_->acquirePooledImage(w, h, 1);
+    auto& dstSlot = impl_->getImageSlot(target);
+    auto surface = impl_->wrapImageSurface(dstSlot);
+    if (!surface) {
+        throw std::runtime_error("GraphicsHub::cmdPostProcess: failed to wrap destination VkImage");
+    }
+    const SkImageInfo info = SkImageInfo::Make(static_cast<int>(w),
+                                               static_cast<int>(h),
+                                               kRGBA_8888_SkColorType,
+                                               kUnpremul_SkAlphaType);
+    const SkPixmap pixmap(info, outRgba.data(), static_cast<std::size_t>(w) * 4U);
+    surface->writePixels(pixmap, 0, 0);
+    impl_->syncImageLayoutFromSurface(dstSlot, surface.get());
+    impl_->grContext->flushAndSubmit(GrSyncCpu::kYes);
+    return target;
 }
 
 void applyThreePointStudioLighting(SceneSettings3D& settings) {

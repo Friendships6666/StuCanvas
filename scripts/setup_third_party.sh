@@ -82,7 +82,7 @@ echo "=== 2. Fetching pinned open-source third-party repositories ==="
 clone_pinned vulkan-headers https://github.com/KhronosGroup/Vulkan-Headers.git d277a0a3cda9c682708c93279f0c72cd6b0ae3f3
 clone_pinned vma https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git 0f1a757da579831283413295cc7f3b47eb521c77
 clone_pinned stb https://github.com/nothings/stb.git 6b5799bae8a1fe3792691ef4b72ae26434c3e799
-clone_pinned jolt https://github.com/jrouwe/JoltPhysics.git 7c06cfc25903844e2b9e1618bb7b107969f9b07
+clone_pinned jolt https://github.com/jrouwe/JoltPhysics.git 7c06cfc25903844e2b9e1618bb7b107969f9b607
 clone_pinned box2d https://github.com/erincatto/box2d.git a394b5b698e40bdd3e14f005018deb44d7630f6c
 clone_pinned ipc-toolkit https://github.com/ipc-sim/ipc-toolkit.git a0a5bbf8fe3dff1016c8f1d36561e7b2720674ec
 clone_pinned StuPlot https://github.com/Friendships6666/StuPlot.git 43720a246dbaf0f61e67171db806f758852b01d9

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 4.0)
 
 set(CMAKE_LINKER_TYPE MOLD CACHE STRING "Required linker")
-project(StuCanvasReborn VERSION 0.1.0 LANGUAGES C CXX CUDA)
+project(StuCanvasReborn VERSION 0.2.0 LANGUAGES C CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -108,6 +108,9 @@ add_compile_options(
 
 add_library(stucanvas_physics_solvers STATIC
     src/physics_solvers.cpp
+    src/physics_ipc.cpp
+    src/physics_character.cpp
+    src/physics_vehicle.cpp
 )
 target_include_directories(stucanvas_physics_solvers SYSTEM PRIVATE
     "${CMAKE_SOURCE_DIR}/third_party/nvflow/flow/include/nvflow"
@@ -164,6 +167,7 @@ add_library(stucanvas_modeling_kernels STATIC
     src/modeling_manifold.cpp
     src/modeling_openvdb.cpp
     src/modeling_sculpt.cpp
+    src/modeling_tetmesh.cpp
 )
 target_include_directories(stucanvas_modeling_kernels PRIVATE ${OpenCASCADE_INCLUDE_DIR} /usr/include/eigen3)
 target_compile_definitions(stucanvas_modeling_kernels PRIVATE CGAL_EIGEN3_ENABLED)
@@ -201,18 +205,18 @@ function(stucanvas_add_slang_stage SLANG_FILE STAGE ENTRY OUT_BASE SYMBOL_NAME)
     set(STUCANVAS_EXTRA_SHADER_HDRS "${STUCANVAS_EXTRA_SHADER_HDRS}" PARENT_SCOPE)
 endfunction()
 
-stucanvas_add_slang_stage("src/shaders/scanvas_sdf_points.slang" vertex vertexMain scanvas_sdf_points_vert kScanvasSdfPointsVertSpirv)
-stucanvas_add_slang_stage("src/shaders/scanvas_sdf_points.slang" fragment fragmentMain scanvas_sdf_points_frag kScanvasSdfPointsFragSpirv)
-stucanvas_add_slang_stage("src/shaders/scanvas_sdf_lines.slang" vertex vertexMain scanvas_sdf_lines_vert kScanvasSdfLinesVertSpirv)
-stucanvas_add_slang_stage("src/shaders/scanvas_sdf_lines.slang" fragment fragmentMain scanvas_sdf_lines_frag kScanvasSdfLinesFragSpirv)
-stucanvas_add_slang_stage("src/shaders/scanvas_mesh.slang" vertex vertexMain scanvas_mesh_vert kScanvasMeshVertSpirv)
-stucanvas_add_slang_stage("src/shaders/scanvas_mesh.slang" fragment fragmentMain scanvas_mesh_frag kScanvasMeshFragSpirv)
-stucanvas_add_slang_stage("src/shaders/scanvas_path_sample.slang" compute computeMain scanvas_path_sample kScanvasPathSampleSpirv)
+stucanvas_add_slang_stage("src/shaders/vector_sdf_points.slang" vertex vertexMain vector_sdf_points_vert kVectorSdfPointsVertSpirv)
+stucanvas_add_slang_stage("src/shaders/vector_sdf_points.slang" fragment fragmentMain vector_sdf_points_frag kVectorSdfPointsFragSpirv)
+stucanvas_add_slang_stage("src/shaders/vector_sdf_lines.slang" vertex vertexMain vector_sdf_lines_vert kVectorSdfLinesVertSpirv)
+stucanvas_add_slang_stage("src/shaders/vector_sdf_lines.slang" fragment fragmentMain vector_sdf_lines_frag kVectorSdfLinesFragSpirv)
+stucanvas_add_slang_stage("src/shaders/vector_mesh.slang" vertex vertexMain vector_mesh_vert kVectorMeshVertSpirv)
+stucanvas_add_slang_stage("src/shaders/vector_mesh.slang" fragment fragmentMain vector_mesh_frag kVectorMeshFragSpirv)
+stucanvas_add_slang_stage("src/shaders/vector_path_sample.slang" compute computeMain vector_path_sample kVectorPathSampleSpirv)
 set(VORTEX_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/vortex EXCLUDE_FROM_ALL)
 
-stucanvas_add_slang_stage("src/shaders/scanvas_path_fill.slang" vertex vertexMain scanvas_path_fill_vert kScanvasPathFillVertSpirv)
-stucanvas_add_slang_stage("src/shaders/scanvas_path_fill.slang" fragment fragmentMain scanvas_path_fill_frag kScanvasPathFillFragSpirv)
+stucanvas_add_slang_stage("src/shaders/vector_path_fill.slang" vertex vertexMain vector_path_fill_vert kVectorPathFillVertSpirv)
+stucanvas_add_slang_stage("src/shaders/vector_path_fill.slang" fragment fragmentMain vector_path_fill_frag kVectorPathFillFragSpirv)
 
 add_custom_command(
     OUTPUT ${STUCANVAS_BLEND_SPV} ${STUCANVAS_BLEND_HDR}
@@ -238,11 +242,28 @@ add_library(stucanvas
     src/stucanvas.modeling.cpp
     src/stucanvas.modeling.svgx.cpp
     src/stucanvas.modeling.vector_path.cpp
+    src/stucanvas.vortex.fbip.cpp
+    src/stucanvas.vector.fbip.cpp
+    src/stucanvas.svgx.fbip.cpp
+    src/stucanvas.render_object.cpp
     src/stucanvas.art.cpp
     src/stucanvas.svgx.cpp
+    src/stucanvas.shadow.cpp
+    src/stucanvas.shadow.art.cpp
+    src/stucanvas.shadow.viz.cpp
+    src/stucanvas.shadow.text.cpp
+    src/stucanvas.shadow.layout.cpp
+    src/stucanvas.shadow.svgx.cpp
     src/stucanvas.graphics.cpp
     src/stucanvas.sound.cpp
-    src/stucanvas.physics.cpp
+    src/stucanvas.storm.cpp
+    src/stucanvas.storm.fbip.cpp
+    src/stucanvas.storm.multiphysics.cpp
+    src/stucanvas.storm.liquid.cpp
+    src/stucanvas.storm.character.cpp
+    src/stucanvas.storm.vehicle.cpp
+    src/stucanvas.storm.fea.cpp
+    src/stucanvas.storm.bridge.cpp
     src/graphics_vma.cpp
     src/graphics_stb.cpp
     src/graphics_ffmpeg.cpp
@@ -259,9 +280,11 @@ target_sources(stucanvas
             src/stucanvas.modeling.cppm
             src/stucanvas.art.cppm
             src/stucanvas.svgx.cppm
+            src/stucanvas.shadow.cppm
             src/stucanvas.graphics.cppm
             src/stucanvas.sound.cppm
-            src/stucanvas.physics.cppm
+            src/stucanvas.storm.cppm
+            src/stucanvas.storm.bridge.cppm
 )
 set_source_files_properties(src/graphics_stb.cpp src/graphics_vma.cpp PROPERTIES COMPILE_FLAGS "-w")
 set_target_properties(stucanvas PROPERTIES CXX_SCAN_FOR_MODULES ON)
@@ -283,7 +306,55 @@ target_compile_definitions(stucanvas PRIVATE
     SK_GANESH
     SK_VULKAN
     STUCANVAS_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    STUCANVAS_PHYSICS_PLUGIN_DIR="${CMAKE_BINARY_DIR}/physics_plugins"
+    STUCANVAS_OPENFOAM_PREFIX="${CMAKE_SOURCE_DIR}/third_party/physics_deps/foam/usr"
+    STUCANVAS_CALCULIX_PREFIX="${CMAKE_SOURCE_DIR}/third_party/physics_deps/calculix/usr"
 )
+
+# Symbol-isolated RTLD_LOCAL C-ABI plugins for Chrono & OpenLB (zero Eigen/tinyxml2 ABI overlap).
+set(STUCANVAS_PHYSICS_DEPS "${CMAKE_SOURCE_DIR}/third_party/physics_deps" CACHE PATH "Local physics installation")
+if(EXISTS "${STUCANVAS_PHYSICS_DEPS}/install/lib/libChrono_core.so")
+    find_package(Eigen3 QUIET)
+    if(Eigen3_FOUND)
+        add_library(stucanvas_chrono_plugin MODULE src/plugins/chrono_plugin.cpp)
+        set_target_properties(stucanvas_chrono_plugin PROPERTIES
+            CXX_STANDARD 20
+            CXX_SCAN_FOR_MODULES OFF
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/physics_plugins"
+            BUILD_RPATH "${STUCANVAS_PHYSICS_DEPS}/install/lib"
+        )
+        target_include_directories(stucanvas_chrono_plugin SYSTEM PRIVATE "${STUCANVAS_PHYSICS_DEPS}/install/include")
+        target_compile_options(stucanvas_chrono_plugin PRIVATE -march=native -fvisibility=hidden -fvisibility-inlines-hidden)
+        target_link_options(stucanvas_chrono_plugin PRIVATE -Wl,--exclude-libs,ALL -Wl,--version-script=${CMAKE_SOURCE_DIR}/src/plugins/plugin_exports.lds)
+        target_link_libraries(stucanvas_chrono_plugin PRIVATE "${STUCANVAS_PHYSICS_DEPS}/install/lib/libChrono_core.so" Eigen3::Eigen)
+        add_dependencies(stucanvas stucanvas_chrono_plugin)
+    endif()
+endif()
+if(EXISTS "${STUCANVAS_PHYSICS_DEPS}/olb-1.9r0/build/lib/libolbcore.a")
+    add_library(stucanvas_olb_plugin MODULE src/plugins/openlb_plugin.cpp)
+    set_target_properties(stucanvas_olb_plugin PROPERTIES
+        CXX_STANDARD 20
+        CXX_SCAN_FOR_MODULES OFF
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/physics_plugins"
+    )
+    target_include_directories(stucanvas_olb_plugin SYSTEM PRIVATE
+        "${STUCANVAS_PHYSICS_DEPS}/olb-1.9r0/src"
+        "${STUCANVAS_PHYSICS_DEPS}/olb-1.9r0/external/tinyxml2"
+    )
+    target_compile_definitions(stucanvas_olb_plugin PRIVATE
+        PLATFORM_CPU_SISD
+        DEFAULT_FLOATING_POINT_TYPE=double
+        OLB_VERSION="1.9r0"
+    )
+    target_compile_options(stucanvas_olb_plugin PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+    target_link_options(stucanvas_olb_plugin PRIVATE -Wl,--exclude-libs,ALL -Wl,--version-script=${CMAKE_SOURCE_DIR}/src/plugins/plugin_exports.lds)
+    target_link_libraries(stucanvas_olb_plugin PRIVATE
+        "${STUCANVAS_PHYSICS_DEPS}/olb-1.9r0/build/lib/libolbcore.a"
+        "${STUCANVAS_PHYSICS_DEPS}/olb-1.9r0/external/lib/libtinyxml2.a"
+        z
+    )
+    add_dependencies(stucanvas stucanvas_olb_plugin)
+endif()
 
 set(STUCANVAS_SKIA_OUT "${CMAKE_SOURCE_DIR}/third_party/skia/out/Release")
 add_library(stucanvas_imgui STATIC
@@ -330,6 +401,7 @@ target_link_libraries(stucanvas
         freetype
         expat
         z
+        zstd
         png16
         icuuc
         icui18n
@@ -378,9 +450,27 @@ if(STUCANVAS_BUILD_TESTS)
     target_link_libraries(stucanvas_modeling_tests PRIVATE stucanvas)
     add_test(NAME stucanvas.modeling COMMAND stucanvas_modeling_tests)
 
+    add_executable(stucanvas_ai_modeling_tests tests/ai_modeling.cpp)
+    target_compile_options(stucanvas_ai_modeling_tests PRIVATE -UNDEBUG)
+    target_link_libraries(stucanvas_ai_modeling_tests PRIVATE stucanvas)
+    add_test(NAME stucanvas.ai_modeling COMMAND stucanvas_ai_modeling_tests)
+    add_test(NAME stucanvas.ai_api COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ai_api.py)
+    set(ai_examples "${CMAKE_CURRENT_BINARY_DIR}/ai_examples.cpp")
+    add_custom_command(OUTPUT "${ai_examples}"
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/ai_recipes.py "${ai_examples}"
+        DEPENDS ai_api.py scripts/ai_symbols.py tests/ai_recipes.py VERBATIM)
+    add_library(stucanvas_ai_examples OBJECT "${ai_examples}")
+    target_link_libraries(stucanvas_ai_examples PRIVATE stucanvas)
+    add_dependencies(stucanvas_ai_modeling_tests stucanvas_ai_examples)
+
     add_executable(stucanvas_designated_init_tests tests/designated_init_tests.cpp)
     target_link_libraries(stucanvas_designated_init_tests PRIVATE stucanvas)
     add_test(NAME stucanvas.designated_init COMMAND stucanvas_designated_init_tests)
+
+    add_executable(stucanvas_shadow_tests tests/shadow_tests.cpp)
+    target_compile_options(stucanvas_shadow_tests PRIVATE -UNDEBUG)
+    target_link_libraries(stucanvas_shadow_tests PRIVATE stucanvas)
+    add_test(NAME stucanvas.shadow COMMAND stucanvas_shadow_tests)
 
     add_executable(stucanvas_svgx_write_preview tests/svgx_write_preview.cpp)
     target_link_libraries(stucanvas_svgx_write_preview PRIVATE stucanvas)
@@ -443,6 +533,29 @@ if(STUCANVAS_BUILD_TESTS)
 
     add_executable(stucanvas_vortex_v8_engine_benchmark tests/vortex_v8_engine_benchmark.cpp)
     target_link_libraries(stucanvas_vortex_v8_engine_benchmark PRIVATE stucanvas)
+    add_executable(stucanvas_cloth_tests tests/cloth_contact.cpp)
+    target_compile_options(stucanvas_cloth_tests PRIVATE -UNDEBUG)
+    target_link_libraries(stucanvas_cloth_tests PRIVATE stucanvas)
+    add_test(NAME stucanvas.cloth COMMAND stucanvas_cloth_tests)
+    option(STUCANVAS_MULTIPHYSICS "Run the six-backend physics slice" OFF)
+    if(STUCANVAS_MULTIPHYSICS)
+        add_subdirectory(tests/multiphysics)
+    endif()
+
+    add_executable(stucanvas_flag EXCLUDE_FROM_ALL tests/flag.cpp)
+    target_link_libraries(stucanvas_flag PRIVATE stucanvas)
+    add_executable(stucanvas_lilac EXCLUDE_FROM_ALL tests/lilac.cpp)
+    target_link_libraries(stucanvas_lilac PRIVATE stucanvas)
+    add_executable(stucanvas_v8studio EXCLUDE_FROM_ALL tests/v8studio.cpp)
+    target_link_libraries(stucanvas_v8studio PRIVATE stucanvas)
+
+    find_library(STUCANVAS_CAIRO_LIBRARY cairo)
+    find_path(STUCANVAS_CAIRO_INCLUDE_DIR cairo/cairo.h)
+    if(STUCANVAS_CAIRO_LIBRARY AND STUCANVAS_CAIRO_INCLUDE_DIR)
+        add_executable(stucanvas_shanghai EXCLUDE_FROM_ALL tests/shanghai.cpp)
+        target_include_directories(stucanvas_shanghai PRIVATE ${STUCANVAS_CAIRO_INCLUDE_DIR})
+        target_link_libraries(stucanvas_shanghai PRIVATE stucanvas ${STUCANVAS_CAIRO_LIBRARY})
+    endif()
 
     add_executable(stucanvas_vortex_gltf_render third_party/vortex/tests/gltf_render_cli.cpp)
     target_include_directories(stucanvas_vortex_gltf_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)

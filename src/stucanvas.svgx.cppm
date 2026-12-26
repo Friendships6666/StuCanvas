@@ -260,7 +260,7 @@ struct SvgXSkiaAttrs {
     SvgXDropShadow dropShadow{};
     SvgXMorphology morphology{};
     SvgXMagnifier magnifier{};
-    SvgXConvolveMatrix convolveMatrix{};
+    SvgXConvolveMatrix convolveMatrix;
     std::optional<SvgXRect> imageFilterCrop{};
 
     // MaskFilter

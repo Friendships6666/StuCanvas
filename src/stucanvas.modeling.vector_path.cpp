@@ -157,14 +157,14 @@ svgx::SvgXTransform compose(const svgx::SvgXTransform& a, const svgx::SvgXTransf
 }
 
 double opacity(double alpha) {
-    if (!std::isfinite(alpha)) throw std::invalid_argument("SvgXToSCanvas: opacity must be finite");
+    if (!std::isfinite(alpha)) throw std::invalid_argument("SvgXToVector: opacity must be finite");
     return std::clamp(alpha, 0.0, 1.0);
 }
 
 std::optional<svgx::SvgXColor> solidPaint(bool present, const svgx::SvgXPaint& paint, double alpha) {
     if (!present || paint.kind == svgx::SvgXPaintKind::None || alpha == 0) return std::nullopt;
     if (paint.kind != svgx::SvgXPaintKind::Color) {
-        throw std::invalid_argument("SvgXToSCanvas: only solid path colors are supported");
+        throw std::invalid_argument("SvgXToVector: only solid path colors are supported");
     }
     auto color = paint.color;
     color.a = static_cast<std::uint8_t>(std::lround(color.a * alpha * opacity(paint.opacity)));
@@ -186,7 +186,7 @@ VectorPathSegment convert(const svgx::SvgXPathSegment& source, const svgx::SvgXT
         .p1 = point(source.x1, source.y1), .weight = source.weight};
     case Verb::Close: return {.verb = VectorPathVerb::Close};
     }
-    throw std::invalid_argument("SvgXToSCanvas: invalid path verb");
+    throw std::invalid_argument("SvgXToVector: invalid path verb");
 }
 
 std::vector<VectorPathSegment> closeForFill(const std::vector<VectorPathSegment>& segments, bool& changed) {
@@ -207,7 +207,7 @@ std::vector<VectorPathSegment> closeForFill(const std::vector<VectorPathSegment>
     return result;
 }
 
-void appendPath(SCanvasAsset& out, const svgx::SvgXPath& path, const svgx::SvgXTransform& transform, double alpha) {
+void appendPath(VectorAsset& out, const svgx::SvgXPath& path, const svgx::SvgXTransform& transform, double alpha) {
     if (!path.visible || path.segments.empty()) return;
     const double strokeScale = 0.5 * (std::hypot(transform.sx, transform.ky) + std::hypot(transform.kx, transform.sy));
     VectorPathStyle style{
@@ -221,7 +221,7 @@ void appendPath(SCanvasAsset& out, const svgx::SvgXPath& path, const svgx::SvgXT
     };
     if (!style.fill && !style.stroke) return;
     if (style.stroke && !path.stroke.dasharray.empty()) {
-        throw std::invalid_argument("SvgXToSCanvas: dashed strokes are not supported");
+        throw std::invalid_argument("SvgXToVector: dashed strokes are not supported");
     }
     std::vector<VectorPathSegment> segments;
     segments.reserve(path.segments.size());
@@ -264,13 +264,13 @@ void appendPath(SCanvasAsset& out, const svgx::SvgXPath& path, const svgx::SvgXT
     }
 }
 
-void appendNode(SCanvasAsset& out, const svgx::SvgXNode& node, const svgx::SvgXTransform& parent, double alpha) {
+void appendNode(VectorAsset& out, const svgx::SvgXNode& node, const svgx::SvgXTransform& parent, double alpha) {
     alpha *= opacity(node.skia.alpha);
     if (alpha == 0) return;
     if (const auto* path = node.tryPath(); path && !path->visible) return;
     if (node.skia.blendMode != svgx::SvgXBlendMode::SrcOver || node.skia.trimPath.enabled ||
         node.skia.clipRRect.enabled) {
-        throw std::invalid_argument("SvgXToSCanvas: blend modes, trimmed paths and rounded clips are not supported");
+        throw std::invalid_argument("SvgXToVector: blend modes, trimmed paths and rounded clips are not supported");
     }
     const auto* group = node.tryGroup();
     if (const auto* text = node.tryText()) group = &text->flattened;
@@ -279,7 +279,7 @@ void appendNode(SCanvasAsset& out, const svgx::SvgXNode& node, const svgx::SvgXT
         if (alpha == 0) return;
         if (group->clipPath.present || group->mask.present || !group->filters.empty() ||
             group->blendMode != svgx::SvgXBlendMode::SrcOver) {
-            throw std::invalid_argument("SvgXToSCanvas: group clips, masks, filters and blend modes are not supported");
+            throw std::invalid_argument("SvgXToVector: group clips, masks, filters and blend modes are not supported");
         }
         const auto transform = compose(parent, group->transform);
         std::vector<const svgx::SvgXNode*> ordered;
@@ -290,24 +290,23 @@ void appendNode(SCanvasAsset& out, const svgx::SvgXNode& node, const svgx::SvgXT
     } else if (const auto* path = node.tryPath()) {
         appendPath(out, *path, parent, alpha);
     } else {
-        throw std::invalid_argument("SvgXToSCanvas: raster images are not supported");
+        throw std::invalid_argument("SvgXToVector: raster images are not supported");
     }
 }
 
 } // namespace
 
-SCanvasAsset buildVectorPaths(const VectorPath3dDesc& desc) {
-    SCanvasAsset out;
+VectorAsset buildVectorPaths(const VectorPath3dDesc& desc) {
+    VectorAsset out;
     out.draws.push_back(makeDraw(desc.segments, desc.style, desc.coplanarTolerance));
     return out;
 }
 
-SCanvasAsset buildVectorPathsFromSvgX(const svgx::SvgXDocument& doc, const SvgXToSCanvasDesc&) {
+VectorAsset buildVectorPathsFromSvgX(const svgx::SvgXDocument& doc, const SvgXToVectorDesc&) {
     if (!std::isfinite(doc.width) || !std::isfinite(doc.height) || doc.width < 0 || doc.height < 0) {
-        throw std::invalid_argument("SvgXToSCanvas: invalid canvas size");
+        throw std::invalid_argument("SvgXToVector: invalid canvas size");
     }
-    SCanvasAsset out;
-    out.svgxCanvasSize = std::array{doc.width, doc.height};
+    VectorAsset out;
     appendNode(out, doc.root, {}, 1.0);
     return out;
 }
@@ -335,9 +334,9 @@ svgx::SvgXColor fadeColor(svgx::SvgXColor color, double factor) {
 
 } // namespace
 
-SCanvasAsset applySCanvasWriteAnimation(const SCanvasAsset& source, double progress,
-                                       const SvgXWriteAnimationConfig& config) {
-    SCanvasAsset out = source;
+VectorAsset applyVectorWriteAnimation(const VectorAsset& source, double progress,
+                                      const SvgXWriteAnimationConfig& config) {
+    VectorAsset out = source;
     const auto count = static_cast<std::size_t>(std::count_if(out.draws.begin(), out.draws.end(),
         [](const auto& draw) { return !draw.continuesWritePath; }));
     const double global = config.reverse ? 1.0 - progress : progress;

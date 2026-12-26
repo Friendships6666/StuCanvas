@@ -33,7 +33,13 @@ int main() {
         throw std::runtime_error("Unexpected PCM size");
     }
 
-    // 4. Physics world construction smoke check
-    stucanvas::physics::PhysicsWorld3D physics;
+    // 4. Storm physics & Shadow UI smoke check
+    stucanvas::storm::PhysicsWorld3D physics;
     (void)physics;
+    const auto uiDoc = stucanvas::shadow::Column(
+        stucanvas::shadow::Text("SDK OK")
+    ).compile({.widthPx = 320.0, .heightPx = 120.0});
+    if (uiDoc.width <= 0.0 || uiDoc.height <= 0.0) {
+        throw std::runtime_error("Unexpected Shadow UI compile result");
+    }
 }

@@ -1,4 +1,4 @@
-// Raw path commands are expanded on the GPU into the SCanvas line-buffer ABI.
+// Raw path commands are expanded on the GPU into the Vector line-buffer ABI.
 struct PathCommand {
     float4 previous;
     float4 startAndVerb;

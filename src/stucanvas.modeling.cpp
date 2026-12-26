@@ -16,6 +16,7 @@ module;
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -395,11 +396,90 @@ Mat4d Mat4d::operator*(const Mat4d& rhs) const noexcept {
 // Mesh3d Factories
 // ============================================================================
 
+Point3d Bounds3d::center() const noexcept {
+    return {.x = std::midpoint(minimum.x, maximum.x), .y = std::midpoint(minimum.y, maximum.y),
+            .z = std::midpoint(minimum.z, maximum.z)};
+}
+
+Point3d Bounds3d::size() const noexcept {
+    return {.x = maximum.x - minimum.x, .y = maximum.y - minimum.y, .z = maximum.z - minimum.z};
+}
+
+Bounds3d Mesh3d::bounds() const {
+    Bounds3d b{};
+    if (empty()) return b;
+    for (std::size_t i = 0; i + 2 < readData().positions.size(); i += 3) {
+        const auto p = pendingTransform_.transformPoint(
+            {.x = readData().positions[i], .y = readData().positions[i + 1], .z = readData().positions[i + 2]});
+        if (i == 0) b.minimum = b.maximum = p;
+        b.minimum.x = std::min(b.minimum.x, p.x);
+        b.minimum.y = std::min(b.minimum.y, p.y);
+        b.minimum.z = std::min(b.minimum.z, p.z);
+        b.maximum.x = std::max(b.maximum.x, p.x);
+        b.maximum.y = std::max(b.maximum.y, p.y);
+        b.maximum.z = std::max(b.maximum.z, p.z);
+    }
+    return b;
+}
+
+Bounds3d Brep3d::bounds() const {
+    if (empty()) return {};
+    double lo[3]{}, hi[3]{};
+    checkStatus(sc_occt_bounds(shape_->id, lo, hi), "Brep3d::bounds");
+    return {.minimum = {.x = lo[0], .y = lo[1], .z = lo[2]},
+            .maximum = {.x = hi[0], .y = hi[1], .z = hi[2]}};
+}
+
+namespace {
+Point3d placementDelta(Point3d center, Point3d target) {
+    const Point3d delta{.x = target.x - center.x, .y = target.y - center.y, .z = target.z - center.z};
+    if (!std::isfinite(delta.x) || !std::isfinite(delta.y) || !std::isfinite(delta.z))
+        throw std::invalid_argument("placeAt: expected a finite translation");
+    return delta;
+}
+}
+
+Mesh3d Mesh3d::placeAt(this Mesh3d self, Point3d target) {
+    const auto delta = placementDelta(self.center(), target);
+    return std::move(self).translate(delta);
+}
+
+Brep3d Brep3d::placeAt(this Brep3d self, Point3d target) {
+    const auto delta = placementDelta(self.center(), target);
+    return std::move(self).translate(delta);
+}
+
+MeshInspection3d Mesh3d::inspect() const {
+    if (empty()) return {};
+    MeshInspection3d report{.bounds = bounds(), .vertices = vertexCount(), .triangles = triangleCount(),
+                            .validation = validate()};
+    const auto& v = report.validation;
+    if (v.valid && v.closed && !v.selfIntersecting) report.metrics = measure();
+    return report;
+}
+
+BrepInspection3d Brep3d::inspect() const {
+    return {.bounds = bounds(), .topology = stats(), .metrics = measure()};
+}
+
+Brep3d Brep3d::roundedBox(Point3d size, double radius, bool centered) {
+    if (!std::isfinite(size.x) || !std::isfinite(size.y) || !std::isfinite(size.z) ||
+        !(radius > 0.0 && radius < 0.5 * std::min({size.x, size.y, size.z})))
+        throw std::invalid_argument("roundedBox: finite dimensions and 0 < radius < half the shortest side required");
+    return box(size, centered).fillet(radius);
+}
+
+Mesh3d Mesh3d::roundedBox(Point3d size, double radius, bool centered, double angularToleranceRadians) {
+    if (!(angularToleranceRadians > 0 && angularToleranceRadians <= std::numbers::pi))
+        throw std::invalid_argument("roundedBox: angular tolerance must be in (0, pi]");
+    return Brep3d::roundedBox(size, radius, centered).tessellate(radius * 0.05, angularToleranceRadians);
+}
+
 Mesh3d Mesh3d::box(Point3d size, bool centered) {
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_primitive_cube(size.x, size.y, size.z, centered ? 1 : 0, &g.buf), "Mesh3d::box");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -421,7 +501,7 @@ Mesh3d Mesh3d::sphere(double radius, int segments) {
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_primitive_sphere(radius, segments, &g.buf), "Mesh3d::sphere");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -429,7 +509,7 @@ Mesh3d Mesh3d::cylinder(double radius, double height, int segments, bool centere
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_primitive_cylinder(height, radius, radius, segments, centered ? 1 : 0, &g.buf), "Mesh3d::cylinder");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -437,7 +517,7 @@ Mesh3d Mesh3d::cone(double radiusA, double radiusB, double height, int segments,
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_primitive_cylinder(height, radiusA, radiusB, segments, centered ? 1 : 0, &g.buf), "Mesh3d::cone");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -445,7 +525,7 @@ Mesh3d Mesh3d::torus(double majorRadius, double minorRadius, int segments) {
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_primitive_torus(majorRadius, minorRadius, segments, &g.buf), "Mesh3d::torus");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -457,7 +537,7 @@ Mesh3d Mesh3d::screw(double length, double majorRadius, double minorRadius, doub
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_primitive_screw(length, majorRadius, minorRadius, pitch, segments, centered ? 1 : 0, &g.buf), "Mesh3d::screw");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -465,7 +545,7 @@ Mesh3d Mesh3d::icosphere(double radius, int subdivisions) {
     Mesh3d out;
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_art_icosphere_mesh3(radius, static_cast<std::uint32_t>(std::max(0, subdivisions)), 0.0, 0.0, 0.0, &g.buf), "Mesh3d::icosphere");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -473,7 +553,7 @@ Mesh3d Mesh3d::grid(double sizeX, double sizeY, int segX, int segY) {
     Mesh3d out;
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_art_grid_mesh3(sizeX, sizeY, static_cast<std::uint32_t>(std::max(1, segX)), static_cast<std::uint32_t>(std::max(1, segY)), &g.buf), "Mesh3d::grid");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -481,7 +561,7 @@ Mesh3d Mesh3d::capsule(double radius, double height, int segments) {
     Mesh3d out;
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_art_capsule_mesh3(radius, height, static_cast<std::uint32_t>(std::max(4, segments)), 2U, &g.buf), "Mesh3d::capsule");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -489,7 +569,7 @@ Mesh3d Mesh3d::platonic(PlatonicKind kind, double radius) {
     Mesh3d out;
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_cgal_platonic_mesh3(static_cast<std::uint8_t>(kind), radius, 0.0, 0.0, 0.0, &g.buf), "Mesh3d::platonic");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -497,8 +577,8 @@ Mesh3d Mesh3d::patch(const Patch3d& p, int uSeg, int vSeg) {
     const int nu = std::max(1, uSeg);
     const int nv = std::max(1, vSeg);
     Mesh3d out;
-    out.positions_.reserve(static_cast<std::size_t>((nu + 1) * (nv + 1)) * 3U);
-    out.indices_.reserve(static_cast<std::size_t>(nu * nv) * 6U);
+    out.mutableData().positions.reserve(static_cast<std::size_t>((nu + 1) * (nv + 1)) * 3U);
+    out.mutableData().indices.reserve(static_cast<std::size_t>(nu * nv) * 6U);
     for (int iv = 0; iv <= nv; ++iv) {
         const double v = static_cast<double>(iv) / static_cast<double>(nv);
         for (int iu = 0; iu <= nu; ++iu) {
@@ -507,9 +587,9 @@ Mesh3d Mesh3d::patch(const Patch3d& p, int uSeg, int vSeg) {
             const double w1 = u * (1.0 - v);
             const double w2 = u * v;
             const double w3 = (1.0 - u) * v;
-            out.positions_.push_back(w0 * p.p0.x + w1 * p.p1.x + w2 * p.p2.x + w3 * p.p3.x);
-            out.positions_.push_back(w0 * p.p0.y + w1 * p.p1.y + w2 * p.p2.y + w3 * p.p3.y);
-            out.positions_.push_back(w0 * p.p0.z + w1 * p.p1.z + w2 * p.p2.z + w3 * p.p3.z);
+            out.mutableData().positions.push_back(w0 * p.p0.x + w1 * p.p1.x + w2 * p.p2.x + w3 * p.p3.x);
+            out.mutableData().positions.push_back(w0 * p.p0.y + w1 * p.p1.y + w2 * p.p2.y + w3 * p.p3.y);
+            out.mutableData().positions.push_back(w0 * p.p0.z + w1 * p.p1.z + w2 * p.p2.z + w3 * p.p3.z);
         }
     }
     const std::uint32_t stride = static_cast<std::uint32_t>(nu + 1);
@@ -519,8 +599,8 @@ Mesh3d Mesh3d::patch(const Patch3d& p, int uSeg, int vSeg) {
             const std::uint32_t b = a + 1;
             const std::uint32_t c = a + stride;
             const std::uint32_t d = c + 1;
-            out.indices_.push_back(a); out.indices_.push_back(b); out.indices_.push_back(d);
-            out.indices_.push_back(a); out.indices_.push_back(d); out.indices_.push_back(c);
+            out.mutableData().indices.push_back(a); out.mutableData().indices.push_back(b); out.mutableData().indices.push_back(d);
+            out.mutableData().indices.push_back(a); out.mutableData().indices.push_back(d); out.mutableData().indices.push_back(c);
         }
     }
     return out;
@@ -528,20 +608,20 @@ Mesh3d Mesh3d::patch(const Patch3d& p, int uSeg, int vSeg) {
 
 Mesh3d Mesh3d::fromRaw(std::vector<double> positionsXyz, std::vector<std::uint32_t> triangleIndices) {
     Mesh3d out;
-    out.positions_ = std::move(positionsXyz);
-    out.indices_ = std::move(triangleIndices);
+    out.mutableData().positions = std::move(positionsXyz);
+    out.mutableData().indices = std::move(triangleIndices);
     return out;
 }
 
 Mesh3d Mesh3d::fromRaw(std::span<const Point3d> positions, std::span<const std::uint32_t> triangleIndices) {
     Mesh3d out;
-    out.positions_.reserve(positions.size() * 3U);
+    out.mutableData().positions.reserve(positions.size() * 3U);
     for (const auto& p : positions) {
-        out.positions_.push_back(p.x);
-        out.positions_.push_back(p.y);
-        out.positions_.push_back(p.z);
+        out.mutableData().positions.push_back(p.x);
+        out.mutableData().positions.push_back(p.y);
+        out.mutableData().positions.push_back(p.z);
     }
-    out.indices_.assign(triangleIndices.begin(), triangleIndices.end());
+    out.mutableData().indices.assign(triangleIndices.begin(), triangleIndices.end());
     return out;
 }
 
@@ -559,7 +639,7 @@ Mesh3d Mesh3d::fromImplicit(const ScalarImplicit3DFunc& fn, Point3d boundsMin, P
         eval, &ctx,
         boundsMin.x, boundsMax.x, boundsMin.y, boundsMax.y, boundsMin.z, boundsMax.z,
         edgeLen, 0.0, 1e-4, &g.buf), "Mesh3d::fromImplicit(scalar)");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -590,7 +670,7 @@ Mesh3d Mesh3d::fromParametric(const ScalarParametric3DFunc& fn, double uMin, dou
         static_cast<std::uint32_t>(std::max(2, vSeg)),
         0.01, &g.buf), "Mesh3d::fromParametric");
     Mesh3d out;
-    assignFromOcctBuffer(g.buf, out.positions_, out.indices_);
+    assignFromOcctBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -613,7 +693,7 @@ Mesh3d Mesh3d::extrudeCircle(double radius, double height, int segments) {
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_extrude_circle(radius, height, segments, &g.buf), "Mesh3d::extrudeCircle");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -621,7 +701,7 @@ Mesh3d Mesh3d::extrudeRectangle(double sizeX, double sizeY, double height, bool 
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_extrude_square(sizeX, sizeY, height, centered ? 1 : 0, &g.buf), "Mesh3d::extrudeRectangle");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -635,15 +715,64 @@ Mesh3d Mesh3d::extrudePolygon(std::span<const Point2d> polygon, double height, b
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_extrude_polygon2(xy.data(), polygon.size(), height, centered ? 1 : 0, &g.buf), "Mesh3d::extrudePolygon");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
+}
+
+namespace {
+std::vector<double> revolutionProfile(std::span<const Point2d> points, double angleDeg) {
+    if (!(angleDeg > 0 && angleDeg <= 360))
+        throw std::invalid_argument("revolvePolygon: angle must be in (0, 360] degrees");
+    if (points.size() > 1 && points.front().x == points.back().x && points.front().y == points.back().y)
+        points = points.first(points.size() - 1);
+    if (points.size() < 3) throw std::invalid_argument("revolvePolygon: need at least three points");
+    std::vector<double> xy;
+    xy.reserve(points.size() * 2);
+    auto previous = points.back();
+    double twiceArea = 0;
+    for (const auto p : points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || p.x < 0 ||
+            (previous.x == p.x && previous.y == p.y))
+            throw std::invalid_argument("revolvePolygon: expected finite points, nonnegative radii and nonzero edges");
+        twiceArea += (previous.x - points.front().x) * (p.y - points.front().y) -
+                     (previous.y - points.front().y) * (p.x - points.front().x);
+        previous = p;
+    }
+    if (!std::isfinite(twiceArea) || twiceArea == 0)
+        throw std::invalid_argument("revolvePolygon: degenerate profile");
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const auto p = points[twiceArea > 0 ? i : points.size() - 1 - i];
+        xy.push_back(p.x);
+        xy.push_back(p.y);
+    }
+    return xy;
+}
+}
+
+Mesh3d Mesh3d::revolvePolygon(std::span<const Point2d> profile, double angleDeg, int segments) {
+    if (segments < 3) throw std::invalid_argument("revolvePolygon: need at least three segments");
+    const auto xy = revolutionProfile(profile, angleDeg);
+    Mesh3d out;
+    ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
+    checkStatus(sc_manifold_revolve_polygon(xy.data(), xy.size() / 2, segments, angleDeg, &g.buf),
+                "Mesh3d::revolvePolygon");
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
+    return out;
+}
+
+Brep3d Brep3d::revolvePolygon(std::span<const Point2d> profile, double angleDeg) {
+    const auto xy = revolutionProfile(profile, angleDeg);
+    std::uint32_t id = 0;
+    checkStatus(sc_occt_revolve_polygon(xy.data(), xy.size() / 2, angleDeg * kDegToRad, &id),
+                "Brep3d::revolvePolygon");
+    return Brep3d(wrapOcctShape(id));
 }
 
 Mesh3d Mesh3d::revolveCircle(Point2d center, double radius, double angleDeg, int segments) {
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_revolve_circle(center.x, center.y, radius, segments, angleDeg, &g.buf), "Mesh3d::revolveCircle");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -651,7 +780,7 @@ Mesh3d Mesh3d::revolveRectangle(Rectangle2d rect, double angleDeg, int segments)
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_revolve_rectangle(rect.minimum.x, rect.minimum.y, rect.maximum.x, rect.maximum.y, segments, angleDeg, &g.buf), "Mesh3d::revolveRectangle");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -891,7 +1020,7 @@ Mesh3d Mesh3d::triangulate2d(std::span<const std::vector<Point2d>> rings) {
     Mesh3d out;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_triangulate_polygons2(xy.data(), counts.data(), static_cast<std::uint32_t>(counts.size()), &g.buf), "Mesh3d::triangulate2d");
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -920,26 +1049,50 @@ Mesh3d Mesh3d::triangulate3d(std::span<const Point3d> polygon) {
         rings[0].push_back({d.x * u.x + d.y * u.y + d.z * u.z, d.x * v.x + d.y * v.y + d.z * v.z});
     }
     Mesh3d out = triangulate2d(rings);
-    for (std::size_t i = 0; i + 2 < out.positions_.size(); i += 3) {
-        const double px = out.positions_[i];
-        const double py = out.positions_[i + 1];
-        out.positions_[i] = o.x + px * u.x + py * v.x;
-        out.positions_[i + 1] = o.y + px * u.y + py * v.y;
-        out.positions_[i + 2] = o.z + px * u.z + py * v.z;
+    for (std::size_t i = 0; i + 2 < out.mutableData().positions.size(); i += 3) {
+        const double px = out.mutableData().positions[i];
+        const double py = out.mutableData().positions[i + 1];
+        out.mutableData().positions[i] = o.x + px * u.x + py * v.x;
+        out.mutableData().positions[i + 1] = o.y + px * u.y + py * v.y;
+        out.mutableData().positions[i + 2] = o.z + px * u.z + py * v.z;
     }
     return out;
 }
 
 Mesh3d Mesh3d::merge(std::span<const Mesh3d> meshes) {
     Mesh3d out;
+    bool anyUvs = false;
+    bool anyColors = false;
+    for (const auto& m : meshes) {
+        if (m.empty()) continue;
+        const std::size_t vCount = m.readData().positions.size() / 3U;
+        if (m.readData().uvs.size() == vCount * 2U) anyUvs = true;
+        if (m.readData().vertexColors.size() == vCount * 4U) anyColors = true;
+    }
+    auto& dst = out.mutableData();
     for (const auto& m : meshes) {
         if (m.empty()) continue;
         const auto pos = m.positions();
-        const std::uint32_t baseVertex = static_cast<std::uint32_t>(out.positions_.size() / 3U);
-        out.positions_.insert(out.positions_.end(), pos.begin(), pos.end());
-        out.indices_.reserve(out.indices_.size() + m.indices_.size());
-        for (const std::uint32_t idx : m.indices_) {
-            out.indices_.push_back(baseVertex + idx);
+        const std::size_t vCount = pos.size() / 3U;
+        const std::uint32_t baseVertex = static_cast<std::uint32_t>(dst.positions.size() / 3U);
+        dst.positions.insert(dst.positions.end(), pos.begin(), pos.end());
+        if (anyUvs) {
+            if (m.readData().uvs.size() == vCount * 2U) {
+                dst.uvs.insert(dst.uvs.end(), m.readData().uvs.begin(), m.readData().uvs.end());
+            } else {
+                dst.uvs.insert(dst.uvs.end(), vCount * 2U, 0.0f);
+            }
+        }
+        if (anyColors) {
+            if (m.readData().vertexColors.size() == vCount * 4U) {
+                dst.vertexColors.insert(dst.vertexColors.end(), m.readData().vertexColors.begin(), m.readData().vertexColors.end());
+            } else {
+                dst.vertexColors.insert(dst.vertexColors.end(), vCount * 4U, 1.0f);
+            }
+        }
+        dst.indices.reserve(dst.indices.size() + m.readData().indices.size());
+        for (const std::uint32_t idx : m.readData().indices) {
+            dst.indices.push_back(baseVertex + idx);
         }
     }
     return out;
@@ -953,20 +1106,21 @@ void Mesh3d::flushTransform() {
     if (pendingTransform_.isIdentity()) {
         return;
     }
-    for (std::size_t i = 0; i + 2 < positions_.size(); i += 3) {
-        const Point3d tp = pendingTransform_.transformPoint({positions_[i], positions_[i + 1], positions_[i + 2]});
-        positions_[i] = tp.x;
-        positions_[i + 1] = tp.y;
-        positions_[i + 2] = tp.z;
+    auto& pos = mutableData().positions;
+    for (std::size_t i = 0; i + 2 < pos.size(); i += 3) {
+        const Point3d tp = pendingTransform_.transformPoint({pos[i], pos[i + 1], pos[i + 2]});
+        pos[i] = tp.x;
+        pos[i + 1] = tp.y;
+        pos[i + 2] = tp.z;
     }
     pendingTransform_ = Mat4d::identity();
 }
 
 std::vector<double> Mesh3d::positions() const {
     if (pendingTransform_.isIdentity()) {
-        return positions_;
+        return readData().positions;
     }
-    std::vector<double> out = positions_;
+    std::vector<double> out = readData().positions;
     for (std::size_t i = 0; i + 2 < out.size(); i += 3) {
         const Point3d tp = pendingTransform_.transformPoint({out[i], out[i + 1], out[i + 2]});
         out[i] = tp.x;
@@ -1073,13 +1227,13 @@ void Mesh3d::applyMirrorImpl(const Plane3d& plane) {
                                   plane.normal.z * plane.normal.z);
     if (nLen <= 1e-15) return;
     const Point3d n{plane.normal.x / nLen, plane.normal.y / nLen, plane.normal.z / nLen};
-    transformPositions(positions_, makeTranslationMat({-plane.origin.x, -plane.origin.y, -plane.origin.z}));
+    transformPositions(mutableData().positions, makeTranslationMat({-plane.origin.x, -plane.origin.y, -plane.origin.z}));
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_mirror_mesh3(
-        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
         n.x, n.y, n.z, &g.buf), "Mesh3d::mirror");
-    assignFromBuffer(g.buf, positions_, indices_);
-    transformPositions(positions_, makeTranslationMat(plane.origin));
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
+    transformPositions(mutableData().positions, makeTranslationMat(plane.origin));
 }
 
 void Mesh3d::applyTrimImpl(Plane3d plane) {
@@ -1091,9 +1245,9 @@ void Mesh3d::applyTrimImpl(Plane3d plane) {
     const double originOffset = plane.origin.x * nx + plane.origin.y * ny + plane.origin.z * nz;
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
     checkStatus(sc_manifold_trim_mesh3(
-        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
         nx, ny, nz, originOffset, &g.buf), "Mesh3d::trim");
-    assignFromBuffer(g.buf, positions_, indices_);
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySliceImpl(Plane3d plane) {
@@ -1103,64 +1257,64 @@ void Mesh3d::applySliceImpl(Plane3d plane) {
 void Mesh3d::applyHullImpl() {
     flushTransform();
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
-    checkStatus(sc_manifold_hull_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), &g.buf), "Mesh3d::hull");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_manifold_hull_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), &g.buf), "Mesh3d::hull");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyOffsetImpl(double dist, double voxelEdge) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_cgal_offset_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), dist, voxelEdge, &g.buf), "Mesh3d::offset");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_cgal_offset_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), dist, voxelEdge, &g.buf), "Mesh3d::offset");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyShellImpl(double thickness, double voxelEdge) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_cgal_shell_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), thickness, voxelEdge, &g.buf), "Mesh3d::shell");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_cgal_shell_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), thickness, voxelEdge, &g.buf), "Mesh3d::shell");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySolidifyImpl(double thickness) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_solidify_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), thickness, 0.0, &g.buf), "Mesh3d::solidify");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_solidify_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), thickness, 0.0, &g.buf), "Mesh3d::solidify");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyRefineImpl(double maxEdgeLength) {
     flushTransform();
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
-    checkStatus(sc_manifold_refine_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), maxEdgeLength, &g.buf), "Mesh3d::refine");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_manifold_refine_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), maxEdgeLength, &g.buf), "Mesh3d::refine");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySmoothRefineImpl(double minSharpDeg, double minSmoothness, int subdivisions) {
     flushTransform();
     ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
-    checkStatus(sc_manifold_smooth_refine_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), minSharpDeg, minSmoothness, subdivisions, &g.buf), "Mesh3d::smoothRefine");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_manifold_smooth_refine_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), minSharpDeg, minSmoothness, subdivisions, &g.buf), "Mesh3d::smoothRefine");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyRemeshImpl(double targetEdgeLength, int iters) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_cgal_remesh_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), targetEdgeLength, static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::remesh");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_cgal_remesh_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), targetEdgeLength, static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::remesh");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySmoothImpl(int iters, double timeStep, MeshVertexSelector sel) {
     flushTransform();
-    const std::vector<double> origPos = sel ? positions_ : std::vector<double>{};
-    const std::vector<double> weights = sel ? computeVertexWeights(sel, positions_, indices_) : std::vector<double>{};
+    const std::vector<double> origPos = sel ? mutableData().positions : std::vector<double>{};
+    const std::vector<double> weights = sel ? computeVertexWeights(sel, mutableData().positions, mutableData().indices) : std::vector<double>{};
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_cgal_smooth_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), timeStep, static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::smooth");
-    assignFromBuffer(g.buf, positions_, indices_);
-    if (sel && positions_.size() == origPos.size()) {
+    checkStatus(sc_cgal_smooth_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), timeStep, static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::smooth");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
+    if (sel && mutableData().positions.size() == origPos.size()) {
         for (std::size_t i = 0; i < weights.size(); ++i) {
             const double w = weights[i];
             for (std::size_t c = 0; c < 3; ++c) {
-                positions_[i * 3 + c] = origPos[i * 3 + c] * (1.0 - w) + positions_[i * 3 + c] * w;
+                mutableData().positions[i * 3 + c] = origPos[i * 3 + c] * (1.0 - w) + mutableData().positions[i * 3 + c] * w;
             }
         }
     }
@@ -1169,95 +1323,95 @@ void Mesh3d::applySmoothImpl(int iters, double timeStep, MeshVertexSelector sel)
 void Mesh3d::applyRepairImpl() {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_cgal_repair_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), &g.buf), "Mesh3d::repair");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_cgal_repair_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), &g.buf), "Mesh3d::repair");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySimplifyImpl(double targetEdgeRatio) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_cgal_simplify_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), targetEdgeRatio, &g.buf), "Mesh3d::simplify");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_cgal_simplify_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), targetEdgeRatio, &g.buf), "Mesh3d::simplify");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyFillHolesImpl() {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_cgal_fill_holes_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), &g.buf), "Mesh3d::fillHoles");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_cgal_fill_holes_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), &g.buf), "Mesh3d::fillHoles");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyKeepLargestImpl() {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_cgal_keep_largest_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), &g.buf), "Mesh3d::keepLargest");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_cgal_keep_largest_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), &g.buf), "Mesh3d::keepLargest");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySubdivideLoopImpl(int iters) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_cgal_subdivide_loop_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::subdivideLoop");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_cgal_subdivide_loop_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::subdivideLoop");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySubdivideCatmullClarkImpl(int iters) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_subdivide_catmull_clark_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::subdivideCatmullClark");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_subdivide_catmull_clark_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::subdivideCatmullClark");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySubdivideDooSabinImpl(int iters) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_subdivide_doo_sabin_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::subdivideDooSabin");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_subdivide_doo_sabin_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::subdivideDooSabin");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySubdivideSqrt3Impl(int iters) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_subdivide_sqrt3_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::subdivideSqrt3");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_subdivide_sqrt3_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), static_cast<std::uint32_t>(std::max(1, iters)), &g.buf), "Mesh3d::subdivideSqrt3");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyDualImpl() {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_dual_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), &g.buf), "Mesh3d::dual");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_dual_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), &g.buf), "Mesh3d::dual");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyPokeFacesImpl(double offsetMeters) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_poke_faces_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), offsetMeters, &g.buf), "Mesh3d::pokeFaces");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_poke_faces_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), offsetMeters, &g.buf), "Mesh3d::pokeFaces");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyBevelEdgesImpl(double width, int /*segments*/, MeshEdgeSelector sel) {
     flushTransform();
-    const auto mask = computeEdgeFaceMask(sel, positions_, indices_);
+    const auto mask = computeEdgeFaceMask(sel, mutableData().positions, mutableData().indices);
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_bevel_edges_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), width, 0.5, &g.buf, mask.empty() ? nullptr : mask.data()), "Mesh3d::bevelEdges");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_bevel_edges_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), width, 0.5, &g.buf, mask.empty() ? nullptr : mask.data()), "Mesh3d::bevelEdges");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyExtrudeFacesImpl(double distance, MeshFaceSelector sel) {
     flushTransform();
-    const auto mask = computeFaceMask(sel, positions_, indices_);
+    const auto mask = computeFaceMask(sel, mutableData().positions, mutableData().indices);
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_extrude_faces_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), distance, 1.0, &g.buf, mask.empty() ? nullptr : mask.data()), "Mesh3d::extrudeFaces");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_extrude_faces_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), distance, 1.0, &g.buf, mask.empty() ? nullptr : mask.data()), "Mesh3d::extrudeFaces");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyInsetFacesImpl(double thickness, double depth, MeshFaceSelector sel) {
     flushTransform();
-    const auto mask = computeFaceMask(sel, positions_, indices_);
+    const auto mask = computeFaceMask(sel, mutableData().positions, mutableData().indices);
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_inset_faces_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), thickness, depth, &g.buf, mask.empty() ? nullptr : mask.data()), "Mesh3d::insetFaces");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_inset_faces_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), thickness, depth, &g.buf, mask.empty() ? nullptr : mask.data()), "Mesh3d::insetFaces");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyShrinkwrapImpl(const Mesh3d& target) {
@@ -1265,38 +1419,38 @@ void Mesh3d::applyShrinkwrapImpl(const Mesh3d& target) {
     const auto tgtPos = target.positions();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_art_shrinkwrap_mesh3(
-        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
-        tgtPos.data(), tgtPos.size() / 3U, target.indices_.data(), target.triangleCount(),
+        mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
+        tgtPos.data(), tgtPos.size() / 3U, target.readData().indices.data(), target.triangleCount(),
         0.0, 1.0, &g.buf), "Mesh3d::shrinkwrap");
-    assignFromBuffer(g.buf, positions_, indices_);
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyFairImpl() {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_fair_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), 1e6, 0.0, 0.0, 0.0, &g.buf), "Mesh3d::fair");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_fair_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), 1e6, 0.0, 0.0, 0.0, &g.buf), "Mesh3d::fair");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyVoxelizeRemeshImpl(double voxelSize) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_voxelize_remesh_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), voxelSize, &g.buf), "Mesh3d::voxelizeRemesh");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_voxelize_remesh_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), voxelSize, &g.buf), "Mesh3d::voxelizeRemesh");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyFlipNormalsImpl() {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_flip_normals_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), &g.buf), "Mesh3d::flipNormals");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_flip_normals_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), &g.buf), "Mesh3d::flipNormals");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyWeldVerticesImpl(double eps) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_weld_vertices_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), eps, &g.buf), "Mesh3d::weldVertices");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_weld_vertices_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), eps, &g.buf), "Mesh3d::weldVertices");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 template <typename Fn>
@@ -1313,7 +1467,7 @@ void applyInLocalAxisFrame(std::vector<double>& pos, std::vector<std::uint32_t>&
 
 void Mesh3d::applySymmetrizeImpl(const Plane3d& plane) {
     flushTransform();
-    applyInLocalAxisFrame(positions_, indices_, Line3d{plane.origin, plane.normal}, [&](auto& pos, auto& idx, auto& buf) {
+    applyInLocalAxisFrame(mutableData().positions, mutableData().indices, Line3d{plane.origin, plane.normal}, [&](auto& pos, auto& idx, auto& buf) {
         checkStatus(sc_art_symmetrize_mesh3(pos.data(), pos.size() / 3U, idx.data(), idx.size() / 3U, 2U, 1U, &buf), "Mesh3d::symmetrize");
     });
 }
@@ -1321,41 +1475,41 @@ void Mesh3d::applySymmetrizeImpl(const Plane3d& plane) {
 void Mesh3d::applySplitEdgesImpl() {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_split_edges_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), &g.buf), "Mesh3d::splitEdges");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_split_edges_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), &g.buf), "Mesh3d::splitEdges");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyTriangulateSpikeImpl(double offsetMeters) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_triangulate_spike_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), offsetMeters, 0U, &g.buf), "Mesh3d::triangulateSpike");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_triangulate_spike_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), offsetMeters, 0U, &g.buf), "Mesh3d::triangulateSpike");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyBendImpl(const Line3d& axis, double angleDeg) {
     flushTransform();
-    applyInLocalAxisFrame(positions_, indices_, axis, [&](auto& pos, auto& idx, auto& buf) {
+    applyInLocalAxisFrame(mutableData().positions, mutableData().indices, axis, [&](auto& pos, auto& idx, auto& buf) {
         checkStatus(sc_art_bend_mesh3(pos.data(), pos.size() / 3U, idx.data(), idx.size() / 3U, 2U, angleDeg * kDegToRad, &buf), "Mesh3d::bend");
     });
 }
 
 void Mesh3d::applyTwistImpl(const Line3d& axis, double angleDeg) {
     flushTransform();
-    applyInLocalAxisFrame(positions_, indices_, axis, [&](auto& pos, auto& idx, auto& buf) {
+    applyInLocalAxisFrame(mutableData().positions, mutableData().indices, axis, [&](auto& pos, auto& idx, auto& buf) {
         checkStatus(sc_art_twist_mesh3(pos.data(), pos.size() / 3U, idx.data(), idx.size() / 3U, 2U, angleDeg * kDegToRad, &buf), "Mesh3d::twist");
     });
 }
 
 void Mesh3d::applyTaperImpl(const Line3d& axis, double factor) {
     flushTransform();
-    applyInLocalAxisFrame(positions_, indices_, axis, [&](auto& pos, auto& idx, auto& buf) {
+    applyInLocalAxisFrame(mutableData().positions, mutableData().indices, axis, [&](auto& pos, auto& idx, auto& buf) {
         checkStatus(sc_art_taper_mesh3(pos.data(), pos.size() / 3U, idx.data(), idx.size() / 3U, 2U, factor, &buf), "Mesh3d::taper");
     });
 }
 
 void Mesh3d::applyShearImpl(const Line3d& axis, double fx, double fy) {
     flushTransform();
-    applyInLocalAxisFrame(positions_, indices_, axis, [&](auto& pos, auto& idx, auto& buf) {
+    applyInLocalAxisFrame(mutableData().positions, mutableData().indices, axis, [&](auto& pos, auto& idx, auto& buf) {
         checkStatus(sc_art_shear_mesh3(pos.data(), pos.size() / 3U, idx.data(), idx.size() / 3U, 2U, fx, fy, &buf), "Mesh3d::shear");
     });
 }
@@ -1363,22 +1517,22 @@ void Mesh3d::applyShearImpl(const Line3d& axis, double fx, double fy) {
 void Mesh3d::applyWaveDeformImpl(double amp, double wavelength, double phase, bool radial) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_wave_deform_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), amp, wavelength, phase, radial ? 1U : 0U, &g.buf), "Mesh3d::waveDeform");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_wave_deform_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), amp, wavelength, phase, radial ? 1U : 0U, &g.buf), "Mesh3d::waveDeform");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyDisplaceNoiseImpl(double amp, double freq, int octaves, std::uint32_t seed, MeshVertexSelector sel) {
     flushTransform();
-    const std::vector<double> origPos = sel ? positions_ : std::vector<double>{};
-    const std::vector<double> weights = sel ? computeVertexWeights(sel, positions_, indices_) : std::vector<double>{};
+    const std::vector<double> origPos = sel ? mutableData().positions : std::vector<double>{};
+    const std::vector<double> weights = sel ? computeVertexWeights(sel, mutableData().positions, mutableData().indices) : std::vector<double>{};
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_displace_noise_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), amp, freq, static_cast<std::uint32_t>(std::max(1, octaves)), seed, &g.buf), "Mesh3d::displaceNoise");
-    assignFromBuffer(g.buf, positions_, indices_);
-    if (sel && positions_.size() == origPos.size()) {
+    checkStatus(sc_art_displace_noise_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), amp, freq, static_cast<std::uint32_t>(std::max(1, octaves)), seed, &g.buf), "Mesh3d::displaceNoise");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
+    if (sel && mutableData().positions.size() == origPos.size()) {
         for (std::size_t i = 0; i < weights.size(); ++i) {
             const double w = weights[i];
             for (std::size_t c = 0; c < 3; ++c) {
-                positions_[i * 3 + c] = origPos[i * 3 + c] * (1.0 - w) + positions_[i * 3 + c] * w;
+                mutableData().positions[i * 3 + c] = origPos[i * 3 + c] * (1.0 - w) + mutableData().positions[i * 3 + c] * w;
             }
         }
     }
@@ -1387,43 +1541,43 @@ void Mesh3d::applyDisplaceNoiseImpl(double amp, double freq, int octaves, std::u
 void Mesh3d::applyDisplaceSinusoidalImpl(double amp, double fx, double fy, double fz, double /*phase*/) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_displace_sinusoidal_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), fx, fy, fz, amp, &g.buf), "Mesh3d::displaceSinusoidal");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_displace_sinusoidal_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), fx, fy, fz, amp, &g.buf), "Mesh3d::displaceSinusoidal");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyWarpTwistRadialImpl(double twistRate, double radialAmp) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_warp_twist_radial_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), 2U, 0.0, 0.0, 0.0, std::max(0.01, radialAmp), twistRate, &g.buf), "Mesh3d::warpTwistRadial");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_warp_twist_radial_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), 2U, 0.0, 0.0, 0.0, std::max(0.01, radialAmp), twistRate, &g.buf), "Mesh3d::warpTwistRadial");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySpherifyImpl(double radius, double factor, Point3d center) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_spherify_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), radius, factor, center.x, center.y, center.z, &g.buf), "Mesh3d::spherify");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_spherify_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), radius, factor, center.x, center.y, center.z, &g.buf), "Mesh3d::spherify");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyLatticeDeformImpl(Point3d bulge, double bendFactor) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_lattice_deform_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), bulge.x, bulge.y, bulge.z, bendFactor, &g.buf), "Mesh3d::latticeDeform");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_lattice_deform_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), bulge.x, bulge.y, bulge.z, bendFactor, &g.buf), "Mesh3d::latticeDeform");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySculptGrabImpl(Point3d center, double radius, Point3d delta) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_sculpt_grab_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), center.x, center.y, center.z, radius, delta.x, delta.y, delta.z, &g.buf), "Mesh3d::sculptGrab");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_sculpt_grab_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), center.x, center.y, center.z, radius, delta.x, delta.y, delta.z, &g.buf), "Mesh3d::sculptGrab");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applySculptPinchImpl(Point3d center, double radius, double strength) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_sculpt_pinch_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), center.x, center.y, center.z, radius, strength, &g.buf), "Mesh3d::sculptPinch");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_sculpt_pinch_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), center.x, center.y, center.z, radius, strength, &g.buf), "Mesh3d::sculptPinch");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyFlattenRegionImpl(MeshVertexSelector sel, Plane3d plane, double strength) {
@@ -1431,16 +1585,16 @@ void Mesh3d::applyFlattenRegionImpl(MeshVertexSelector sel, Plane3d plane, doubl
     const double nLen = std::sqrt(plane.normal.x * plane.normal.x + plane.normal.y * plane.normal.y + plane.normal.z * plane.normal.z);
     if (nLen <= 1e-15) return;
     const Point3d n{plane.normal.x / nLen, plane.normal.y / nLen, plane.normal.z / nLen};
-    const auto w = computeVertexWeights(sel, positions_, indices_);
+    const auto w = computeVertexWeights(sel, mutableData().positions, mutableData().indices);
     for (std::size_t i = 0; i < w.size(); ++i) {
         const double factor = std::clamp(w[i] * strength, 0.0, 1.0);
         if (factor <= 0.0) continue;
-        const double d = (positions_[i * 3] - plane.origin.x) * n.x +
-                         (positions_[i * 3 + 1] - plane.origin.y) * n.y +
-                         (positions_[i * 3 + 2] - plane.origin.z) * n.z;
-        positions_[i * 3] -= d * factor * n.x;
-        positions_[i * 3 + 1] -= d * factor * n.y;
-        positions_[i * 3 + 2] -= d * factor * n.z;
+        const double d = (mutableData().positions[i * 3] - plane.origin.x) * n.x +
+                         (mutableData().positions[i * 3 + 1] - plane.origin.y) * n.y +
+                         (mutableData().positions[i * 3 + 2] - plane.origin.z) * n.z;
+        mutableData().positions[i * 3] -= d * factor * n.x;
+        mutableData().positions[i * 3 + 1] -= d * factor * n.y;
+        mutableData().positions[i * 3 + 2] -= d * factor * n.z;
     }
 }
 
@@ -1448,17 +1602,17 @@ void Mesh3d::applyInflateImpl(double distance, MeshVertexSelector sel) {
     flushTransform();
     if (!sel) {
         ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-        checkStatus(sc_art_inflate_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), distance, &g.buf), "Mesh3d::inflate");
-        assignFromBuffer(g.buf, positions_, indices_);
+        checkStatus(sc_art_inflate_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), distance, &g.buf), "Mesh3d::inflate");
+        assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
         return;
     }
-    const auto normals = computeVertexNormals(positions_, indices_);
-    const auto w = computeVertexWeights(sel, positions_, indices_);
+    const auto normals = computeVertexNormals(mutableData().positions, mutableData().indices);
+    const auto w = computeVertexWeights(sel, mutableData().positions, mutableData().indices);
     for (std::size_t i = 0; i < w.size(); ++i) {
         const double d = distance * w[i];
-        positions_[i * 3] += normals[i].x * d;
-        positions_[i * 3 + 1] += normals[i].y * d;
-        positions_[i * 3 + 2] += normals[i].z * d;
+        mutableData().positions[i * 3] += normals[i].x * d;
+        mutableData().positions[i * 3 + 1] += normals[i].y * d;
+        mutableData().positions[i * 3 + 2] += normals[i].z * d;
     }
 }
 
@@ -1466,27 +1620,44 @@ void Mesh3d::applyDeformRegionImpl(MeshVertexSelector sel, std::function<Point3d
     if (!fn) return;
     flushTransform();
     const std::size_t vCount = vertexCount();
-    const auto normals = computeVertexNormals(positions_, indices_);
+    const auto normals = computeVertexNormals(mutableData().positions, mutableData().indices);
     for (std::size_t i = 0; i < vCount; ++i) {
         const MeshVertexSample sample{
             .index = static_cast<std::uint32_t>(i),
-            .position = {positions_[i * 3], positions_[i * 3 + 1], positions_[i * 3 + 2]},
+            .position = {mutableData().positions[i * 3], mutableData().positions[i * 3 + 1], mutableData().positions[i * 3 + 2]},
             .normal = normals[i],
         };
         const double w = sel.eval(sample);
         if (w <= 0.0) continue;
         const Point3d next = fn(sample);
-        positions_[i * 3] = sample.position.x * (1.0 - w) + next.x * w;
-        positions_[i * 3 + 1] = sample.position.y * (1.0 - w) + next.y * w;
-        positions_[i * 3 + 2] = sample.position.z * (1.0 - w) + next.z * w;
+        mutableData().positions[i * 3] = sample.position.x * (1.0 - w) + next.x * w;
+        mutableData().positions[i * 3 + 1] = sample.position.y * (1.0 - w) + next.y * w;
+        mutableData().positions[i * 3 + 2] = sample.position.z * (1.0 - w) + next.z * w;
     }
 }
 
 void Mesh3d::applyArrayLinearImpl(std::uint32_t count, Point3d step, double stepScale) {
     flushTransform();
+    const std::size_t srcVCount = vertexCount();
+    const std::vector<float> srcUvs = (mutableData().uvs.size() == srcVCount * 2U) ? mutableData().uvs : std::vector<float>{};
+    const std::vector<float> srcCols = (mutableData().vertexColors.size() == srcVCount * 4U) ? mutableData().vertexColors : std::vector<float>{};
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_array_linear_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), count, step.x, step.y, step.z, stepScale, &g.buf), "Mesh3d::arrayLinear");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_array_linear_mesh3(mutableData().positions.data(), srcVCount, mutableData().indices.data(), triangleCount(), count, step.x, step.y, step.z, stepScale, &g.buf), "Mesh3d::arrayLinear");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
+    if (!srcUvs.empty()) {
+        mutableData().uvs.clear();
+        mutableData().uvs.reserve(srcUvs.size() * count);
+        for (std::uint32_t k = 0; k < count; ++k) {
+            mutableData().uvs.insert(mutableData().uvs.end(), srcUvs.begin(), srcUvs.end());
+        }
+    }
+    if (!srcCols.empty()) {
+        mutableData().vertexColors.clear();
+        mutableData().vertexColors.reserve(srcCols.size() * count);
+        for (std::uint32_t k = 0; k < count; ++k) {
+            mutableData().vertexColors.insert(mutableData().vertexColors.end(), srcCols.begin(), srcCols.end());
+        }
+    }
 }
 
 void Mesh3d::applyArrayRadialImpl(std::uint32_t count, const Line3d& axis, double totalAngleDeg) {
@@ -1494,31 +1665,43 @@ void Mesh3d::applyArrayRadialImpl(std::uint32_t count, const Line3d& axis, doubl
     flushTransform();
     const double totalAngleRad = totalAngleDeg * kDegToRad;
     const std::size_t vCount = vertexCount();
-    const std::vector<double> srcPos = positions_;
-    const std::vector<std::uint32_t> srcIdx = indices_;
-    positions_.clear();
-    indices_.clear();
-    positions_.reserve(srcPos.size() * count);
-    indices_.reserve(srcIdx.size() * count);
+    const std::vector<double> srcPos = mutableData().positions;
+    const std::vector<std::uint32_t> srcIdx = mutableData().indices;
+    const std::vector<float> srcUvs = (mutableData().uvs.size() == vCount * 2U) ? mutableData().uvs : std::vector<float>{};
+    const std::vector<float> srcCols = (mutableData().vertexColors.size() == vCount * 4U) ? mutableData().vertexColors : std::vector<float>{};
+    mutableData().positions.clear();
+    mutableData().indices.clear();
+    mutableData().uvs.clear();
+    mutableData().vertexColors.clear();
+    mutableData().positions.reserve(srcPos.size() * count);
+    mutableData().indices.reserve(srcIdx.size() * count);
+    if (!srcUvs.empty()) mutableData().uvs.reserve(srcUvs.size() * count);
+    if (!srcCols.empty()) mutableData().vertexColors.reserve(srcCols.size() * count);
     for (std::uint32_t k = 0; k < count; ++k) {
         const double ang = totalAngleRad * static_cast<double>(k) / static_cast<double>(count);
         const Mat4d rot = makeAxisRotationMat(axis, ang);
-        const std::uint32_t baseV = static_cast<std::uint32_t>(positions_.size() / 3U);
+        const std::uint32_t baseV = static_cast<std::uint32_t>(mutableData().positions.size() / 3U);
         for (std::size_t v = 0; v < vCount; ++v) {
             const Point3d tp = rot.transformPoint({srcPos[v * 3], srcPos[v * 3 + 1], srcPos[v * 3 + 2]});
-            positions_.push_back(tp.x);
-            positions_.push_back(tp.y);
-            positions_.push_back(tp.z);
+            mutableData().positions.push_back(tp.x);
+            mutableData().positions.push_back(tp.y);
+            mutableData().positions.push_back(tp.z);
+        }
+        if (!srcUvs.empty()) {
+            mutableData().uvs.insert(mutableData().uvs.end(), srcUvs.begin(), srcUvs.end());
+        }
+        if (!srcCols.empty()) {
+            mutableData().vertexColors.insert(mutableData().vertexColors.end(), srcCols.begin(), srcCols.end());
         }
         for (const std::uint32_t id : srcIdx) {
-            indices_.push_back(baseV + id);
+            mutableData().indices.push_back(baseV + id);
         }
     }
 }
 
 void Mesh3d::applyArrayCurveSpiralImpl(std::uint32_t count, const Line3d& axis, double radius, double pitch, double turns) {
     flushTransform();
-    applyInLocalAxisFrame(positions_, indices_, axis, [&](auto& pos, auto& idx, auto& buf) {
+    applyInLocalAxisFrame(mutableData().positions, mutableData().indices, axis, [&](auto& pos, auto& idx, auto& buf) {
         checkStatus(sc_art_array_curve_spiral_mesh3(pos.data(), pos.size() / 3U, idx.data(), idx.size() / 3U, count, radius, pitch * turns, turns, 1.0, &buf), "Mesh3d::arrayCurveSpiral");
     });
 }
@@ -1528,17 +1711,17 @@ void Mesh3d::applyScatterOnImpl(const Mesh3d& target, std::uint32_t count, std::
     const auto tgtPos = target.positions();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_art_scatter_on_mesh3(
-        tgtPos.data(), tgtPos.size() / 3U, target.indices_.data(), target.triangleCount(),
-        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        tgtPos.data(), tgtPos.size() / 3U, target.readData().indices.data(), target.triangleCount(),
+        mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
         count, scale, scale, seed, &g.buf), "Mesh3d::scatterOn");
-    assignFromBuffer(g.buf, positions_, indices_);
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyWireframeImpl(double radius, int segments) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
-    checkStatus(sc_art_wireframe_mesh3(positions_.data(), vertexCount(), indices_.data(), triangleCount(), radius * 2.0, static_cast<std::uint32_t>(std::max(3, segments)), &g.buf), "Mesh3d::wireframe");
-    assignFromBuffer(g.buf, positions_, indices_);
+    checkStatus(sc_art_wireframe_mesh3(mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), radius * 2.0, static_cast<std::uint32_t>(std::max(3, segments)), &g.buf), "Mesh3d::wireframe");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyBooleanImpl(const Mesh3d& other, BooleanOperation op, MeshBooleanMode mode) {
@@ -1548,17 +1731,17 @@ void Mesh3d::applyBooleanImpl(const Mesh3d& other, BooleanOperation op, MeshBool
     if (mode == MeshBooleanMode::FastManifold) {
         ScMeshGuard g{{}, sc_manifold_ops_release_mesh};
         checkStatus(sc_manifold_fast_boolean_mesh3(
-            positions_.data(), vertexCount(), indices_.data(), triangleCount(),
-            bPos.data(), bPos.size() / 3U, other.indices_.data(), other.triangleCount(),
+            mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
+            bPos.data(), bPos.size() / 3U, other.readData().indices.data(), other.triangleCount(),
             opCode, &g.buf), "Mesh3d::boolean(FastManifold)");
-        assignFromBuffer(g.buf, positions_, indices_);
+        assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
     } else {
         ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
         checkStatus(sc_cgal_epeck_boolean_mesh3(
-            positions_.data(), vertexCount(), indices_.data(), triangleCount(),
-            bPos.data(), bPos.size() / 3U, other.indices_.data(), other.triangleCount(),
+            mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
+            bPos.data(), bPos.size() / 3U, other.readData().indices.data(), other.triangleCount(),
             opCode, &g.buf), "Mesh3d::boolean(RobustCGAL)");
-        assignFromBuffer(g.buf, positions_, indices_);
+        assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
     }
 }
 
@@ -1567,37 +1750,37 @@ void Mesh3d::applyMorphImpl(const Mesh3d& target, double t, double voxelEdge) {
     const auto bPos = target.positions();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_cgal_morph_mesh3(
-        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
-        bPos.data(), bPos.size() / 3U, target.indices_.data(), target.triangleCount(),
+        mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
+        bPos.data(), bPos.size() / 3U, target.readData().indices.data(), target.triangleCount(),
         t, voxelEdge, &g.buf), "Mesh3d::morphTo");
-    assignFromBuffer(g.buf, positions_, indices_);
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::setAttributeImpl(MeshNamedAttribute attr) {
-    for (auto& existing : attributes_) {
+    for (auto& existing : mutableData().attributes) {
         if (existing.name == attr.name) {
             existing = std::move(attr);
             return;
         }
     }
-    attributes_.push_back(std::move(attr));
+    mutableData().attributes.push_back(std::move(attr));
 }
 
 void Mesh3d::applyPaintRegionImpl(MeshVertexSelector sel, std::array<float, 4> rgba, bool blend) {
     flushTransform();
     const std::size_t vCount = vertexCount();
-    if (vertexColors_.size() != vCount * 4U) {
-        vertexColors_.assign(vCount * 4U, 1.0F);
+    if (mutableData().vertexColors.size() != vCount * 4U) {
+        mutableData().vertexColors.assign(vCount * 4U, 1.0F);
     }
-    const auto weights = computeVertexWeights(sel, positions_, indices_);
+    const auto weights = computeVertexWeights(sel, mutableData().positions, mutableData().indices);
     for (std::size_t i = 0; i < vCount; ++i) {
         const float w = static_cast<float>(std::clamp(weights[i], 0.0, 1.0));
         if (w <= 0.0F) continue;
         for (std::size_t c = 0; c < 4; ++c) {
             if (blend) {
-                vertexColors_[i * 4 + c] = vertexColors_[i * 4 + c] * (1.0F - w) + rgba[c] * w;
+                mutableData().vertexColors[i * 4 + c] = mutableData().vertexColors[i * 4 + c] * (1.0F - w) + rgba[c] * w;
             } else {
-                vertexColors_[i * 4 + c] = rgba[c];
+                mutableData().vertexColors[i * 4 + c] = rgba[c];
             }
         }
     }
@@ -1607,14 +1790,14 @@ MeshValidation3d Mesh3d::validate() const {
     const auto pos = positions();
     std::uint8_t closed = 0;
     std::uint8_t selfInt = 0;
-    const int rc = sc_cgal_epeck_validate_mesh3(pos.data(), pos.size() / 3U, indices_.data(), triangleCount(), &closed, &selfInt);
+    const int rc = sc_cgal_epeck_validate_mesh3(pos.data(), pos.size() / 3U, readData().indices.data(), triangleCount(), &closed, &selfInt);
     return MeshValidation3d{rc == 0, closed != 0, selfInt != 0};
 }
 
 GeometryMetrics3d Mesh3d::measure() const {
     const auto pos = positions();
     GeometryMetrics3d m{};
-    checkStatus(sc_cgal_measure_mesh3(pos.data(), pos.size() / 3U, indices_.data(), triangleCount(), &m.volume, &m.surfaceArea), "Mesh3d::measure");
+    checkStatus(sc_cgal_measure_mesh3(pos.data(), pos.size() / 3U, readData().indices.data(), triangleCount(), &m.volume, &m.surfaceArea), "Mesh3d::measure");
     return m;
 }
 
@@ -1630,7 +1813,7 @@ Mesh3d Mesh3d::fromPointCloud(std::span<const Point3d> points, double relativeAl
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_cgal_alpha_wrap_points3(flat.data(), points.size(), relativeAlpha, relativeOffset, &g.buf), "Mesh3d::fromPointCloud");
     Mesh3d out{};
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -1646,7 +1829,7 @@ Mesh3d Mesh3d::fromAdvancingFront(std::span<const Point3d> points, double radius
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_cgal_advancing_front_points3(flat.data(), points.size(), radiusRatioBound, beta, &g.buf), "Mesh3d::fromAdvancingFront");
     Mesh3d out{};
-    assignFromBuffer(g.buf, out.positions_, out.indices_);
+    assignFromBuffer(g.buf, out.mutableData().positions, out.mutableData().indices);
     return out;
 }
 
@@ -1662,11 +1845,11 @@ void Mesh3d::applyClipImpl(Plane3d plane, bool closeClip) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_cgal_clip_plane_mesh3(
-        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
         plane.origin.x, plane.origin.y, plane.origin.z,
         plane.normal.x, plane.normal.y, plane.normal.z,
         closeClip ? 1U : 0U, &g.buf), "Mesh3d::clip");
-    assignFromBuffer(g.buf, positions_, indices_);
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyCorefineClipImpl(const Mesh3d& clipper, bool closeClip) {
@@ -1674,36 +1857,36 @@ void Mesh3d::applyCorefineClipImpl(const Mesh3d& clipper, bool closeClip) {
     const auto bPos = clipper.positions();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_cgal_clip_mesh_by_mesh3(
-        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
         bPos.data(), bPos.size() / 3U, clipper.indices().data(), clipper.triangleCount(),
         closeClip ? 1U : 0U, &g.buf), "Mesh3d::corefineClip");
-    assignFromBuffer(g.buf, positions_, indices_);
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyAlphaWrapImpl(double relativeAlpha, double relativeOffset) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_cgal_alpha_wrap_mesh3(
-        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
         relativeAlpha, relativeOffset, &g.buf), "Mesh3d::alphaWrap");
-    assignFromBuffer(g.buf, positions_, indices_);
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyOptimalBoundingBoxImpl() {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_cgal_optimal_bounding_box_mesh3(
-        positions_.data(), vertexCount(), indices_.data(), triangleCount(), &g.buf), "Mesh3d::optimalBoundingBox");
-    assignFromBuffer(g.buf, positions_, indices_);
+        mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(), &g.buf), "Mesh3d::optimalBoundingBox");
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyTangentialRelaxImpl(int iterations) {
     flushTransform();
     ScMeshGuard g{{}, sc_cgal_epeck_release_mesh};
     checkStatus(sc_cgal_tangential_relax_mesh3(
-        positions_.data(), vertexCount(), indices_.data(), triangleCount(),
+        mutableData().positions.data(), vertexCount(), mutableData().indices.data(), triangleCount(),
         static_cast<std::uint32_t>(std::max(1, iterations)), &g.buf), "Mesh3d::tangentialRelax");
-    assignFromBuffer(g.buf, positions_, indices_);
+    assignFromBuffer(g.buf, mutableData().positions, mutableData().indices);
 }
 
 void Mesh3d::applyGeodesicDistanceAttributeImpl(Point3d sourcePoint, std::string attrName) {
@@ -1712,7 +1895,7 @@ void Mesh3d::applyGeodesicDistanceAttributeImpl(Point3d sourcePoint, std::string
     if (n == 0U || triangleCount() == 0U) return;
     std::vector<float> dists(n, 0.0f);
     checkStatus(sc_cgal_geodesic_distances_mesh3(
-        positions_.data(), n, indices_.data(), triangleCount(),
+        mutableData().positions.data(), n, mutableData().indices.data(), triangleCount(),
         sourcePoint.x, sourcePoint.y, sourcePoint.z, dists.data()), "Mesh3d::geodesicDistanceAttribute");
     setAttributeImpl(MeshNamedAttribute{
         .name = std::move(attrName),
@@ -1728,7 +1911,7 @@ void Mesh3d::applySdfSegmentationImpl(std::uint32_t clusters, double smoothingLa
     std::vector<float> segs(n, 0.0f);
     std::uint32_t nSegs = 0U;
     checkStatus(sc_cgal_sdf_segmentation_mesh3(
-        positions_.data(), n, indices_.data(), triangleCount(),
+        mutableData().positions.data(), n, mutableData().indices.data(), triangleCount(),
         clusters, smoothingLambda, segs.data(), &nSegs), "Mesh3d::sdfSegmentation");
     setAttributeImpl(MeshNamedAttribute{
         .name = std::move(attrName),
@@ -1742,7 +1925,7 @@ bool Mesh3d::contains(Point3d pt) const {
     std::uint8_t inside = 0U;
     double sd = 0.0;
     checkStatus(sc_cgal_signed_distance_mesh3(
-        pos.data(), pos.size() / 3U, indices_.data(), triangleCount(),
+        pos.data(), pos.size() / 3U, readData().indices.data(), triangleCount(),
         pt.x, pt.y, pt.z, &inside, &sd), "Mesh3d::contains");
     return inside != 0U;
 }
@@ -1752,7 +1935,7 @@ double Mesh3d::signedDistance(Point3d pt) const {
     std::uint8_t inside = 0U;
     double sd = 0.0;
     checkStatus(sc_cgal_signed_distance_mesh3(
-        pos.data(), pos.size() / 3U, indices_.data(), triangleCount(),
+        pos.data(), pos.size() / 3U, readData().indices.data(), triangleCount(),
         pt.x, pt.y, pt.z, &inside, &sd), "Mesh3d::signedDistance");
     return sd;
 }
@@ -1762,7 +1945,7 @@ double Mesh3d::hausdorffDistance(const Mesh3d& other) const {
     const auto posB = other.positions();
     double dist = 0.0;
     checkStatus(sc_cgal_hausdorff_distance_mesh3(
-        posA.data(), posA.size() / 3U, indices_.data(), triangleCount(),
+        posA.data(), posA.size() / 3U, readData().indices.data(), triangleCount(),
         posB.data(), posB.size() / 3U, other.indices().data(), other.triangleCount(),
         &dist), "Mesh3d::hausdorffDistance");
     return dist;
@@ -1776,12 +1959,12 @@ std::vector<Mesh3d> Mesh3d::extractComponents() const {
         ~ListGuard() { sc_cgal_release_mesh_list(p); }
     } guard{&list};
     checkStatus(sc_cgal_split_components_mesh3(
-        pos.data(), pos.size() / 3U, indices_.data(), triangleCount(), &list), "Mesh3d::extractComponents");
+        pos.data(), pos.size() / 3U, readData().indices.data(), triangleCount(), &list), "Mesh3d::extractComponents");
     std::vector<Mesh3d> out;
     out.reserve(static_cast<std::size_t>(list.count));
     for (std::uint64_t i = 0; i < list.count; ++i) {
         Mesh3d part{};
-        assignFromBuffer(list.meshes[i], part.positions_, part.indices_);
+        assignFromBuffer(list.meshes[i], part.mutableData().positions, part.mutableData().indices);
         part.art_ = art_;
         out.push_back(std::move(part));
     }
@@ -1796,7 +1979,7 @@ std::vector<Polyline3d> Mesh3d::extractSkeleton() const {
         ~PolyGuard() { sc_cgal_release_polyline_list(p); }
     } guard{&list};
     checkStatus(sc_cgal_extract_skeleton_mesh3(
-        pos.data(), pos.size() / 3U, indices_.data(), triangleCount(), &list), "Mesh3d::extractSkeleton");
+        pos.data(), pos.size() / 3U, readData().indices.data(), triangleCount(), &list), "Mesh3d::extractSkeleton");
     std::vector<Polyline3d> out;
     out.reserve(static_cast<std::size_t>(list.polyline_count));
     for (std::uint64_t i = 0; i < list.polyline_count; ++i) {
@@ -1834,7 +2017,7 @@ void Mesh3d::exportTo(std::string_view filePath, GeometryExportFormat fmt) const
     else if (fmt == GeometryExportFormat::Ply) cgalFmt = 4;
     const auto pos = positions();
     const std::string path(filePath);
-    checkStatus(sc_cgal_export_mesh3(pos.data(), pos.size() / 3U, indices_.data(), triangleCount(), path.c_str(), cgalFmt), "Mesh3d::exportTo");
+    checkStatus(sc_cgal_export_mesh3(pos.data(), pos.size() / 3U, readData().indices.data(), triangleCount(), path.c_str(), cgalFmt), "Mesh3d::exportTo");
 }
 
 // ============================================================================
@@ -2273,16 +2456,17 @@ Volume3d Volume3d::grid(std::uint32_t w, std::uint32_t h, std::uint32_t d,
                         Point3d minPt, Point3d maxPt, VolumeFieldKind kind,
                         std::vector<float> density, std::vector<float> temperature, std::vector<float> flame) {
     Volume3d out;
-    out.width_ = w;
-    out.height_ = h;
-    out.depth_ = d;
-    out.boundsMin_ = minPt;
-    out.boundsMax_ = maxPt;
-    out.voxelSize_ = w > 0 ? (maxPt.x - minPt.x) / static_cast<double>(w) : 0.05;
-    out.fieldKind_ = kind;
-    out.density_ = std::move(density);
-    out.temperature_ = std::move(temperature);
-    out.flame_ = std::move(flame);
+    auto& p = out.mutableData();
+    p.width = w;
+    p.height = h;
+    p.depth = d;
+    p.boundsMin = minPt;
+    p.boundsMax = maxPt;
+    p.voxelSize = w > 0 ? (maxPt.x - minPt.x) / static_cast<double>(w) : 0.05;
+    p.fieldKind = kind;
+    p.density = std::move(density);
+    p.temperature = std::move(temperature);
+    p.flame = std::move(flame);
     return out;
 }
 
@@ -2359,24 +2543,25 @@ void Volume3d::applySmoothImpl(int iterations, int filterWidth, VolumeRegionSele
 
 void Volume3d::applySculptFieldImpl(VolumeRegionSelector sel, std::function<float(const VolumeVoxelSample&)> fn) {
     if (!fn || empty()) return;
-    const double dx = width_ > 1 ? (boundsMax_.x - boundsMin_.x) / static_cast<double>(width_ - 1U) : 0.0;
-    const double dy = height_ > 1 ? (boundsMax_.y - boundsMin_.y) / static_cast<double>(height_ - 1U) : 0.0;
-    const double dz = depth_ > 1 ? (boundsMax_.z - boundsMin_.z) / static_cast<double>(depth_ - 1U) : 0.0;
-    for (std::uint32_t iz = 0; iz < depth_; ++iz) {
-        for (std::uint32_t iy = 0; iy < height_; ++iy) {
-            for (std::uint32_t ix = 0; ix < width_; ++ix) {
-                const std::size_t idx = (static_cast<std::size_t>(iz) * height_ + iy) * width_ + ix;
+    auto& p = mutableData();
+    const double dx = p.width > 1 ? (p.boundsMax.x - p.boundsMin.x) / static_cast<double>(p.width - 1U) : 0.0;
+    const double dy = p.height > 1 ? (p.boundsMax.y - p.boundsMin.y) / static_cast<double>(p.height - 1U) : 0.0;
+    const double dz = p.depth > 1 ? (p.boundsMax.z - p.boundsMin.z) / static_cast<double>(p.depth - 1U) : 0.0;
+    for (std::uint32_t iz = 0; iz < p.depth; ++iz) {
+        for (std::uint32_t iy = 0; iy < p.height; ++iy) {
+            for (std::uint32_t ix = 0; ix < p.width; ++ix) {
+                const std::size_t idx = (static_cast<std::size_t>(iz) * p.height + iy) * p.width + ix;
                 const VolumeVoxelSample sample{
                     .ix = ix, .iy = iy, .iz = iz,
-                    .worldPos = {boundsMin_.x + ix * dx, boundsMin_.y + iy * dy, boundsMin_.z + iz * dz},
-                    .density = density_[idx],
-                    .temperature = idx < temperature_.size() ? temperature_[idx] : 0.0F,
-                    .flame = idx < flame_.size() ? flame_[idx] : 0.0F,
+                    .worldPos = {p.boundsMin.x + ix * dx, p.boundsMin.y + iy * dy, p.boundsMin.z + iz * dz},
+                    .density = p.density[idx],
+                    .temperature = idx < p.temperature.size() ? p.temperature[idx] : 0.0F,
+                    .flame = idx < p.flame.size() ? p.flame[idx] : 0.0F,
                 };
                 const float wt = static_cast<float>(sel.eval(sample));
                 if (wt <= 0.0F) continue;
                 const float target = fn(sample);
-                density_[idx] = density_[idx] * (1.0F - wt) + target * wt;
+                p.density[idx] = p.density[idx] * (1.0F - wt) + target * wt;
             }
         }
     }
@@ -2407,27 +2592,29 @@ Mesh3d Volume3d::toMesh(double isovalue, double adaptivity) const {
 }
 
 // ============================================================================
-// SCanvas & SvgX2d
+// Vector & SvgX2d
 // ============================================================================
 
-SCanvas SCanvas::fromVectorPath(const VectorPath3dDesc& desc) {
-    return SCanvas(detail::buildVectorPaths(desc));
+Vector Vector::fromVectorPath(const VectorPath3dDesc& desc) {
+    return Vector(detail::buildVectorPaths(desc));
 }
 
-SCanvas SCanvas::fromSvgX(const SvgX2d& svgx, const SvgXToSCanvasDesc& desc) {
-    return SCanvas(detail::buildVectorPathsFromSvgX(svgx.document(), desc));
+Vector Vector::fromSvgX(const SvgX2d& svgx, const SvgXToVectorDesc& desc) {
+    return Vector(detail::buildVectorPathsFromSvgX(svgx.document(), desc));
 }
 
-void SCanvas::applyWriteImpl(double progress, const SvgXWriteAnimationConfig& config) {
-    asset_ = detail::applySCanvasWriteAnimation(asset_, progress, config);
+void Vector::applyWriteImpl(double progress, const SvgXWriteAnimationConfig& config) {
+    mutableAsset() = detail::applyVectorWriteAnimation(readAsset(), progress, config);
 }
 
-void SCanvas::applyMorphImpl(const SCanvas& target, double progress) {
+void Vector::applyMorphImpl(const Vector& target, double progress) {
     const double t = std::clamp(progress, 0.0, 1.0);
-    const std::size_t n = std::min(asset_.draws.size(), target.asset_.draws.size());
+    auto& out = mutableAsset();
+    const auto& dst = target.readAsset();
+    const std::size_t n = std::min(out.draws.size(), dst.draws.size());
     for (std::size_t i = 0; i < n; ++i) {
-        auto& aSegs = asset_.draws[i].segments;
-        const auto& bSegs = target.asset_.draws[i].segments;
+        auto& aSegs = out.draws[i].segments;
+        const auto& bSegs = dst.draws[i].segments;
         const std::size_t sn = std::min(aSegs.size(), bSegs.size());
         for (std::size_t j = 0; j < sn; ++j) {
             auto lerpPt = [t](Point3d p, Point3d q) -> Point3d {
@@ -2533,7 +2720,22 @@ SvgX2d SvgX2d::fromLineSegments(const LineSegments2d& segs, stucanvas::svgx::Svg
 
 SvgX2d SvgX2d::fromPointCloud(const PointCloud2d& cloud, double pointRadius, stucanvas::svgx::SvgXColor fill) {
     SvgXFlattenedContours fc{};
-    const double r = std::max(1e-4, pointRadius);
+    double effRadius = pointRadius;
+    stucanvas::svgx::SvgXColor effFill = fill;
+    if (cloud.art().inlineVectorArt.has_value()) {
+        const auto& va = *cloud.art().inlineVectorArt;
+        if (pointRadius == 2.0 && va.strokeWidthPx > 0.0f) {
+            effRadius = static_cast<double>(va.strokeWidthPx) * 0.5;
+        }
+        if (fill.r == 255 && fill.g == 255 && fill.b == 255 && fill.a == 255) {
+            const auto toB = [](float v) -> std::uint8_t {
+                const float cl = std::clamp(v, 0.0f, 1.0f);
+                return static_cast<std::uint8_t>(std::lround(cl * 255.0f));
+            };
+            effFill = {toB(va.primaryColor[0]), toB(va.primaryColor[1]), toB(va.primaryColor[2]), toB(va.primaryColor[3])};
+        }
+    }
+    const double r = std::max(1e-4, effRadius);
     double maxX = 1.0, maxY = 1.0;
     constexpr int kSteps = 12;
     fc.contours.reserve(cloud.points().size());
@@ -2557,7 +2759,7 @@ SvgX2d SvgX2d::fromPointCloud(const PointCloud2d& cloud, double pointRadius, stu
     fc.width = maxX + 4.0;
     fc.height = maxY + 4.0;
     auto doc = detail::createSvgXFromContours(fc);
-    applyFillOnlyStyle(doc, fill);
+    applyFillOnlyStyle(doc, effFill);
     return SvgX2d(std::move(doc));
 }
 
@@ -2570,7 +2772,7 @@ SvgX2d SvgX2d::fromParametricCurve(const ScalarParametric2DFunc& fn, double tMin
 }
 
 void SvgX2d::applyTransformImpl(const stucanvas::svgx::SvgXTransform& tx, std::string_view targetId, bool replaceExisting) {
-    doc_ = detail::applySvgXTransform(doc_, tx, targetId, replaceExisting);
+    mutableDoc() = detail::applySvgXTransform(readDoc(), tx, targetId, replaceExisting);
 }
 
 void SvgX2d::applyRotateAroundImpl(Point2d pivot, double angleDeg) {
@@ -2607,23 +2809,24 @@ Point2d computeAnchorOnRect(const Rectangle2d& r, SvgXAlign align) noexcept {
 
 } // namespace
 
-Rectangle2d SvgX2d::bounds() const {
+Rectangle2d SvgX2d::bounds() const { return inspect().bounds; }
+
+SvgXInspection2d SvgX2d::inspect() const {
     const auto fc = flatten(8U, false);
-    double minX = 1e30, minY = 1e30, maxX = -1e30, maxY = -1e30;
-    bool any = false;
-    for (const auto& c : fc.contours) {
-        for (const auto& pt : c) {
-            minX = std::min(minX, pt[0]);
-            minY = std::min(minY, pt[1]);
-            maxX = std::max(maxX, pt[0]);
-            maxY = std::max(maxY, pt[1]);
-            any = true;
+    SvgXInspection2d report{.contours = fc.contours.size(),
+        .closedContours = static_cast<std::size_t>(std::count(fc.closed.begin(), fc.closed.end(), true))};
+    auto& [lo, hi] = report.bounds;
+    for (const auto& contour : fc.contours) {
+        for (const auto& pt : contour) {
+            if (report.points++ == 0) lo = hi = Point2d{.x = pt[0], .y = pt[1]};
+            lo.x = std::min(lo.x, pt[0]);
+            lo.y = std::min(lo.y, pt[1]);
+            hi.x = std::max(hi.x, pt[0]);
+            hi.y = std::max(hi.y, pt[1]);
         }
     }
-    if (!any) {
-        return {{0.0, 0.0}, {doc_.width, doc_.height}};
-    }
-    return {{minX, minY}, {maxX, maxY}};
+    if (!report.points) hi = {.x = readDoc().width, .y = readDoc().height};
+    return report;
 }
 
 Point2d SvgX2d::size() const {
@@ -2641,6 +2844,8 @@ Point2d SvgX2d::anchorPoint(SvgXAlign align) const {
 }
 
 void SvgX2d::applyPlaceAtImpl(Point2d target, SvgXAlign anchor) {
+    if (!std::isfinite(target.x) || !std::isfinite(target.y))
+        throw std::invalid_argument("placeAt: expected a finite target");
     const Point2d src = anchorPoint(anchor);
     applyTransformImpl({.sx = 1.0, .sy = 1.0, .tx = target.x - src.x, .ty = target.y - src.y}, "", false);
 }
@@ -2689,8 +2894,8 @@ SvgX2d SvgX2d::merge(std::span<const SvgX2d> items) {
     }
     SvgX2d out(std::move(doc));
     const Rectangle2d b = out.bounds();
-    out.doc_.width = std::max(maxW, b.maximum.x);
-    out.doc_.height = std::max(maxH, b.maximum.y);
+    out.mutableDoc().width = std::max(maxW, b.maximum.x);
+    out.mutableDoc().height = std::max(maxH, b.maximum.y);
     return out;
 }
 
@@ -2773,15 +2978,15 @@ SvgX2d SvgX2d::layoutColumn(std::span<const SvgX2d> items, double gap, SvgXAlign
 }
 
 void SvgX2d::applyWriteImpl(double progress, const SvgXWriteAnimationConfig& cfg) {
-    doc_ = detail::applySvgXWriteAnimation(doc_, progress, cfg);
+    mutableDoc() = detail::applySvgXWriteAnimation(readDoc(), progress, cfg);
 }
 
 void SvgX2d::applyWarpImpl(const SvgXWarpConfig& cfg) {
-    doc_ = detail::applySvgXWarp(doc_, cfg);
+    mutableDoc() = detail::applySvgXWarp(readDoc(), cfg);
 }
 
 void SvgX2d::applyLocalWarpImpl(const SvgXLocalWarpConfig& cfg) {
-    doc_ = detail::applySvgXLocalWarp(doc_, cfg);
+    mutableDoc() = detail::applySvgXLocalWarp(readDoc(), cfg);
 }
 
 void SvgX2d::applyWarpRegionImpl(SvgXRegionSelector sel, std::function<Point2d(const SvgXPointSample&)> fn) {
@@ -2802,31 +3007,31 @@ void SvgX2d::applyWarpRegionImpl(SvgXRegionSelector sel, std::function<Point2d(c
             contour[pi][1] = sample.position.y * (1.0 - w) + next.y * w;
         }
     }
-    doc_ = detail::createSvgXFromContours(fc);
+    mutableDoc() = detail::createSvgXFromContours(fc);
 }
 
 void SvgX2d::applyBooleanImpl(const SvgX2d& other, SvgXBooleanOp op) {
-    doc_ = detail::applySvgXBoolean(doc_, other.doc_, op);
+    mutableDoc() = detail::applySvgXBoolean(readDoc(), other.readDoc(), op);
 }
 
 void SvgX2d::applyCutImpl(const SvgXCutConfig& cfg) {
-    doc_ = detail::applySvgXCut(doc_, cfg);
+    mutableDoc() = detail::applySvgXCut(readDoc(), cfg);
 }
 
 void SvgX2d::applyCutByImpl(const SvgX2d& cutter, SvgXCutSide side) {
-    doc_ = detail::applySvgXCutByDocument(doc_, cutter.doc_, side);
+    mutableDoc() = detail::applySvgXCutByDocument(readDoc(), cutter.readDoc(), side);
 }
 
 void SvgX2d::applyMorphImpl(const SvgX2d& target, const SvgXMorphConfig& cfg) {
-    doc_ = detail::applySvgXMorph(doc_, target.doc_, cfg);
+    mutableDoc() = detail::applySvgXMorph(readDoc(), target.readDoc(), cfg);
 }
 
 void SvgX2d::applyFeatureMorphImpl(const SvgX2d& target, const SvgXFeatureMorphConfig& cfg) {
-    doc_ = detail::applySvgXFeatureMorph(doc_, target.doc_, cfg);
+    mutableDoc() = detail::applySvgXFeatureMorph(readDoc(), target.readDoc(), cfg);
 }
 
 SvgXFlattenedContours SvgX2d::flatten(std::uint32_t curveSubdivisions, bool expandStrokes) const {
-    return detail::extractSvgXContours(doc_, curveSubdivisions, expandStrokes);
+    return detail::extractSvgXContours(readDoc(), curveSubdivisions, expandStrokes);
 }
 
 LineSegments2d SvgX2d::toLineSegments(std::uint32_t curveSubdivisions) const {
@@ -2904,8 +3109,8 @@ Mesh3d SvgX2d::toMesh3d(double height, std::uint32_t curveSubdivisions) const {
     return Mesh3d::fromRaw(std::move(pos), std::move(idx));
 }
 
-SCanvas SvgX2d::toSCanvas(const SvgXToSCanvasDesc& desc) const {
-    return SCanvas::fromSvgX(*this, desc);
+Vector SvgX2d::toVector(const SvgXToVectorDesc& desc) const {
+    return Vector::fromSvgX(*this, desc);
 }
 
 // ============================================================================
@@ -3508,11 +3713,6 @@ PointCloud2d PointCloud2d::scale(this PointCloud2d self, Point2d factors) {
     return self;
 }
 
-PointCloud2d PointCloud2d::withVectorArt(this PointCloud2d self, std::uint32_t vectorArtId) {
-    self.art_.vectorArtId = vectorArtId;
-    return self;
-}
-
 LineSegments2d LineSegments2d::translate(this LineSegments2d self, Point2d delta) {
     self.applyTranslateImpl(delta);
     return self;
@@ -3533,11 +3733,6 @@ LineSegments2d LineSegments2d::scale(this LineSegments2d self, double uniform) {
 
 LineSegments2d LineSegments2d::scale(this LineSegments2d self, Point2d factors) {
     self.applyScaleImpl(factors);
-    return self;
-}
-
-LineSegments2d LineSegments2d::withVectorArt(this LineSegments2d self, std::uint32_t vectorArtId) {
-    self.art_.vectorArtId = vectorArtId;
     return self;
 }
 
@@ -3565,11 +3760,6 @@ PointCloud3d PointCloud3d::transform(this PointCloud3d self, const Mat4d& m) {
     return self;
 }
 
-PointCloud3d PointCloud3d::withVectorArt(this PointCloud3d self, std::uint32_t vectorArtId) {
-    self.art_.vectorArtId = vectorArtId;
-    return self;
-}
-
 Polyline3d Polyline3d::translate(this Polyline3d self, Point3d delta) {
     self.applyTranslateImpl(delta);
     return self;
@@ -3594,11 +3784,6 @@ Polyline3d Polyline3d::transform(this Polyline3d self, const Mat4d& m) {
     return self;
 }
 
-Polyline3d Polyline3d::withVectorArt(this Polyline3d self, std::uint32_t vectorArtId) {
-    self.art_.vectorArtId = vectorArtId;
-    return self;
-}
-
 Mesh2d Mesh2d::translate(this Mesh2d self, Point2d delta) {
     self.applyTranslateImpl(delta);
     return self;
@@ -3619,11 +3804,6 @@ Mesh2d Mesh2d::scale(this Mesh2d self, double uniform) {
 
 Mesh2d Mesh2d::scale(this Mesh2d self, Point2d factors) {
     self.applyScaleImpl(factors);
-    return self;
-}
-
-Mesh2d Mesh2d::withVectorArt(this Mesh2d self, std::uint32_t vectorArtId) {
-    self.art_.vectorArtId = vectorArtId;
     return self;
 }
 
@@ -3974,23 +4154,8 @@ Mesh3d Mesh3d::morphTo(this Mesh3d self, const Mesh3d& target, double t, double 
     return self;
 }
 
-Mesh3d Mesh3d::withMaterial(this Mesh3d self, std::uint32_t materialId) {
-    self.art_.materialId = materialId;
-    return self;
-}
-
-Mesh3d Mesh3d::withVectorArt(this Mesh3d self, std::uint32_t vectorArtId) {
-    self.art_.vectorArtId = vectorArtId;
-    return self;
-}
-
-Mesh3d Mesh3d::withCustomShader(this Mesh3d self, std::uint32_t customShaderId) {
-    self.art_.customShaderArtId = customShaderId;
-    return self;
-}
-
 Mesh3d Mesh3d::withVertexColors(this Mesh3d self, std::vector<float> rgba) {
-    self.vertexColors_ = std::move(rgba);
+    self.mutableData().vertexColors = std::move(rgba);
     return self;
 }
 
@@ -4094,21 +4259,6 @@ Brep3d Brep3d::arrayRadial(this Brep3d self, std::uint32_t count, const Line3d& 
     return self;
 }
 
-Brep3d Brep3d::withMaterial(this Brep3d self, std::uint32_t materialId) {
-    self.art_.materialId = materialId;
-    return self;
-}
-
-Brep3d Brep3d::withVectorArt(this Brep3d self, std::uint32_t vectorArtId) {
-    self.art_.vectorArtId = vectorArtId;
-    return self;
-}
-
-Brep3d Brep3d::withCustomShader(this Brep3d self, std::uint32_t customShaderId) {
-    self.art_.customShaderArtId = customShaderId;
-    return self;
-}
-
 Volume3d Volume3d::offset(this Volume3d self, double offsetWorld, VolumeRegionSelector sel) {
     self.applyOffsetImpl(offsetWorld, std::move(sel));
     return self;
@@ -4149,31 +4299,6 @@ Volume3d Volume3d::subtract(this Volume3d self, const Volume3d& other) {
 
 Volume3d Volume3d::intersect(this Volume3d self, const Volume3d& other) {
     return std::move(self).boolean(other, BooleanOperation::Intersection);
-}
-
-Volume3d Volume3d::withMaterial(this Volume3d self, std::uint32_t materialId) {
-    self.art_.materialId = materialId;
-    return self;
-}
-
-Volume3d Volume3d::withCustomShader(this Volume3d self, std::uint32_t customShaderId) {
-    self.art_.customShaderArtId = customShaderId;
-    return self;
-}
-
-SCanvas SCanvas::write(this SCanvas self, double progress, const SvgXWriteAnimationConfig& config) {
-    self.applyWriteImpl(progress, config);
-    return self;
-}
-
-SCanvas SCanvas::morphTo(this SCanvas self, const SCanvas& target, double progress) {
-    self.applyMorphImpl(target, progress);
-    return self;
-}
-
-SCanvas SCanvas::withVectorArt(this SCanvas self, std::uint32_t id) {
-    self.art_.vectorArtId = id;
-    return self;
 }
 
 SvgX2d SvgX2d::transform(this SvgX2d self, const stucanvas::svgx::SvgXTransform& tx, std::string_view targetId, bool replaceExisting) {
@@ -4222,24 +4347,16 @@ SvgX2d SvgX2d::alignTo(this SvgX2d self, const SvgX2d& other, SvgXAlign selfAnch
     return self;
 }
 
-SvgX2d SvgX2d::write(this SvgX2d self, double progress, const SvgXWriteAnimationConfig& cfg) {
-    self.applyWriteImpl(progress, cfg);
-    return self;
+SvgX2d SvgX2d::unite(this SvgX2d self, const SvgX2d& other) {
+    return std::move(self).boolean(other, SvgXBooleanOp::Union);
 }
 
-SvgX2d SvgX2d::warp(this SvgX2d self, const SvgXWarpConfig& cfg) {
-    self.applyWarpImpl(cfg);
-    return self;
+SvgX2d SvgX2d::subtract(this SvgX2d self, const SvgX2d& other) {
+    return std::move(self).boolean(other, SvgXBooleanOp::Difference);
 }
 
-SvgX2d SvgX2d::localWarp(this SvgX2d self, const SvgXLocalWarpConfig& cfg) {
-    self.applyLocalWarpImpl(cfg);
-    return self;
-}
-
-SvgX2d SvgX2d::warpRegion(this SvgX2d self, SvgXRegionSelector sel, std::function<Point2d(const SvgXPointSample&)> fn) {
-    self.applyWarpRegionImpl(std::move(sel), std::move(fn));
-    return self;
+SvgX2d SvgX2d::intersect(this SvgX2d self, const SvgX2d& other) {
+    return std::move(self).boolean(other, SvgXBooleanOp::Intersection);
 }
 
 SvgX2d SvgX2d::boolean(this SvgX2d self, const SvgX2d& other, SvgXBooleanOp op) {
@@ -4257,19 +4374,385 @@ SvgX2d SvgX2d::cutBy(this SvgX2d self, const SvgX2d& cutter, SvgXCutSide side) {
     return self;
 }
 
-SvgX2d SvgX2d::morphTo(this SvgX2d self, const SvgX2d& target, const SvgXMorphConfig& cfg) {
-    self.applyMorphImpl(target, cfg);
+// ============================================================================
+// Generic Procedural Mesh3d UVs, Structural Primitives, Arrays, MeshBuilder & Noise
+// ============================================================================
+
+Mesh3d Mesh3d::beam(Point3d startMeters, Point3d endMeters, double radiusMeters, int segments, bool squareSection) {
+    const double dx = endMeters.x - startMeters.x;
+    const double dy = endMeters.y - startMeters.y;
+    const double dz = endMeters.z - startMeters.z;
+    const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 1e-9) {
+        return Mesh3d{};
+    }
+    const int segs = squareSection ? 4 : std::max(3, segments);
+    const double r = std::max(1e-5, radiusMeters);
+    const Point3d dir{dx / len, dy / len, dz / len};
+    const Point3d ref = (std::abs(dir.y) < 0.95) ? Point3d{0.0, 1.0, 0.0} : Point3d{1.0, 0.0, 0.0};
+    double ux = ref.y * dir.z - ref.z * dir.y;
+    double uy = ref.z * dir.x - ref.x * dir.z;
+    double uz = ref.x * dir.y - ref.y * dir.x;
+    const double uLen = std::sqrt(ux * ux + uy * uy + uz * uz);
+    ux /= uLen; uy /= uLen; uz /= uLen;
+    const double vx = dir.y * uz - dir.z * uy;
+    const double vy = dir.z * ux - dir.x * uz;
+    const double vz = dir.x * uy - dir.y * ux;
+
+    MeshBuilder b;
+    const double angleOffset = squareSection ? (kPi * 0.25) : 0.0;
+    const double radEff = squareSection ? (r * 1.4142135623730951) : r;
+    const std::uint32_t c0 = b.addVertex(startMeters, {0.5, 0.5});
+    const std::uint32_t c1 = b.addVertex(endMeters, {0.5, 0.5});
+    std::vector<std::uint32_t> ring0(static_cast<std::size_t>(segs));
+    std::vector<std::uint32_t> ring1(static_cast<std::size_t>(segs));
+    for (int i = 0; i < segs; ++i) {
+        const double u = static_cast<double>(i) / static_cast<double>(segs);
+        const double a = angleOffset + 2.0 * kPi * u;
+        const double ca = std::cos(a);
+        const double sa = std::sin(a);
+        const double rx = (ux * ca + vx * sa) * radEff;
+        const double ry = (uy * ca + vy * sa) * radEff;
+        const double rz = (uz * ca + vz * sa) * radEff;
+        ring0[static_cast<std::size_t>(i)] = b.addVertex({startMeters.x + rx, startMeters.y + ry, startMeters.z + rz}, {u, 0.0});
+        ring1[static_cast<std::size_t>(i)] = b.addVertex({endMeters.x + rx, endMeters.y + ry, endMeters.z + rz}, {u, len});
+    }
+    for (int i = 0; i < segs; ++i) {
+        const std::size_t a = static_cast<std::size_t>(i);
+        const std::size_t next = static_cast<std::size_t>((i + 1) % segs);
+        b.addTriangle(c0, ring0[next], ring0[a]);
+        b.addTriangle(c1, ring1[a], ring1[next]);
+        b.addQuad(ring0[a], ring0[next], ring1[next], ring1[a]);
+    }
+    return b.build();
+}
+
+Mesh3d Mesh3d::loftProfiles(std::span<const std::vector<Point3d>> rings, bool closed) {
+    if (rings.size() < 2U) {
+        return Mesh3d{};
+    }
+    const std::size_t ringN = rings[0].size();
+    if (ringN < 3U) {
+        return Mesh3d{};
+    }
+    for (const auto& r : rings) {
+        if (r.size() != ringN) {
+            throw std::invalid_argument("Mesh3d::loftProfiles: all profile rings must have identical point counts");
+        }
+    }
+    MeshBuilder b;
+    std::vector<std::vector<std::uint32_t>> ids(rings.size(), std::vector<std::uint32_t>(ringN));
+    for (std::size_t ri = 0; ri < rings.size(); ++ri) {
+        const double v = static_cast<double>(ri) / static_cast<double>(rings.size() - 1U);
+        for (std::size_t pi = 0; pi < ringN; ++pi) {
+            const double u = static_cast<double>(pi) / static_cast<double>(ringN);
+            ids[ri][pi] = b.addVertex(rings[ri][pi], {u, v});
+        }
+    }
+    for (std::size_t ri = 0; ri + 1U < rings.size(); ++ri) {
+        for (std::size_t pi = 0; pi < ringN; ++pi) {
+            const std::size_t pn = (pi + 1U) % ringN;
+            b.addQuad(ids[ri][pi], ids[ri][pn], ids[ri + 1U][pn], ids[ri + 1U][pi]);
+        }
+    }
+    if (closed) {
+        Point3d cBot{}, cTop{};
+        for (const auto& p : rings.front()) { cBot.x += p.x; cBot.y += p.y; cBot.z += p.z; }
+        for (const auto& p : rings.back()) { cTop.x += p.x; cTop.y += p.y; cTop.z += p.z; }
+        const double invN = 1.0 / static_cast<double>(ringN);
+        const std::uint32_t botC = b.addVertex({cBot.x * invN, cBot.y * invN, cBot.z * invN}, {0.5, 0.5});
+        const std::uint32_t topC = b.addVertex({cTop.x * invN, cTop.y * invN, cTop.z * invN}, {0.5, 0.5});
+        for (std::size_t pi = 0; pi < ringN; ++pi) {
+            const std::size_t pn = (pi + 1U) % ringN;
+            b.addTriangle(botC, ids.front()[pn], ids.front()[pi]);
+            b.addTriangle(topC, ids.back()[pi], ids.back()[pn]);
+        }
+    }
+    return b.build();
+}
+
+Mesh3d Mesh3d::arrayX(this Mesh3d self, std::uint32_t count, double stepMeters) {
+    return std::move(self).arrayLinear(count, {stepMeters, 0.0, 0.0}, 1.0);
+}
+
+Mesh3d Mesh3d::arrayY(this Mesh3d self, std::uint32_t count, double stepMeters) {
+    return std::move(self).arrayLinear(count, {0.0, stepMeters, 0.0}, 1.0);
+}
+
+Mesh3d Mesh3d::arrayZ(this Mesh3d self, std::uint32_t count, double stepMeters) {
+    return std::move(self).arrayLinear(count, {0.0, 0.0, stepMeters}, 1.0);
+}
+
+Mesh3d Mesh3d::arrayGrid(this Mesh3d self, std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, Point3d stepMeters) {
+    if (nx > 1U) self = std::move(self).arrayX(nx, stepMeters.x);
+    if (ny > 1U) self = std::move(self).arrayY(ny, stepMeters.y);
+    if (nz > 1U) self = std::move(self).arrayZ(nz, stepMeters.z);
     return self;
 }
 
-SvgX2d SvgX2d::featureMorphTo(this SvgX2d self, const SvgX2d& target, const SvgXFeatureMorphConfig& cfg) {
-    self.applyFeatureMorphImpl(target, cfg);
+Mesh3d Mesh3d::withUvs(this Mesh3d self, std::vector<float> uvs) {
+    self.mutableData().uvs = std::move(uvs);
     return self;
 }
 
-SvgX2d SvgX2d::withVectorArt(this SvgX2d self, std::uint32_t id) {
-    self.art_.vectorArtId = id;
+Mesh3d Mesh3d::flatShaded(this Mesh3d self) {
+    self.flushTransform();
+    const auto& src = self.readData();
+    const std::size_t triCount = src.indices.size() / 3U;
+    if (triCount == 0U) {
+        return self;
+    }
+    const bool hasColors = (src.vertexColors.size() >= (src.positions.size() / 3U) * 4U);
+    const bool hasUvs = (src.uvs.size() >= (src.positions.size() / 3U) * 2U);
+
+    MeshPayload next{};
+    next.positions.reserve(triCount * 9U);
+    next.indices.reserve(triCount * 3U);
+    if (hasColors) next.vertexColors.reserve(triCount * 12U);
+    if (hasUvs) next.uvs.reserve(triCount * 6U);
+
+    for (std::size_t i = 0; i < src.indices.size(); ++i) {
+        const std::uint32_t vi = src.indices[i];
+        next.positions.push_back(src.positions[static_cast<std::size_t>(vi) * 3U + 0U]);
+        next.positions.push_back(src.positions[static_cast<std::size_t>(vi) * 3U + 1U]);
+        next.positions.push_back(src.positions[static_cast<std::size_t>(vi) * 3U + 2U]);
+        if (hasColors) {
+            const std::size_t ck = static_cast<std::size_t>(vi) * 4U;
+            next.vertexColors.insert(next.vertexColors.end(), {src.vertexColors[ck], src.vertexColors[ck + 1U], src.vertexColors[ck + 2U], src.vertexColors[ck + 3U]});
+        }
+        if (hasUvs) {
+            const std::size_t uk = static_cast<std::size_t>(vi) * 2U;
+            next.uvs.insert(next.uvs.end(), {src.uvs[uk], src.uvs[uk + 1U]});
+        }
+        next.indices.push_back(static_cast<std::uint32_t>(i));
+    }
+    self.data_ = std::make_shared<MeshPayload>(std::move(next));
     return self;
+}
+
+Mesh3d Mesh3d::withPlanarUV(this Mesh3d self, double scaleU, double scaleV) {
+    self.flushTransform();
+    const auto& pos = self.readData().positions;
+    const std::size_t vCount = pos.size() / 3U;
+    std::vector<float> uvs(vCount * 2U, 0.0f);
+    for (std::size_t i = 0; i < vCount; ++i) {
+        uvs[i * 2U + 0U] = static_cast<float>(pos[i * 3U + 0U] * scaleU);
+        uvs[i * 2U + 1U] = static_cast<float>(pos[i * 3U + 2U] * scaleV);
+    }
+    self.mutableData().uvs = std::move(uvs);
+    return self;
+}
+
+Mesh3d Mesh3d::withBoxUV(this Mesh3d self, double scale) {
+    self = std::move(self).flatShaded();
+    const auto& pos = self.readData().positions;
+    const auto& idx = self.readData().indices;
+    const std::size_t vCount = pos.size() / 3U;
+    std::vector<float> uvs(vCount * 2U, 0.0f);
+    for (std::size_t t = 0; t + 2U < idx.size(); t += 3U) {
+        const std::uint32_t i0 = idx[t], i1 = idx[t + 1U], i2 = idx[t + 2U];
+        const double ax = pos[i0 * 3U], ay = pos[i0 * 3U + 1U], az = pos[i0 * 3U + 2U];
+        const double bx = pos[i1 * 3U] - ax, by = pos[i1 * 3U + 1U] - ay, bz = pos[i1 * 3U + 2U] - az;
+        const double cx = pos[i2 * 3U] - ax, cy = pos[i2 * 3U + 1U] - ay, cz = pos[i2 * 3U + 2U] - az;
+        const double nx = std::abs(by * cz - bz * cy);
+        const double ny = std::abs(bz * cx - bx * cz);
+        const double nz = std::abs(bx * cy - by * cx);
+        for (const std::uint32_t vi : {i0, i1, i2}) {
+            const double px = pos[vi * 3U], py = pos[vi * 3U + 1U], pz = pos[vi * 3U + 2U];
+            if (nx >= ny && nx >= nz) {
+                uvs[vi * 2U + 0U] = static_cast<float>(pz * scale);
+                uvs[vi * 2U + 1U] = static_cast<float>(py * scale);
+            } else if (ny >= nx && ny >= nz) {
+                uvs[vi * 2U + 0U] = static_cast<float>(px * scale);
+                uvs[vi * 2U + 1U] = static_cast<float>(pz * scale);
+            } else {
+                uvs[vi * 2U + 0U] = static_cast<float>(px * scale);
+                uvs[vi * 2U + 1U] = static_cast<float>(py * scale);
+            }
+        }
+    }
+    self.mutableData().uvs = std::move(uvs);
+    return self;
+}
+
+Mesh3d Mesh3d::withSphericalUV(this Mesh3d self) {
+    self.flushTransform();
+    const auto b = self.bounds();
+    const Point3d c = b.center();
+    const auto& pos = self.readData().positions;
+    const std::size_t vCount = pos.size() / 3U;
+    std::vector<float> uvs(vCount * 2U, 0.0f);
+    for (std::size_t i = 0; i < vCount; ++i) {
+        const double dx = pos[i * 3U + 0U] - c.x;
+        const double dy = pos[i * 3U + 1U] - c.y;
+        const double dz = pos[i * 3U + 2U] - c.z;
+        const double r = std::max(1e-9, std::sqrt(dx * dx + dy * dy + dz * dz));
+        const double u = 0.5 + std::atan2(dz, dx) / (2.0 * kPi);
+        const double v = 0.5 - std::asin(std::clamp(dy / r, -1.0, 1.0)) / kPi;
+        uvs[i * 2U + 0U] = static_cast<float>(u);
+        uvs[i * 2U + 1U] = static_cast<float>(v);
+    }
+    self.mutableData().uvs = std::move(uvs);
+    return self;
+}
+
+Mesh3d Mesh3d::withCylindricalUV(this Mesh3d self, double heightScale) {
+    self.flushTransform();
+    const auto b = self.bounds();
+    const Point3d c = b.center();
+    const auto& pos = self.readData().positions;
+    const std::size_t vCount = pos.size() / 3U;
+    std::vector<float> uvs(vCount * 2U, 0.0f);
+    for (std::size_t i = 0; i < vCount; ++i) {
+        const double dx = pos[i * 3U + 0U] - c.x;
+        const double dy = pos[i * 3U + 1U] - b.minimum.y;
+        const double dz = pos[i * 3U + 2U] - c.z;
+        const double u = 0.5 + std::atan2(dz, dx) / (2.0 * kPi);
+        uvs[i * 2U + 0U] = static_cast<float>(u);
+        uvs[i * 2U + 1U] = static_cast<float>(dy * heightScale);
+    }
+    self.mutableData().uvs = std::move(uvs);
+    return self;
+}
+
+Volume3d Volume3d::fromField(std::uint32_t nx,
+                             std::uint32_t ny,
+                             std::uint32_t nz,
+                             Point3d minMeters,
+                             Point3d maxMeters,
+                             std::function<float(Point3d)> densityFn,
+                             VolumeFieldKind kind) {
+    const std::uint32_t w = std::max(1U, nx);
+    const std::uint32_t h = std::max(1U, ny);
+    const std::uint32_t d = std::max(1U, nz);
+    std::vector<float> field(static_cast<std::size_t>(w) * h * d, 0.0f);
+    if (densityFn) {
+        for (std::uint32_t z = 0; z < d; ++z) {
+            const double fz = (static_cast<double>(z) + 0.5) / static_cast<double>(d);
+            const double pz = minMeters.z + (maxMeters.z - minMeters.z) * fz;
+            for (std::uint32_t y = 0; y < h; ++y) {
+                const double fy = (static_cast<double>(y) + 0.5) / static_cast<double>(h);
+                const double py = minMeters.y + (maxMeters.y - minMeters.y) * fy;
+                for (std::uint32_t x = 0; x < w; ++x) {
+                    const double fx = (static_cast<double>(x) + 0.5) / static_cast<double>(w);
+                    const double px = minMeters.x + (maxMeters.x - minMeters.x) * fx;
+                    const float val = densityFn({px, py, pz});
+                    field[(static_cast<std::size_t>(z) * h + y) * w + x] = std::isfinite(val) ? val : 0.0f;
+                }
+            }
+        }
+    }
+    return Volume3d::grid(w, h, d, minMeters, maxMeters, kind, std::move(field));
+}
+
+std::uint32_t MeshBuilder::addVertex(Point3d pos, Point2d uv, std::array<float, 4> rgba) {
+    const std::uint32_t idx = static_cast<std::uint32_t>(positions_.size() / 3U);
+    positions_.insert(positions_.end(), {pos.x, pos.y, pos.z});
+    uvs_.insert(uvs_.end(), {static_cast<float>(uv.x), static_cast<float>(uv.y)});
+    colors_.insert(colors_.end(), {rgba[0], rgba[1], rgba[2], rgba[3]});
+    if (rgba[0] != 1.0f || rgba[1] != 1.0f || rgba[2] != 1.0f || rgba[3] != 1.0f) {
+        hasCustomColors_ = true;
+    }
+    return idx;
+}
+
+void MeshBuilder::addTriangle(std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+    indices_.insert(indices_.end(), {a, b, c});
+}
+
+void MeshBuilder::addQuad(std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+    indices_.insert(indices_.end(), {a, b, c, a, c, d});
+}
+
+void MeshBuilder::addBox(Point3d mn, Point3d mx, std::array<float, 4> rgba) {
+    const std::array<Point3d, 8> c{{
+        {mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z}, {mx.x, mx.y, mn.z}, {mn.x, mx.y, mn.z},
+        {mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z}, {mx.x, mx.y, mx.z}, {mn.x, mx.y, mx.z},
+    }};
+    const std::array<std::array<std::size_t, 4>, 6> faces{{
+        {0, 3, 2, 1}, {4, 5, 6, 7}, {0, 4, 7, 3},
+        {1, 2, 6, 5}, {0, 1, 5, 4}, {3, 7, 6, 2},
+    }};
+    for (const auto& f : faces) {
+        const std::uint32_t v0 = addVertex(c[f[0]], {0.0, 0.0}, rgba);
+        const std::uint32_t v1 = addVertex(c[f[1]], {1.0, 0.0}, rgba);
+        const std::uint32_t v2 = addVertex(c[f[2]], {1.0, 1.0}, rgba);
+        const std::uint32_t v3 = addVertex(c[f[3]], {0.0, 1.0}, rgba);
+        addQuad(v0, v1, v2, v3);
+    }
+}
+
+void MeshBuilder::addBeam(Point3d startMeters, Point3d endMeters, double radiusMeters, int segments, std::array<float, 4> rgba) {
+    const Mesh3d b = Mesh3d::beam(startMeters, endMeters, radiusMeters, segments, false);
+    const auto& bp = b.rawPositions();
+    const auto& bi = b.indices();
+    const auto& buv = b.uvs();
+    const std::uint32_t base = static_cast<std::uint32_t>(positions_.size() / 3U);
+    const std::size_t vc = bp.size() / 3U;
+    for (std::size_t i = 0; i < vc; ++i) {
+        const Point2d uv = (buv.size() >= (i + 1U) * 2U) ? Point2d{buv[i * 2U], buv[i * 2U + 1U]} : Point2d{};
+        (void)addVertex({bp[i * 3U], bp[i * 3U + 1U], bp[i * 3U + 2U]}, uv, rgba);
+    }
+    for (const std::uint32_t idx : bi) {
+        indices_.push_back(base + idx);
+    }
+}
+
+Mesh3d MeshBuilder::build() const {
+    Mesh3d out = Mesh3d::fromRaw(positions_, indices_).withUvs(uvs_);
+    if (hasCustomColors_) {
+        out = std::move(out).withVertexColors(colors_);
+    }
+    return out;
+}
+
+double valueNoise3d(Point3d p) noexcept {
+    auto hash3 = [](int ix, int iy, int iz) noexcept -> double {
+        std::uint32_t h = static_cast<std::uint32_t>(ix) * 374761393U
+                        + static_cast<std::uint32_t>(iy) * 668265263U
+                        + static_cast<std::uint32_t>(iz) * 2147483647U;
+        h = (h ^ (h >> 13U)) * 1274126177U;
+        h ^= (h >> 16U);
+        return static_cast<double>(h & 0x00FFFFFFU) / static_cast<double>(0x01000000U);
+    };
+    const int ix = static_cast<int>(std::floor(p.x));
+    const int iy = static_cast<int>(std::floor(p.y));
+    const int iz = static_cast<int>(std::floor(p.z));
+    const double fx = p.x - static_cast<double>(ix);
+    const double fy = p.y - static_cast<double>(iy);
+    const double fz = p.z - static_cast<double>(iz);
+    const double ux = fx * fx * (3.0 - 2.0 * fx);
+    const double uy = fy * fy * (3.0 - 2.0 * fy);
+    const double uz = fz * fz * (3.0 - 2.0 * fz);
+    auto lerp = [](double a, double b, double t) noexcept { return a + (b - a) * t; };
+    const double c000 = hash3(ix, iy, iz);
+    const double c100 = hash3(ix + 1, iy, iz);
+    const double c010 = hash3(ix, iy + 1, iz);
+    const double c110 = hash3(ix + 1, iy + 1, iz);
+    const double c001 = hash3(ix, iy, iz + 1);
+    const double c101 = hash3(ix + 1, iy, iz + 1);
+    const double c011 = hash3(ix, iy + 1, iz + 1);
+    const double c111 = hash3(ix + 1, iy + 1, iz + 1);
+    const double x00 = lerp(c000, c100, ux);
+    const double x10 = lerp(c010, c110, ux);
+    const double x01 = lerp(c001, c101, ux);
+    const double x11 = lerp(c011, c111, ux);
+    return lerp(lerp(x00, x10, uy), lerp(x01, x11, uy), uz);
+}
+
+double fbm3d(Point3d p, int octaves, double lacunarity, double gain) noexcept {
+    double sum = 0.0;
+    double amp = 0.5;
+    double norm = 0.0;
+    Point3d q = p;
+    const int n = std::clamp(octaves, 1, 10);
+    for (int i = 0; i < n; ++i) {
+        sum += amp * valueNoise3d(q);
+        norm += amp;
+        q = {q.x * lacunarity, q.y * lacunarity, q.z * lacunarity};
+        amp *= gain;
+    }
+    return (norm > 1e-9) ? (sum / norm) : 0.0;
 }
 
 } // namespace stucanvas::modeling

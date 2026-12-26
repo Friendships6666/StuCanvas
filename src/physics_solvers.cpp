@@ -7,12 +7,25 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Body/BodyLockMulti.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Constraints/ConeConstraint.h>
+#include <Jolt/Physics/Constraints/DistanceConstraint.h>
+#include <Jolt/Physics/Constraints/FixedConstraint.h>
+#include <Jolt/Physics/Constraints/GearConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/PointConstraint.h>
+#include <Jolt/Physics/Constraints/PulleyConstraint.h>
+#include <Jolt/Physics/Constraints/RackAndPinionConstraint.h>
+#include <Jolt/Physics/Constraints/SliderConstraint.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/SoftBody/SoftBodyCreationSettings.h>
@@ -22,7 +35,7 @@
 
 #include <box2d/box2d.h>
 
-#include <ipc/ipc.hpp>
+#include "physics_ipc.h"
 
 #include <NvFlowLoader.h>
 #include <nanovdb/NanoVDB.h>
@@ -131,7 +144,61 @@ b2BodyType toBox2dMotion(std::uint8_t m) noexcept {
 
 } // namespace
 
-namespace stucanvas::physics::detail {
+namespace stucanvas::storm::detail {
+
+static JPH::Vec3 evalField(const ScForceField3DDesc &f, const JPH::Vec3 &worldPos, const JPH::Vec3 &vel,
+                           double simTime) noexcept {
+    const JPH::Vec3 orig(static_cast<float>(f.origin[0]), static_cast<float>(f.origin[1]),
+                         static_cast<float>(f.origin[2]));
+    const JPH::Vec3 rel = worldPos - orig;
+    float attenuation = 1.0f;
+    if (f.radiusMeters > 1e-6) {
+        const float dist = rel.Length();
+        if (dist >= static_cast<float>(f.radiusMeters))
+            return JPH::Vec3::sZero();
+        const float u = 1.0f - dist / static_cast<float>(f.radiusMeters);
+        attenuation = std::pow(std::max(0.0f, u), static_cast<float>(std::max(0.1, f.falloffPower)));
+    }
+    const float gust =
+        1.0f + static_cast<float>(f.gustAmplitude * std::sin(6.283185307179586 * f.gustFrequencyHz * simTime));
+    const float str = static_cast<float>(f.strength) * attenuation * gust;
+
+    JPH::Vec3 dir(static_cast<float>(f.direction[0]), static_cast<float>(f.direction[1]),
+                  static_cast<float>(f.direction[2]));
+    dir = (dir.LengthSq() < 1e-8f) ? JPH::Vec3::sAxisX() : dir.Normalized();
+
+    switch (f.kind) {
+    case 0: // Wind acceleration
+    case 5: // Airflow velocity
+        return dir * str;
+    case 1: { // Vortex (swirl around `dir` axis through `orig`)
+        const JPH::Vec3 radial = rel - dir * rel.Dot(dir);
+        const float rLen = radial.Length();
+        if (rLen < 1e-5f)
+            return JPH::Vec3::sZero();
+        const JPH::Vec3 tangent = dir.Cross(radial / rLen);
+        return tangent * str;
+    }
+    case 2: { // Radial (positive = push outward, negative = attract inward)
+        const float rLen = rel.Length();
+        if (rLen < 1e-5f)
+            return JPH::Vec3::sZero();
+        return (rel / rLen) * str;
+    }
+    case 3: { // Turbulence (smooth curl-like trigonometric field)
+        const float k = static_cast<float>(f.turbulenceFrequency);
+        const float t = static_cast<float>(simTime * 2.1);
+        const float ax = std::sin(worldPos.GetY() * k + t) * std::cos(worldPos.GetZ() * k * 0.7f - t * 0.5f);
+        const float ay = std::sin(worldPos.GetZ() * k - t * 0.8f) * std::cos(worldPos.GetX() * k * 0.7f + t * 0.4f);
+        const float az = std::sin(worldPos.GetX() * k + t * 0.6f) * std::cos(worldPos.GetY() * k * 0.7f - t * 0.9f);
+        return JPH::Vec3(ax, ay, az) * str;
+    }
+    case 4: // Drag
+        return -vel * str;
+    default:
+        return JPH::Vec3::sZero();
+    }
+}
 
 struct JoltWorldBackend::Impl {
     ScWorld3DConfig config{};
@@ -147,6 +214,9 @@ struct JoltWorldBackend::Impl {
     std::vector<std::vector<std::uint32_t>> softBodyIndices{};
     std::vector<std::vector<double>> softBodyVertexPositions{};
     std::vector<ScSoftBodyState3D> cachedSoftBodyStates{};
+    std::vector<JPH::Ref<JPH::Constraint>> constraints{};
+    std::vector<ScForceField3DDesc> forceFields{};
+    double simTimeSeconds{0.0};
     std::uint64_t stepCount{0};
     bool dirtyOptimize{true};
     struct PendingKinematicTarget {
@@ -155,6 +225,144 @@ struct JoltWorldBackend::Impl {
         JPH::Quat quat{JPH::Quat::sIdentity()};
     };
     std::vector<PendingKinematicTarget> pendingKinematicTargets{};
+
+    struct AirSurface {
+        double density, normal, tangent;
+        std::vector<float> inverseMass;
+        std::vector<JPH::Vec3> forces;
+        AirSurface(const ScSoftBody3DDesc &desc, const std::vector<std::uint32_t> &faces)
+            : density(desc.airDensity), normal(desc.normalDrag), tangent(desc.tangentialDrag),
+              inverseMass(desc.meshVertexCount, 0.0f) {
+            const auto rest = [&](std::uint32_t i) {
+                const double *p = desc.meshPositions + 3U * i;
+                return JPH::Vec3(float(p[0]), float(p[1]), float(p[2]));
+            };
+            for (std::size_t t = 0; t < faces.size(); t += 3) {
+                const auto a = faces[t], b = faces[t + 1], c = faces[t + 2];
+                const float mass =
+                    (rest(b) - rest(a)).Cross(rest(c) - rest(a)).Length() * float(desc.surfaceDensity / 6.);
+                for (auto i : {a, b, c})
+                    inverseMass[i] += mass;
+            }
+            for (auto &m : inverseMass)
+                m = m > 0 ? 1.f / m : 0.f;
+        }
+    };
+    std::vector<AirSurface> air;
+    bool hasAirflow{false};
+    std::unique_ptr<ClothContact> contact;
+    std::vector<double> previous, predicted;
+
+    void collectCloth(std::vector<double> &positions, bool initialize) {
+        positions.clear();
+        std::vector<std::uint32_t> faces;
+        std::vector<double> weights;
+        for (std::size_t i = 0; i < softBodyIds.size(); ++i) {
+            JPH::BodyLockRead lock(physicsSystem.GetBodyLockInterface(), softBodyIds[i]);
+            if (!lock.Succeeded())
+                throw std::runtime_error("IPC: cloth body unavailable");
+            const auto &body = lock.GetBody();
+            const auto transform = body.GetCenterOfMassTransform();
+            const auto &verts =
+                static_cast<const JPH::SoftBodyMotionProperties *>(body.GetMotionProperties())->GetVertices();
+            if (initialize) {
+                const auto offset = static_cast<std::uint32_t>(weights.size());
+                for (auto v : softBodyIndices[i])
+                    faces.push_back(offset + v);
+                for (const auto &v : verts)
+                    weights.push_back(v.mInvMass);
+            }
+            for (const auto &v : verts) {
+                const auto p = transform * v.mPosition;
+                positions.insert(positions.end(), {p.GetX(), p.GetY(), p.GetZ()});
+            }
+        }
+        if (initialize)
+            contact = std::make_unique<ClothContact>(config, positions, faces, weights);
+    }
+
+    void resolveContacts(float dt) {
+        collectCloth(predicted, false);
+        contact->project(previous, predicted, dt);
+        std::size_t k = 0;
+        for (auto id : softBodyIds) {
+            bool changed = false;
+            {
+                JPH::BodyLockWrite lock(physicsSystem.GetBodyLockInterface(), id);
+                if (!lock.Succeeded())
+                    throw std::runtime_error("IPC: cloth body unavailable");
+                auto &body = lock.GetBody();
+                auto &verts = static_cast<JPH::SoftBodyMotionProperties *>(body.GetMotionProperties())->GetVertices();
+                const auto transform = body.GetCenterOfMassTransform();
+                for (auto &v : verts) {
+                    const auto p = transform * v.mPosition;
+                    const JPH::Vec3 delta(float(predicted[k] - p.GetX()), float(predicted[k + 1] - p.GetY()),
+                                          float(predicted[k + 2] - p.GetZ()));
+                    k += 3;
+                    if (v.mInvMass <= 0 || delta.LengthSq() == 0)
+                        continue;
+                    const auto local = transform.Multiply3x3Transposed(delta);
+                    v.mPosition += local;
+                    v.mVelocity += local / dt;
+                    changed = true;
+                }
+            }
+            if (changed)
+                physicsSystem.GetBodyInterface().ActivateBody(id);
+        }
+    }
+
+    // Evaluate pressure once per deformed triangle. Wind velocities superpose
+    // before relative velocity is squared. Rest-area lumping makes this
+    // acceleration independent of tessellation for a uniform flat sheet.
+    bool applyAirflow(std::size_t i, JPH::SoftBodyMotionProperties &mp, const JPH::RMat44 &com, float dt) {
+        auto &s = air[i];
+        auto &verts = mp.GetVertices();
+        const auto &faces = softBodyIndices[i];
+        s.forces.assign(verts.size(), JPH::Vec3::sZero());
+        for (std::size_t t = 0; t < faces.size(); t += 3) {
+            const auto a = faces[t], b = faces[t + 1], c = faces[t + 2];
+            const auto &va = verts[a];
+            const auto &vb = verts[b];
+            const auto &vc = verts[c];
+            const auto cross = (vb.mPosition - va.mPosition).Cross(vc.mPosition - va.mPosition);
+            const float twiceArea = cross.Length();
+            if (twiceArea < 1e-12f)
+                continue;
+            const auto normal = cross / twiceArea;
+            const auto center = com * ((va.mPosition + vb.mPosition + vc.mPosition) / 3.f);
+            JPH::Vec3 flow = JPH::Vec3::sZero();
+            for (const auto &f : forceFields)
+                if (f.kind == 5 && f.affectSoftBodies)
+                    flow += evalField(f, center, JPH::Vec3::sZero(), simTimeSeconds);
+            const auto rel = com.Multiply3x3Transposed(flow) - (va.mVelocity + vb.mVelocity + vc.mVelocity) / 3.f;
+            const float vn = rel.Dot(normal);
+            const auto tangent = rel - vn * normal;
+            const float scale = float(s.density / 12.) * twiceArea; // 1/2 rho * area / 3
+            // Semi-implicit quadratic drag: limit the per-step response as
+            // wind speed increases instead of overshooting the air velocity.
+            const float inv = (s.inverseMass[a] + s.inverseMass[b] + s.inverseMass[c]) / 3.f;
+            const auto drag = [&](float speed, double coefficient) {
+                const float k = scale * float(coefficient) * speed;
+                return k / (1.f + dt * k * inv);
+            };
+            const auto force =
+                normal * (vn * drag(std::abs(vn), s.normal)) + tangent * drag(tangent.Length(), s.tangent);
+            for (auto j : {a, b, c})
+                s.forces[j] += force;
+        }
+        bool active = false;
+        for (std::size_t j = 0; j < verts.size(); ++j) {
+            if (verts[j].mInvMass <= 0)
+                continue;
+            const auto dv = s.forces[j] * (dt * s.inverseMass[j]);
+            if (dv.LengthSq() > 1e-16f) {
+                verts[j].mVelocity += dv;
+                active = true;
+            }
+        }
+        return active;
+    }
 
     void syncStates() {
         const auto& bi = physicsSystem.GetBodyInterfaceNoLock();
@@ -483,6 +691,8 @@ std::uint32_t JoltWorldBackend::addSoftBody(const ScSoftBody3DDesc& desc) {
         throw std::runtime_error("JoltWorldBackend::addSoftBody: body limit exceeded");
     }
 
+    impl_->air.emplace_back(desc,indicesCopy);
+    impl_->contact.reset();
     impl_->softBodyIds.push_back(bid);
     impl_->softBodyIndices.push_back(std::move(indicesCopy));
     impl_->softBodyVertexPositions.emplace_back(desc.meshVertexCount * 3U, 0.0);
@@ -532,6 +742,282 @@ void JoltWorldBackend::setKinematicTarget(std::uint32_t bodyId, const double* po
     impl_->pendingKinematicTargets.push_back(Impl::PendingKinematicTarget{bodyId, targetPos, q});
 }
 
+std::uint32_t JoltWorldBackend::addJoint(const ScJoint3DDesc& desc) {
+    if (desc.bodyA > impl_->bodyIds.size() || desc.bodyB > impl_->bodyIds.size() ||
+        (desc.bodyA == 0U && desc.bodyB == 0U)) {
+        throw std::out_of_range("PhysicsWorld3D::addJoint: invalid body id(s)");
+    }
+
+    auto& lockIf = impl_->physicsSystem.GetBodyLockInterface();
+    JPH::Body* bA = &JPH::Body::sFixedToWorld;
+    JPH::Body* bB = &JPH::Body::sFixedToWorld;
+
+    JPH::BodyID ids[2];
+    int idCount = 0;
+    if (desc.bodyA != 0U) ids[idCount++] = impl_->bodyIds[desc.bodyA - 1U];
+    if (desc.bodyB != 0U && desc.bodyB != desc.bodyA) ids[idCount++] = impl_->bodyIds[desc.bodyB - 1U];
+
+    JPH::BodyLockMultiWrite multiLock(lockIf, ids, idCount);
+    if (desc.bodyA != 0U) {
+        bA = multiLock.GetBody(0);
+        if (bA == nullptr) throw std::runtime_error("PhysicsWorld3D::addJoint: failed to lock bodyA");
+    }
+    if (desc.bodyB != 0U) {
+        bB = (desc.bodyB == desc.bodyA) ? bA : multiLock.GetBody(desc.bodyA != 0U ? 1 : 0);
+        if (bB == nullptr) throw std::runtime_error("PhysicsWorld3D::addJoint: failed to lock bodyB");
+    }
+
+    const JPH::RVec3 anchorA(static_cast<JPH::Real>(desc.anchorA[0]),
+                             static_cast<JPH::Real>(desc.anchorA[1]),
+                             static_cast<JPH::Real>(desc.anchorA[2]));
+    const JPH::RVec3 anchorB(static_cast<JPH::Real>(desc.anchorB[0]),
+                             static_cast<JPH::Real>(desc.anchorB[1]),
+                             static_cast<JPH::Real>(desc.anchorB[2]));
+    JPH::Vec3 axis(static_cast<float>(desc.axis[0]),
+                   static_cast<float>(desc.axis[1]),
+                   static_cast<float>(desc.axis[2]));
+    axis = (axis.LengthSq() < 1e-8f) ? JPH::Vec3::sAxisY() : axis.Normalized();
+
+    JPH::Ref<JPH::Constraint> constraint{};
+    switch (desc.kind) {
+        case 0: { // Fixed
+            JPH::FixedConstraintSettings s;
+            s.mSpace = JPH::EConstraintSpace::WorldSpace;
+            s.mAutoDetectPoint = false;
+            s.mPoint1 = anchorA;
+            s.mPoint2 = anchorA;
+            constraint = s.Create(*bA, *bB);
+            break;
+        }
+        case 1: { // Point (Ball-and-Socket)
+            JPH::PointConstraintSettings s;
+            s.mSpace = JPH::EConstraintSpace::WorldSpace;
+            s.mPoint1 = anchorA;
+            s.mPoint2 = anchorA;
+            constraint = s.Create(*bA, *bB);
+            break;
+        }
+        case 2: { // Hinge (Revolute)
+            JPH::HingeConstraintSettings s;
+            s.mSpace = JPH::EConstraintSpace::WorldSpace;
+            s.mPoint1 = anchorA;
+            s.mPoint2 = anchorA;
+            s.mHingeAxis1 = axis;
+            s.mHingeAxis2 = axis;
+            const JPH::Vec3 normal = axis.GetNormalizedPerpendicular();
+            s.mNormalAxis1 = normal;
+            s.mNormalAxis2 = normal;
+            if (desc.enableLimits) {
+                s.mLimitsMin = static_cast<float>(desc.limitMin);
+                s.mLimitsMax = static_cast<float>(desc.limitMax);
+            }
+            if (desc.springFrequencyHz > 0.0) {
+                s.mLimitsSpringSettings.mMode = JPH::ESpringMode::FrequencyAndDamping;
+                s.mLimitsSpringSettings.mFrequency = static_cast<float>(desc.springFrequencyHz);
+                s.mLimitsSpringSettings.mDamping = static_cast<float>(desc.springDampingRatio);
+            }
+            auto* hinge = static_cast<JPH::HingeConstraint*>(s.Create(*bA, *bB));
+            if (desc.enableMotor) {
+                hinge->GetMotorSettings().SetTorqueLimit(static_cast<float>(desc.motorMaxForceOrTorque));
+                hinge->SetMotorState(JPH::EMotorState::Velocity);
+                hinge->SetTargetAngularVelocity(static_cast<float>(desc.motorTargetVelocity));
+            }
+            constraint = hinge;
+            break;
+        }
+        case 3: { // Slider (Prismatic)
+            JPH::SliderConstraintSettings s;
+            s.mSpace = JPH::EConstraintSpace::WorldSpace;
+            s.mAutoDetectPoint = false;
+            s.mPoint1 = anchorA;
+            s.mPoint2 = anchorA;
+            s.mSliderAxis1 = axis;
+            s.mSliderAxis2 = axis;
+            const JPH::Vec3 normal = axis.GetNormalizedPerpendicular();
+            s.mNormalAxis1 = normal;
+            s.mNormalAxis2 = normal;
+            if (desc.enableLimits) {
+                s.mLimitsMin = static_cast<float>(desc.limitMin);
+                s.mLimitsMax = static_cast<float>(desc.limitMax);
+            }
+            if (desc.springFrequencyHz > 0.0) {
+                s.mLimitsSpringSettings.mMode = JPH::ESpringMode::FrequencyAndDamping;
+                s.mLimitsSpringSettings.mFrequency = static_cast<float>(desc.springFrequencyHz);
+                s.mLimitsSpringSettings.mDamping = static_cast<float>(desc.springDampingRatio);
+            }
+            auto* slider = static_cast<JPH::SliderConstraint*>(s.Create(*bA, *bB));
+            if (desc.enableMotor) {
+                slider->GetMotorSettings().SetForceLimit(static_cast<float>(desc.motorMaxForceOrTorque));
+                slider->SetMotorState(JPH::EMotorState::Velocity);
+                slider->SetTargetVelocity(static_cast<float>(desc.motorTargetVelocity));
+            }
+            constraint = slider;
+            break;
+        }
+        case 4: { // Distance / Spring
+            JPH::DistanceConstraintSettings s;
+            s.mSpace = JPH::EConstraintSpace::WorldSpace;
+            s.mPoint1 = anchorA;
+            s.mPoint2 = anchorB;
+            if (desc.enableLimits) {
+                s.mMinDistance = static_cast<float>(std::max(0.0, desc.limitMin));
+                s.mMaxDistance = static_cast<float>(std::max(desc.limitMin, desc.limitMax));
+            }
+            if (desc.springFrequencyHz > 0.0) {
+                s.mLimitsSpringSettings.mMode = JPH::ESpringMode::FrequencyAndDamping;
+                s.mLimitsSpringSettings.mFrequency = static_cast<float>(desc.springFrequencyHz);
+                s.mLimitsSpringSettings.mDamping = static_cast<float>(desc.springDampingRatio);
+            }
+            constraint = s.Create(*bA, *bB);
+            break;
+        }
+        case 5: { // Cone
+            JPH::ConeConstraintSettings s;
+            s.mSpace = JPH::EConstraintSpace::WorldSpace;
+            s.mPoint1 = anchorA;
+            s.mPoint2 = anchorA;
+            s.mTwistAxis1 = axis;
+            s.mTwistAxis2 = axis;
+            s.mHalfConeAngle = static_cast<float>(std::clamp(desc.swingHalfConeRad, 0.01, 3.10));
+            constraint = s.Create(*bA, *bB);
+            break;
+        }
+        case 6: { // SwingTwist
+            JPH::SwingTwistConstraintSettings s;
+            s.mSpace = JPH::EConstraintSpace::WorldSpace;
+            s.mPosition1 = anchorA;
+            s.mPosition2 = anchorA;
+            s.mTwistAxis1 = axis;
+            s.mTwistAxis2 = axis;
+            const JPH::Vec3 plane = axis.GetNormalizedPerpendicular();
+            s.mPlaneAxis1 = plane;
+            s.mPlaneAxis2 = plane;
+            s.mNormalHalfConeAngle = static_cast<float>(std::clamp(desc.swingHalfConeRad, 0.01, 3.10));
+            s.mPlaneHalfConeAngle = static_cast<float>(std::clamp(desc.swingHalfConeRad, 0.01, 3.10));
+            if (desc.enableLimits) {
+                s.mTwistMinAngle = static_cast<float>(desc.limitMin);
+                s.mTwistMaxAngle = static_cast<float>(desc.limitMax);
+            }
+            constraint = s.Create(*bA, *bB);
+            break;
+        }
+        case 7: { // Pulley
+            JPH::PulleyConstraintSettings s;
+            s.mSpace = JPH::EConstraintSpace::WorldSpace;
+            s.mBodyPoint1 = anchorA;
+            s.mBodyPoint2 = anchorB;
+            s.mFixedPoint1 = JPH::RVec3(static_cast<JPH::Real>(desc.fixedPointA[0]),
+                                        static_cast<JPH::Real>(desc.fixedPointA[1]),
+                                        static_cast<JPH::Real>(desc.fixedPointA[2]));
+            s.mFixedPoint2 = JPH::RVec3(static_cast<JPH::Real>(desc.fixedPointB[0]),
+                                        static_cast<JPH::Real>(desc.fixedPointB[1]),
+                                        static_cast<JPH::Real>(desc.fixedPointB[2]));
+            s.mRatio = static_cast<float>(std::max(0.05, desc.ratio));
+            if (desc.enableLimits) {
+                s.mMinLength = static_cast<float>(desc.limitMin);
+                s.mMaxLength = static_cast<float>(desc.limitMax);
+            }
+            constraint = s.Create(*bA, *bB);
+            break;
+        }
+        case 8: { // Gear
+            JPH::Vec3 axisB(static_cast<float>(desc.axisB[0]),
+                            static_cast<float>(desc.axisB[1]),
+                            static_cast<float>(desc.axisB[2]));
+            axisB = (axisB.LengthSq() < 1e-8f) ? axis : axisB.Normalized();
+            JPH::GearConstraintSettings s;
+            s.mSpace = JPH::EConstraintSpace::WorldSpace;
+            s.mHingeAxis1 = axis;
+            s.mHingeAxis2 = axisB;
+            s.mRatio = static_cast<float>(desc.ratio);
+            constraint = s.Create(*bA, *bB);
+            break;
+        }
+        case 9: // RackAndPinion
+        default: {
+            JPH::Vec3 axisB(static_cast<float>(desc.axisB[0]),
+                            static_cast<float>(desc.axisB[1]),
+                            static_cast<float>(desc.axisB[2]));
+            axisB = (axisB.LengthSq() < 1e-8f) ? JPH::Vec3::sAxisX() : axisB.Normalized();
+            JPH::RackAndPinionConstraintSettings s;
+            s.mSpace = JPH::EConstraintSpace::WorldSpace;
+            s.mHingeAxis = axis;
+            s.mSliderAxis = axisB;
+            s.mRatio = static_cast<float>(desc.ratio);
+            constraint = s.Create(*bA, *bB);
+            break;
+        }
+    }
+
+    impl_->physicsSystem.AddConstraint(constraint);
+    impl_->constraints.push_back(constraint);
+    return static_cast<std::uint32_t>(impl_->constraints.size());
+}
+
+std::uint32_t JoltWorldBackend::addForceField(const ScForceField3DDesc& desc) {
+    impl_->forceFields.push_back(desc);
+    if (desc.kind==5 && desc.affectSoftBodies) impl_->hasAirflow=true;
+    return static_cast<std::uint32_t>(impl_->forceFields.size());
+}
+
+void JoltWorldBackend::applyForce(std::uint32_t bodyId, const double* forceN) {
+    if (bodyId == 0U || bodyId > impl_->bodyIds.size()) {
+        throw std::out_of_range("PhysicsWorld3D::applyForce: invalid body id");
+    }
+    impl_->physicsSystem.GetBodyInterface().AddForce(
+        impl_->bodyIds[bodyId - 1U],
+        JPH::Vec3(static_cast<float>(forceN[0]), static_cast<float>(forceN[1]), static_cast<float>(forceN[2])));
+}
+
+void JoltWorldBackend::applyTorque(std::uint32_t bodyId, const double* torqueNm) {
+    if (bodyId == 0U || bodyId > impl_->bodyIds.size()) {
+        throw std::out_of_range("PhysicsWorld3D::applyTorque: invalid body id");
+    }
+    impl_->physicsSystem.GetBodyInterface().AddTorque(
+        impl_->bodyIds[bodyId - 1U],
+        JPH::Vec3(static_cast<float>(torqueNm[0]), static_cast<float>(torqueNm[1]), static_cast<float>(torqueNm[2])));
+}
+
+ScRaycastHit3D JoltWorldBackend::raycast(const double* origin, const double* direction, double maxDistanceMeters) const {
+    ScRaycastHit3D out{};
+    if (origin == nullptr || direction == nullptr || maxDistanceMeters <= 0.0) {
+        return out;
+    }
+    JPH::Vec3 dir(static_cast<float>(direction[0]), static_cast<float>(direction[1]), static_cast<float>(direction[2]));
+    const float len = dir.Length();
+    if (len < 1e-8f) return out;
+    dir = (dir / len) * static_cast<float>(maxDistanceMeters);
+
+    const JPH::RVec3 orig(static_cast<JPH::Real>(origin[0]),
+                          static_cast<JPH::Real>(origin[1]),
+                          static_cast<JPH::Real>(origin[2]));
+    const JPH::RRayCast ray(orig, dir);
+    JPH::RayCastResult hit{};
+    if (!impl_->physicsSystem.GetNarrowPhaseQuery().CastRay(ray, hit)) {
+        return out;
+    }
+    out.hit = true;
+    out.fraction = static_cast<double>(hit.mFraction);
+    const JPH::RVec3 hitPos = ray.GetPointOnRay(hit.mFraction);
+    out.position[0] = hitPos.GetX();
+    out.position[1] = hitPos.GetY();
+    out.position[2] = hitPos.GetZ();
+    for (std::size_t i = 0; i < impl_->bodyIds.size(); ++i) {
+        if (impl_->bodyIds[i] == hit.mBodyID) {
+            out.bodyId = static_cast<std::uint32_t>(i + 1U);
+            break;
+        }
+    }
+    JPH::BodyLockRead lock(impl_->physicsSystem.GetBodyLockInterface(), hit.mBodyID);
+    if (lock.Succeeded()) {
+        const JPH::Vec3 n = lock.GetBody().GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, hitPos);
+        out.normal[0] = n.GetX();
+        out.normal[1] = n.GetY();
+        out.normal[2] = n.GetZ();
+    }
+    return out;
+}
+
 void JoltWorldBackend::step(std::uint32_t iterations, double dt) {
     if (impl_->dirtyOptimize) {
         impl_->physicsSystem.OptimizeBroadPhase();
@@ -548,7 +1034,67 @@ void JoltWorldBackend::step(std::uint32_t iterations, double dt) {
         impl_->pendingKinematicTargets.clear();
     }
     for (std::uint32_t i = 0; i < iterations; ++i) {
+        const bool ipc = impl_->config.ipc && !impl_->softBodyIds.empty();
+        if (ipc)
+            impl_->collectCloth(impl_->previous, !impl_->contact);
+        if (!impl_->forceFields.empty()) {
+            auto& bi = impl_->physicsSystem.GetBodyInterface();
+            for (const auto& bid : impl_->bodyIds) {
+                if (bi.GetMotionType(bid) != JPH::EMotionType::Dynamic) continue;
+                const JPH::RVec3 p = bi.GetPosition(bid);
+                const JPH::Vec3 pf(static_cast<float>(p.GetX()), static_cast<float>(p.GetY()), static_cast<float>(p.GetZ()));
+                const JPH::Vec3 v = bi.GetLinearVelocity(bid);
+                JPH::Vec3 totalAccel = JPH::Vec3::sZero();
+                for (const auto& ff : impl_->forceFields) {
+                    if (ff.kind!=5 && ff.affectRigidBodies) {
+                        totalAccel += evalField(ff, pf, v, impl_->simTimeSeconds);
+                    }
+                }
+                if (totalAccel.LengthSq() > 1e-12f) {
+                    bi.SetLinearVelocity(bid, v + totalAccel * stepDt);
+                    bi.ActivateBody(bid);
+                }
+            }
+            auto &lockIf = impl_->physicsSystem.GetBodyLockInterface();
+            for (std::size_t index = 0; index < impl_->softBodyIds.size(); ++index) {
+                const auto sbid = impl_->softBodyIds[index];
+                bool anyApplied = false;
+                {
+                    JPH::BodyLockWrite lock(lockIf, sbid);
+                    if (!lock.Succeeded())
+                        continue;
+                    JPH::Body &body = lock.GetBody();
+                    auto *mp = static_cast<JPH::SoftBodyMotionProperties *>(body.GetMotionProperties());
+                    if (mp == nullptr)
+                        continue;
+                    const JPH::RMat44 com = body.GetCenterOfMassTransform();
+                    if(impl_->hasAirflow)anyApplied=impl_->applyAirflow(index,*mp,com,stepDt);
+                    auto& verts = mp->GetVertices();
+                    for (auto& vert : verts) {
+                        if (vert.mInvMass <= 0.0f) continue; // pinned vertex
+                        const JPH::RVec3 wp = com * vert.mPosition;
+                        const JPH::Vec3 wpf(static_cast<float>(wp.GetX()), static_cast<float>(wp.GetY()), static_cast<float>(wp.GetZ()));
+                        JPH::Vec3 totalAccel = JPH::Vec3::sZero();
+                        for (const auto& ff : impl_->forceFields) {
+                            if (ff.kind!=5 && ff.affectSoftBodies) {
+                                totalAccel += evalField(ff, wpf, vert.mVelocity, impl_->simTimeSeconds);
+                            }
+                        }
+                        if (totalAccel.LengthSq() > 1e-12f) {
+                            vert.mVelocity += totalAccel * stepDt;
+                            anyApplied = true;
+                        }
+                    }
+                }
+                if (anyApplied) {
+                    bi.ActivateBody(sbid);
+                }
+            }
+        }
         impl_->physicsSystem.Update(stepDt, subSteps, impl_->tempAllocator.get(), impl_->jobSystem.get());
+        if (ipc)
+            impl_->resolveContacts(stepDt);
+        impl_->simTimeSeconds += static_cast<double>(stepDt);
         ++impl_->stepCount;
     }
     impl_->syncStates();
@@ -710,6 +1256,86 @@ void Box2dWorldBackend::setTransform(std::uint32_t bodyId, const double* pos, do
         b2MakeRot(static_cast<float>(angleRad)));
 }
 
+std::uint32_t Box2dWorldBackend::addJoint(const ScJoint2DDesc& desc) {
+    if (desc.bodyA == 0U || desc.bodyA > impl_->bodyIds.size() ||
+        desc.bodyB == 0U || desc.bodyB > impl_->bodyIds.size()) {
+        throw std::out_of_range("PhysicsWorld2D::addJoint: invalid body id(s)");
+    }
+    const b2BodyId bA = impl_->bodyIds[desc.bodyA - 1U];
+    const b2BodyId bB = impl_->bodyIds[desc.bodyB - 1U];
+    const b2Vec2 wAnchorA{static_cast<float>(desc.anchorA[0]), static_cast<float>(desc.anchorA[1])};
+    const b2Vec2 wAnchorB{static_cast<float>(desc.anchorB[0]), static_cast<float>(desc.anchorB[1])};
+
+    switch (desc.kind) {
+        case 0: { // Revolute
+            b2RevoluteJointDef def = b2DefaultRevoluteJointDef();
+            def.base.bodyIdA = bA;
+            def.base.bodyIdB = bB;
+            def.base.localFrameA.p = b2Body_GetLocalPoint(bA, wAnchorA);
+            def.base.localFrameB.p = b2Body_GetLocalPoint(bB, wAnchorA);
+            def.enableLimit = desc.enableLimits;
+            def.lowerAngle = static_cast<float>(desc.limitMin);
+            def.upperAngle = static_cast<float>(desc.limitMax);
+            def.enableMotor = desc.enableMotor;
+            def.motorSpeed = static_cast<float>(desc.motorSpeed);
+            def.maxMotorTorque = static_cast<float>(desc.motorMaxForceOrTorque);
+            (void)b2CreateRevoluteJoint(impl_->worldId, &def);
+            break;
+        }
+        case 1: { // Distance / Spring
+            b2DistanceJointDef def = b2DefaultDistanceJointDef();
+            def.base.bodyIdA = bA;
+            def.base.bodyIdB = bB;
+            def.base.localFrameA.p = b2Body_GetLocalPoint(bA, wAnchorA);
+            def.base.localFrameB.p = b2Body_GetLocalPoint(bB, wAnchorB);
+            const float dx = wAnchorB.x - wAnchorA.x;
+            const float dy = wAnchorB.y - wAnchorA.y;
+            def.length = std::max(0.01f, std::sqrt(dx * dx + dy * dy));
+            if (desc.springFrequencyHz > 0.0) {
+                def.enableSpring = true;
+                def.hertz = static_cast<float>(desc.springFrequencyHz);
+                def.dampingRatio = static_cast<float>(desc.springDampingRatio);
+            }
+            if (desc.enableLimits) {
+                def.enableLimit = true;
+                def.minLength = static_cast<float>(std::max(0.01, desc.limitMin));
+                def.maxLength = static_cast<float>(std::max(desc.limitMin + 0.01, desc.limitMax));
+            }
+            (void)b2CreateDistanceJoint(impl_->worldId, &def);
+            break;
+        }
+        case 2: { // Prismatic
+            b2PrismaticJointDef def = b2DefaultPrismaticJointDef();
+            def.base.bodyIdA = bA;
+            def.base.bodyIdB = bB;
+            def.base.localFrameA.p = b2Body_GetLocalPoint(bA, wAnchorA);
+            def.base.localFrameB.p = b2Body_GetLocalPoint(bB, wAnchorA);
+            const b2Vec2 wAxis{static_cast<float>(desc.axis[0]), static_cast<float>(desc.axis[1])};
+            const b2Vec2 localAxis = b2Body_GetLocalVector(bA, wAxis);
+            def.base.localFrameA.q = b2MakeRot(std::atan2(localAxis.y, localAxis.x));
+            def.enableLimit = desc.enableLimits;
+            def.lowerTranslation = static_cast<float>(desc.limitMin);
+            def.upperTranslation = static_cast<float>(desc.limitMax);
+            def.enableMotor = desc.enableMotor;
+            def.motorSpeed = static_cast<float>(desc.motorSpeed);
+            def.maxMotorForce = static_cast<float>(desc.motorMaxForceOrTorque);
+            (void)b2CreatePrismaticJoint(impl_->worldId, &def);
+            break;
+        }
+        case 3: // Weld
+        default: {
+            b2WeldJointDef def = b2DefaultWeldJointDef();
+            def.base.bodyIdA = bA;
+            def.base.bodyIdB = bB;
+            def.base.localFrameA.p = b2Body_GetLocalPoint(bA, wAnchorA);
+            def.base.localFrameB.p = b2Body_GetLocalPoint(bB, wAnchorA);
+            (void)b2CreateWeldJoint(impl_->worldId, &def);
+            break;
+        }
+    }
+    return 1U;
+}
+
 void Box2dWorldBackend::step(std::uint32_t iterations, double dt) {
     const float stepDt = static_cast<float>(dt > 0.0 ? dt : impl_->config.fixedTimeStepSeconds);
     const int subSteps = static_cast<int>(std::max<std::uint32_t>(1U, impl_->config.subStepCount));
@@ -732,44 +1358,7 @@ std::uint64_t Box2dWorldBackend::stepCount() const noexcept {
     return impl_->stepCount;
 }
 
-bool scIpcIsStepCollisionFree(const double* verticesT0,
-                              const double* verticesT1,
-                              std::size_t vertexCount,
-                              const std::uint32_t* triangleIndices,
-                              std::size_t triangleCount,
-                              double minDistance) {
-    if (verticesT0 == nullptr || verticesT1 == nullptr || triangleIndices == nullptr ||
-        vertexCount < 3U || triangleCount < 1U) {
-        return true;
-    }
-    Eigen::MatrixXd V0(static_cast<Eigen::Index>(vertexCount), 3);
-    Eigen::MatrixXd V1(static_cast<Eigen::Index>(vertexCount), 3);
-    for (std::size_t i = 0; i < vertexCount; ++i) {
-        const auto row = static_cast<Eigen::Index>(i);
-        V0(row, 0) = verticesT0[i * 3U + 0U];
-        V0(row, 1) = verticesT0[i * 3U + 1U];
-        V0(row, 2) = verticesT0[i * 3U + 2U];
-        V1(row, 0) = verticesT1[i * 3U + 0U];
-        V1(row, 1) = verticesT1[i * 3U + 1U];
-        V1(row, 2) = verticesT1[i * 3U + 2U];
-    }
-    Eigen::MatrixXi F(static_cast<Eigen::Index>(triangleCount), 3);
-    for (std::size_t t = 0; t < triangleCount; ++t) {
-        const auto row = static_cast<Eigen::Index>(t);
-        F(row, 0) = static_cast<int>(triangleIndices[t * 3U + 0U]);
-        F(row, 1) = static_cast<int>(triangleIndices[t * 3U + 1U]);
-        F(row, 2) = static_cast<int>(triangleIndices[t * 3U + 2U]);
-    }
-    Eigen::MatrixXi E(static_cast<Eigen::Index>(triangleCount) * 3, 2);
-    for (std::size_t t = 0; t < triangleCount; ++t) {
-        const auto r = static_cast<Eigen::Index>(t);
-        E(r * 3 + 0, 0) = F(r, 0); E(r * 3 + 0, 1) = F(r, 1);
-        E(r * 3 + 1, 0) = F(r, 1); E(r * 3 + 1, 1) = F(r, 2);
-        E(r * 3 + 2, 0) = F(r, 2); E(r * 3 + 2, 1) = F(r, 0);
-    }
-    const ipc::CollisionMesh mesh(V0, E, F);
-    return ipc::is_step_collision_free(mesh, V0, V1, minDistance);
-}
+
 
 // ============================================================================
 // NVIDIA Flow 2 Backend
@@ -820,6 +1409,7 @@ struct NvFlowWorldBackend::Impl {
         }
         [[nodiscard]] std::size_t size() const noexcept { return byteSize; }
     };
+    AlignedBuffer32 velocityNanoVdb;
     AlignedBuffer32 smokeNanoVdb;
     AlignedBuffer32 temperatureNanoVdb;
     AlignedBuffer32 burnNanoVdb;
@@ -1011,6 +1601,9 @@ void NvFlowWorldBackend::updateBoxEmitter(std::uint32_t emitterId, const ScFluid
 }
 
 void NvFlowWorldBackend::step(double dt) {
+    // The pinned Flow CPU runtime has no working dispatch for this pipeline.
+    if (impl_->cfg.readbackVelocity && !impl_->gpuBackend)
+        throw std::runtime_error("Flow velocity readback requires a working Vulkan backend");
     const double safeDt = (std::isfinite(dt) && dt > 0.0) ? dt : (1.0 / 60.0);
     const float clampedDt = static_cast<float>(std::clamp(safeDt, 1e-4, 0.1));
     NvFlowGridSimulateLayerParams simParams = NvFlowGridSimulateLayerParams_default;
@@ -1032,6 +1625,7 @@ void NvFlowWorldBackend::step(double dt) {
     simParams.vorticity.enabled = (impl_->cfg.vorticityStrength > 0.0) ? NV_FLOW_TRUE : NV_FLOW_FALSE;
     simParams.vorticity.forceScale = static_cast<float>(impl_->cfg.vorticityStrength);
     simParams.nanoVdbExport.enabled = NV_FLOW_TRUE;
+    simParams.nanoVdbExport.velocityEnabled = impl_->cfg.readbackVelocity ? NV_FLOW_TRUE : NV_FLOW_FALSE;
     simParams.nanoVdbExport.readbackEnabled = NV_FLOW_TRUE;
     simParams.nanoVdbExport.temperatureEnabled = NV_FLOW_TRUE;
     simParams.nanoVdbExport.fuelEnabled = NV_FLOW_TRUE;
@@ -1084,6 +1678,8 @@ void NvFlowWorldBackend::step(double dt) {
         };
         if (renderData.nanoVdb.readbacks != nullptr && renderData.nanoVdb.readbackCount > 0ULL) {
             const auto& rb = renderData.nanoVdb.readbacks[renderData.nanoVdb.readbackCount - 1ULL];
+            if (impl_->cfg.readbackVelocity)
+                copyReadback(rb.velocityNanoVdbReadback, rb.velocityNanoVdbReadbackSize, impl_->velocityNanoVdb);
             copyReadback(rb.smokeNanoVdbReadback, rb.smokeNanoVdbReadbackSize, impl_->smokeNanoVdb);
             copyReadback(rb.temperatureNanoVdbReadback, rb.temperatureNanoVdbReadbackSize, impl_->temperatureNanoVdb);
             copyReadback(rb.burnNanoVdbReadback, rb.burnNanoVdbReadbackSize, impl_->burnNanoVdb);
@@ -1095,6 +1691,25 @@ void NvFlowWorldBackend::step(double dt) {
     }
     impl_->simTime += static_cast<double>(clampedDt);
     impl_->version++;
+}
+
+std::optional<std::array<double, 3>> NvFlowWorldBackend::sampleVelocityMps(std::array<double, 3> p) const {
+    const auto& data = impl_->velocityNanoVdb;
+    if (data.size() < sizeof(nanovdb::GridData)) return std::nullopt;
+    const auto* grid = reinterpret_cast<const nanovdb::Vec3fGrid*>(data.data());
+    if (!grid->isValid() || grid->gridType() != nanovdb::GridType::Vec3f || grid->gridSize() > data.size())
+        return std::nullopt;
+    const auto index = grid->worldToIndex(nanovdb::Vec3d(p[0], p[1], p[2]));
+    nanovdb::Coord coord;
+    for (int k = 0; k < 3; ++k) {
+        const double cell = std::round(index[k]);
+        if (!std::isfinite(cell) || cell < INT32_MIN || cell > INT32_MAX) return std::nullopt;
+        coord[static_cast<unsigned>(k)] = static_cast<int>(cell);
+    }
+    auto accessor = grid->getAccessor();
+    if (!accessor.isActive(coord)) return std::nullopt;
+    const auto v = accessor.getValue(coord);
+    return std::array<double, 3>{v[0], v[1], v[2]};
 }
 
 ScFluidVoxelGrid NvFlowWorldBackend::readbackVoxelGrid(std::uint32_t maxDim) const {
@@ -1225,4 +1840,4 @@ bool NvFlowWorldBackend::usingGpuBackend() const noexcept {
     return impl_ != nullptr && impl_->gpuBackend;
 }
 
-} // namespace stucanvas::physics::detail
+} // namespace stucanvas::storm::detail

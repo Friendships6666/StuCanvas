@@ -6,6 +6,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <variant>
@@ -213,8 +214,45 @@ struct OpenPbrMaterialNode {
     std::uint32_t diffuseTransmissionWeightMapId{0};
     std::uint32_t diffuseTransmissionColorMapId{0};
 
+    // FBIP chainable modifiers (Vortex OpenPBR)
+    [[nodiscard]] OpenPbrMaterialNode withBaseColor(this OpenPbrMaterialNode self, std::array<float, 4> rgba) noexcept {
+        self.baseColor = rgba;
+        return self;
+    }
+    [[nodiscard]] OpenPbrMaterialNode withMetallic(this OpenPbrMaterialNode self, float value) noexcept {
+        self.metallic = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+        return self;
+    }
+    [[nodiscard]] OpenPbrMaterialNode withRoughness(this OpenPbrMaterialNode self, float value) noexcept {
+        self.roughness = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+        return self;
+    }
+    [[nodiscard]] OpenPbrMaterialNode withEmissive(this OpenPbrMaterialNode self, std::array<float, 3> rgb, float luminance = 1.0f) noexcept {
+        self.emissionColor = rgb;
+        self.emissionLuminance = luminance > 0.0f ? luminance : 0.0f;
+        return self;
+    }
+    [[nodiscard]] OpenPbrMaterialNode withTransmission(this OpenPbrMaterialNode self, float weight) noexcept {
+        self.transmissionWeight = weight < 0.0f ? 0.0f : (weight > 1.0f ? 1.0f : weight);
+        return self;
+    }
+    [[nodiscard]] OpenPbrMaterialNode withClearCoat(this OpenPbrMaterialNode self, float weight, float coatRough = 0.05f) noexcept {
+        self.coatWeight = weight < 0.0f ? 0.0f : (weight > 1.0f ? 1.0f : weight);
+        self.coatRoughness = coatRough < 0.0f ? 0.0f : (coatRough > 1.0f ? 1.0f : coatRough);
+        return self;
+    }
+    [[nodiscard]] OpenPbrMaterialNode withOpacity(this OpenPbrMaterialNode self, float alpha) noexcept {
+        const float a = alpha < 0.0f ? 0.0f : (alpha > 1.0f ? 1.0f : alpha);
+        self.opacity = a;
+        self.baseColor[3] = a;
+        return self;
+    }
+    [[nodiscard]] OpenPbrMaterialNode lerpTo(this OpenPbrMaterialNode self, const OpenPbrMaterialNode& target, float t) noexcept;
+
     bool operator==(const OpenPbrMaterialNode&) const = default;
 };
+
+[[nodiscard]] OpenPbrMaterialNode lerpOpenPbrMaterial(const OpenPbrMaterialNode& a, const OpenPbrMaterialNode& b, float t) noexcept;
 
 struct AnimeMaterialNode {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<AnimeMaterialNode> designatedInitOnly{};
@@ -277,14 +315,52 @@ struct AnimeMaterialNode {
     std::uint32_t sdfFaceShadowMapId{0};
     std::uint32_t matcapTextureId{0};
     std::uint32_t opacityMapId{0};
+
+    // FBIP chainable modifiers (Vortex Anime)
+    [[nodiscard]] AnimeMaterialNode withBaseColor(this AnimeMaterialNode self, std::array<float, 3> rgb) noexcept {
+        self.baseColor = rgb;
+        return self;
+    }
+    [[nodiscard]] AnimeMaterialNode withShadowColor(this AnimeMaterialNode self, std::array<float, 3> rgb) noexcept {
+        self.shadowColor = rgb;
+        return self;
+    }
+    [[nodiscard]] AnimeMaterialNode withRim(this AnimeMaterialNode self, std::array<float, 3> rgb, float intensity = 0.65f) noexcept {
+        self.rimColor = rgb;
+        self.rimIntensity = intensity > 0.0f ? intensity : 0.0f;
+        return self;
+    }
+    [[nodiscard]] AnimeMaterialNode withOutline(this AnimeMaterialNode self, std::array<float, 3> rgb, float width = 0.18f) noexcept {
+        self.outlineColor = rgb;
+        self.outlineWidth = width > 0.0f ? width : 0.0f;
+        return self;
+    }
+    [[nodiscard]] AnimeMaterialNode withEmission(this AnimeMaterialNode self, std::array<float, 3> rgb, float intensity = 1.0f) noexcept {
+        self.emissionColor = rgb;
+        self.emissionIntensity = intensity > 0.0f ? intensity : 0.0f;
+        return self;
+    }
+    [[nodiscard]] AnimeMaterialNode withOpacity(this AnimeMaterialNode self, float alpha) noexcept {
+        self.opacity = alpha < 0.0f ? 0.0f : (alpha > 1.0f ? 1.0f : alpha);
+        return self;
+    }
+    [[nodiscard]] AnimeMaterialNode lerpTo(this AnimeMaterialNode self, const AnimeMaterialNode& target, float t) noexcept;
+
     bool operator==(const AnimeMaterialNode&) const = default;
 };
+
+[[nodiscard]] AnimeMaterialNode lerpAnimeMaterial(const AnimeMaterialNode& a, const AnimeMaterialNode& b, float t) noexcept;
 
 enum class VectorColorMode : std::uint8_t {
     Solid = 0,
     LinearGradientU = 1,
     LinearGradientV = 2,
     RadialGradient = 3,
+    VertexColor = 4,
+    HeightY = 5,
+    NormalMap = 6,
+    Heatmap = 7,
+    FresnelGradient = 8,
 };
 
 enum class VectorPointShape : std::uint8_t {
@@ -306,6 +382,14 @@ enum class VectorShadingMode : std::uint8_t {
     TwoSided = 1,
     Unlit = 2,
     Toon = 3,
+    MatCap = 4,
+    Blueprint = 5,
+    NormalDebug = 6,
+    Hologram = 7,
+    XRay = 8,
+    Metallic = 9,
+    Gooch = 10,
+    Sketch = 11,
 };
 
 struct VectorArtNode {
@@ -339,10 +423,103 @@ struct VectorArtNode {
     float fresnelPower{3.0f};
     float gridScale{8.0f};
     bool wireframeOverlay{false};
+    bool contourLines{false};
+    float contourSpacingMeters{0.25f};
+    float contourLineWidthPx{1.2f};
+    bool flatShading{false};
     bool depthTest{true};
     bool depthWrite{true};
+
+    // FBIP chainable style modifiers
+    [[nodiscard]] VectorArtNode primary(this VectorArtNode self, std::array<float, 4> rgba) noexcept {
+        self.primaryColor = rgba;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode secondary(this VectorArtNode self, std::array<float, 4> rgba) noexcept {
+        self.secondaryColor = rgba;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode accent(this VectorArtNode self, std::array<float, 4> rgba) noexcept {
+        self.accentColor = rgba;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode colorModeOf(this VectorArtNode self, VectorColorMode mode) noexcept {
+        self.colorMode = mode;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode shading(this VectorArtNode self, VectorShadingMode mode) noexcept {
+        self.shadingMode = mode;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode pointShapeOf(this VectorArtNode self, VectorPointShape shape) noexcept {
+        self.pointShape = shape;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode linePatternOf(this VectorArtNode self, VectorLinePattern pat) noexcept {
+        self.linePattern = pat;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode strokeWidth(this VectorArtNode self, float px) noexcept {
+        self.strokeWidthPx = px > 0.0f ? px : 0.0f;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode glow(this VectorArtNode self, float intensity) noexcept {
+        self.glowIntensity = intensity > 0.0f ? intensity : 0.0f;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode opacity(this VectorArtNode self, float alpha) noexcept {
+        const float a = alpha < 0.0f ? 0.0f : (alpha > 1.0f ? 1.0f : alpha);
+        self.primaryColor[3] = a;
+        self.secondaryColor[3] = a;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode emissive(this VectorArtNode self, float intensity) noexcept {
+        self.emissiveIntensity = intensity > 0.0f ? intensity : 0.0f;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode lighting(this VectorArtNode self, bool enabled) noexcept {
+        self.enableLighting = enabled;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode wireframe(this VectorArtNode self, bool enabled, float scale = 8.0f) noexcept {
+        self.wireframeOverlay = enabled;
+        self.gridScale = scale > 0.1f ? scale : 0.1f;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode contours(this VectorArtNode self, bool enabled, float spacingMeters = 0.25f, float widthPx = 1.2f) noexcept {
+        self.contourLines = enabled;
+        self.contourSpacingMeters = spacingMeters > 1e-4f ? spacingMeters : 1e-4f;
+        self.contourLineWidthPx = widthPx > 0.25f ? widthPx : 0.25f;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode flat(this VectorArtNode self, bool enabled) noexcept {
+        self.flatShading = enabled;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode dash(this VectorArtNode self, float periodPx, float duty = 0.55f, float phase = 0.0f) noexcept {
+        self.linePattern = VectorLinePattern::Dashed;
+        self.dashPeriodPx = periodPx > 1.0f ? periodPx : 1.0f;
+        self.dashDuty = duty < 0.05f ? 0.05f : (duty > 0.95f ? 0.95f : duty);
+        self.dashPhase = phase;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode pulse(this VectorArtNode self, float phase, float width = 0.18f, float intensity = 1.5f) noexcept {
+        self.pulsePhase = phase;
+        self.pulseWidth = width > 0.01f ? width : 0.01f;
+        self.pulseIntensity = intensity > 0.0f ? intensity : 0.0f;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode fresnel(this VectorArtNode self, float strength, float power = 3.0f) noexcept {
+        self.fresnelStrength = strength > 0.0f ? strength : 0.0f;
+        self.fresnelPower = power > 0.2f ? power : 0.2f;
+        return self;
+    }
+    [[nodiscard]] VectorArtNode lerpTo(this VectorArtNode self, const VectorArtNode& target, float t) noexcept;
+
     bool operator==(const VectorArtNode&) const = default;
 };
+
+[[nodiscard]] VectorArtNode lerpVectorArt(const VectorArtNode& a, const VectorArtNode& b, float t) noexcept;
 
 struct CustomShaderArtNode {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<CustomShaderArtNode> designatedInitOnly{};
@@ -380,8 +557,37 @@ struct VolumeMaterialNode {
     float baseHeightMeters{0.0f};
     float multiScatterBoostFactor{0.25f};
     float rayleighPhaseMixWeight{0.0f};
+
+    // FBIP chainable modifiers (Vortex Volume)
+    [[nodiscard]] VolumeMaterialNode withDensity(this VolumeMaterialNode self, float density) noexcept {
+        self.densityPerMeter = density > 0.0f ? density : 0.0f;
+        return self;
+    }
+    [[nodiscard]] VolumeMaterialNode withScattering(this VolumeMaterialNode self, std::array<float, 4> rgba) noexcept {
+        self.scatteringColorLinearRgb = rgba;
+        return self;
+    }
+    [[nodiscard]] VolumeMaterialNode withAbsorption(this VolumeMaterialNode self, std::array<float, 3> rgb) noexcept {
+        self.absorptionColorLinearRgb = rgb;
+        return self;
+    }
+    [[nodiscard]] VolumeMaterialNode withEmission(this VolumeMaterialNode self, std::array<float, 3> rgb, float intensity = 1.0f) noexcept {
+        self.emissionColorLinearRgb = rgb;
+        self.emissionIntensityScale = intensity > 0.0f ? intensity : 0.0f;
+        return self;
+    }
+    [[nodiscard]] VolumeMaterialNode withBlackbody(this VolumeMaterialNode self, float scale, float tempScaleKelvin = 2800.0f) noexcept {
+        self.blackbodyTemperatureEnabled = scale > 0.0f;
+        self.blackbodyEmissionScale = scale > 0.0f ? scale : 0.0f;
+        self.temperatureScaleKelvin = tempScaleKelvin > 0.0f ? tempScaleKelvin : 0.0f;
+        return self;
+    }
+    [[nodiscard]] VolumeMaterialNode lerpTo(this VolumeMaterialNode self, const VolumeMaterialNode& target, float t) noexcept;
+
     bool operator==(const VolumeMaterialNode&) const = default;
 };
+
+[[nodiscard]] VolumeMaterialNode lerpVolumeMaterial(const VolumeMaterialNode& a, const VolumeMaterialNode& b, float t) noexcept;
 
 using ArtPayload = std::variant<OpenPbrMaterialNode, AnimeMaterialNode, VolumeMaterialNode, VectorArtNode, CustomShaderArtNode>;
 
@@ -528,6 +734,7 @@ public:
 
     [[nodiscard]] std::uint32_t addTextureRgba8(TextureRgba8Desc desc);
     [[nodiscard]] std::uint32_t addTextureFloat32(TextureFloat32Desc desc);
+    [[nodiscard]] std::uint32_t addTextureCanvas(const class TextureCanvas& canvas, bool srgb = true, TextureWrap wrap = TextureWrap::Repeat);
 
     // Procedural texture generators
     [[nodiscard]] std::uint32_t addCheckerTexture(CheckerTextureDesc desc);
@@ -548,7 +755,14 @@ public:
     [[nodiscard]] std::uint32_t addArt(ArtPayload payload);
 
     void bindMaterialToGeometry(std::uint32_t geometryNodeId, std::uint32_t materialId);
+    void unbindGeometry(std::uint32_t geometryNodeId);
     [[nodiscard]] std::uint32_t boundMaterialForGeometry(std::uint32_t geometryNodeId) const noexcept;
+    [[nodiscard]] std::vector<std::uint32_t> boundGeometriesForArt(std::uint32_t artId) const;
+    bool updateOpenPbrMaterial(std::uint32_t materialId, OpenPbrMaterialNode material);
+    bool updateAnimeMaterial(std::uint32_t materialId, AnimeMaterialNode material);
+    bool updateVolumeMaterial(std::uint32_t materialId, VolumeMaterialNode material);
+    bool updateVectorArt(std::uint32_t artId, VectorArtNode vectorArt);
+    bool updateCustomShaderArt(std::uint32_t artId, CustomShaderArtNode customArt);
 
     [[nodiscard]] const TextureAsset* findTexture(std::uint32_t id) const noexcept;
     [[nodiscard]] const OpenPbrMaterialNode* findOpenPbrMaterial(std::uint32_t id) const noexcept;
@@ -725,5 +939,38 @@ struct FireVolumeDesc {
 [[nodiscard]] OpenPbrMaterialNode makeSubsurfaceWaxMaterial(SubsurfaceWaxDesc desc = {});
 [[nodiscard]] VolumeMaterialNode makeSmokeVolume(SmokeVolumeDesc desc = {});
 [[nodiscard]] VolumeMaterialNode makeFireVolume(FireVolumeDesc desc = {});
+
+// ============================================================================
+// TextureCanvas: Generic Offscreen Procedural Texture Painter (FBIP)
+// ============================================================================
+
+class TextureCanvas {
+public:
+    TextureCanvas() = default;
+    TextureCanvas(std::uint32_t widthPx, std::uint32_t heightPx, std::array<float, 4> clearRgba = {0.0f, 0.0f, 0.0f, 1.0f});
+
+    [[nodiscard]] TextureCanvas fill(this TextureCanvas self, std::array<float, 4> rgba);
+    [[nodiscard]] TextureCanvas fillRect(this TextureCanvas self, float xPx, float yPx, float widthPx, float heightPx, std::array<float, 4> rgba);
+    [[nodiscard]] TextureCanvas strokeRect(this TextureCanvas self, float xPx, float yPx, float widthPx, float heightPx, float thicknessPx, std::array<float, 4> rgba);
+    [[nodiscard]] TextureCanvas fillCircle(this TextureCanvas self, float cxPx, float cyPx, float radiusPx, std::array<float, 4> rgba);
+    [[nodiscard]] TextureCanvas drawLine(this TextureCanvas self, float x0Px, float y0Px, float x1Px, float y1Px, float thicknessPx, std::array<float, 4> rgba);
+    [[nodiscard]] TextureCanvas fillGradientY(this TextureCanvas self, std::array<float, 4> topRgba, std::array<float, 4> bottomRgba);
+    [[nodiscard]] TextureCanvas fillNoise(this TextureCanvas self, float scale, std::uint32_t octaves, std::uint32_t seed, std::array<float, 4> lowRgba, std::array<float, 4> highRgba);
+    [[nodiscard]] TextureCanvas setPixel(this TextureCanvas self, std::uint32_t x, std::uint32_t y, std::array<float, 4> rgba);
+
+    [[nodiscard]] std::array<float, 4> sampleBilinear(float u, float v) const noexcept;
+    [[nodiscard]] std::uint32_t width() const noexcept { return width_; }
+    [[nodiscard]] std::uint32_t height() const noexcept { return height_; }
+    [[nodiscard]] const std::vector<std::uint8_t>& rgbaBytes() const noexcept;
+    [[nodiscard]] TextureRgba8Desc toRgba8Desc(bool srgb = true, TextureWrap wrap = TextureWrap::Repeat) const;
+
+private:
+    struct Storage;
+    std::uint8_t* writePixel(std::uint32_t x, std::uint32_t y);
+    void blendPixel(int x, int y, const std::array<float, 4>& rgba);
+    std::uint32_t width_{0};
+    std::uint32_t height_{0};
+    std::shared_ptr<Storage> storage_{};
+};
 
 } // namespace stucanvas::art

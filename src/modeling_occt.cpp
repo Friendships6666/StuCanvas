@@ -1,6 +1,8 @@
 #include "modeling_occt.h"
 #include "modeling_kernels.h"
 
+#include <BRepBndLib.hxx>
+#include <Bnd_Box.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
@@ -260,6 +262,21 @@ extern "C" int sc_occt_revolve_circle(double x, double y, double radius, double 
         const gp_Ax1 axis(gp_Pnt(0, 0, 0), gp_Dir(0, 1, 0));
         return store_shape(BRepPrimAPI_MakeRevol(face, axis, angle_radians).Shape(), out_shape);
     } catch (...) { return 2; }
+}
+
+extern "C" int sc_occt_revolve_polygon(const double* xy, std::uint64_t count,
+                               double radians, std::uint32_t* out) {
+    if (!out || !xy || count < 3 || !valid_positive(radians)) return 1;
+    try {
+        BRepBuilderAPI_MakePolygon polygon;
+        for (std::uint64_t i = 0; i < count; ++i)
+            polygon.Add(gp_Pnt(xy[2 * i], 0, xy[2 * i + 1]));
+        polygon.Close();
+        if (!polygon.IsDone()) return 2;
+        const auto face = BRepBuilderAPI_MakeFace(polygon.Wire(), Standard_True).Face();
+        const gp_Ax1 axis(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+        return store_shape(BRepPrimAPI_MakeRevol(face, axis, radians).Shape(), out);
+    } catch (...) { return 3; }
 }
 
 extern "C" int sc_occt_revolve_rectangle(double min_x, double min_y, double max_x,
@@ -533,6 +550,22 @@ extern "C" int sc_occt_shape_stats(std::uint32_t shape_id, std::uint32_t* out_so
     return 0;
 }
 
+extern "C" int sc_occt_bounds(std::uint32_t id, double* lo, double* hi) {
+    if (!lo || !hi) return 1;
+    try {
+        TopoDS_Shape shape;
+        if (!load_shape(id, shape)) return 2;
+        Bnd_Box box;
+        BRepBndLib::AddOptimal(shape, box, false, false);
+        if (box.IsVoid()) {
+            for (int i = 0; i < 3; ++i) lo[i] = hi[i] = 0.0;
+        } else {
+            box.Get(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+        }
+        return 0;
+    } catch (...) { return 3; }
+}
+
 extern "C" int sc_occt_measure_shape(std::uint32_t shape_id, double* out_volume, double* out_surface_area) {
     if (!out_volume || !out_surface_area) return 1;
     try {
@@ -631,9 +664,7 @@ extern "C" int sc_occt_rotate_around_axis(std::uint32_t shape_id,
         gp_Trsf trsf;
         trsf.SetRotation(gp_Ax1(gp_Pnt(px, py, pz), gp_Dir(dx / dLen, dy / dLen, dz / dLen)),
                          angle_deg * (3.14159265358979323846 / 180.0));
-        BRepBuilderAPI_Transform op(shape, trsf, Standard_True);
-        if (!op.IsDone()) return 3;
-        return store_shape(op.Shape(), out_shape);
+        return store_shape(shape.Moved(TopLoc_Location(trsf)), out_shape);
     } catch (...) { return 4; }
 }
 
@@ -649,9 +680,7 @@ extern "C" int sc_occt_array_linear(std::uint32_t shape_id, std::uint32_t count,
         for (std::uint32_t k = 0; k < count; ++k) {
             gp_Trsf trsf;
             trsf.SetTranslation(gp_Vec(sx * k, sy * k, sz * k));
-            BRepBuilderAPI_Transform op(shape, trsf, Standard_True);
-            if (!op.IsDone()) return 3;
-            builder.Add(comp, op.Shape());
+            builder.Add(comp, shape.Moved(TopLoc_Location(trsf)));
         }
         return store_shape(comp, out_shape);
     } catch (...) { return 4; }
@@ -675,9 +704,7 @@ extern "C" int sc_occt_array_radial(std::uint32_t shape_id, std::uint32_t count,
             const double ang = total_angle_rad * static_cast<double>(k) / static_cast<double>(count);
             gp_Trsf trsf;
             trsf.SetRotation(ax, ang);
-            BRepBuilderAPI_Transform op(shape, trsf, Standard_True);
-            if (!op.IsDone()) return 3;
-            builder.Add(comp, op.Shape());
+            builder.Add(comp, shape.Moved(TopLoc_Location(trsf)));
         }
         return store_shape(comp, out_shape);
     } catch (...) { return 4; }
@@ -833,6 +860,10 @@ extern "C" int sc_occt_transform(std::uint32_t shape_id, double tx, double ty, d
         gp_Quaternion quat;
         quat.SetEulerAngles(gp_Intrinsic_XYZ, rx_deg * deg_to_rad, ry_deg * deg_to_rad, rz_deg * deg_to_rad);
         trsf.SetRotation(quat);
+        if (std::abs(uniform_scale - 1.0) <= 1e-12) {
+            trsf.SetTranslationPart(gp_Vec(tx, ty, tz));
+            return store_shape(shape.Moved(TopLoc_Location(trsf)), out_shape);
+        }
         trsf.SetScaleFactor(uniform_scale);
         trsf.SetTranslationPart(gp_Vec(tx, ty, tz));
         BRepBuilderAPI_Transform op(shape, trsf, Standard_True);
