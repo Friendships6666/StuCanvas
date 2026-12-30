@@ -1,33 +1,34 @@
 # StuCanvas Dependency Baseline
 
-StuCanvas targets Linux x86-64 with reproducible builds under both **Clang** and **GCC** (C++23 modules).
+StuCanvas exclusively targets **Linux x86-64 + NVIDIA GPU (CUDA + OptiX)** with **GCC 16+ (ISO C++26 modules + `-freflection` P2996 static reflection)**.
 
 ## Non-Redistribution Policy (NVIDIA Proprietary SDKs)
 
-This repository and its container images **do not distribute or bundle any proprietary NVIDIA SDKs** (CUDA Toolkit, OptiX SDK, NVIDIA NGX / DLSS SDK, or NVIDIA GPU drivers).
+This repository, its AUR packages, and its container images **do not distribute, commit, or bundle any proprietary NVIDIA SDKs** (CUDA Toolkit, OptiX SDK, NVIDIA NGX / DLSS SDK, or NVIDIA GPU drivers).
 
 - All `third_party/` proprietary checkouts (e.g. `third_party/nvngx-sdk`, `third_party/optix-dev`) are excluded via `.gitignore`.
-- When building Vortex GPU ray tracing locally, point CMake at your own installed SDKs:
-  - `-DVORTEX_OPTIX_INCLUDE_DIR=/path/to/optix/include`
-  - `-DVORTEX_NGX_SDK_DIR=/path/to/nvngx-sdk` (optional; if absent, DLSS is cleanly disabled)
-  - `-DVORTEX_CUDA_ARCHITECTURES=120` (override for your target SM architecture, e.g. `86`, `89`, `120`)
+- **NVIDIA OptiX SDK (9.1+) is REQUIRED** to build Vortex GPU ray tracing. Users must download it themselves from <https://developer.nvidia.com/designworks/optix/download> and supply it at configure time:
+  - `-DVORTEX_OPTIX_INCLUDE_DIR=/path/to/optix/include` (or `export OPTIX_INCLUDE_DIR=/path/to/optix/include`)
+  - `-DVORTEX_CUDA_ARCHITECTURES=120` (override for your target NVIDIA SM architecture, e.g. `86`, `89`, `120`)
+  - `-DVORTEX_NGX_SDK_DIR=/path/to/nvngx-sdk` (optional local DLSS SDK; never redistributed)
 
 ## System Development Packages
 
 | Layer | Requirements |
 | --- | --- |
-| C++23 Compilers & Linker | **Clang 23+** (with matching `clang-scan-deps`) **or GCC 16+**; CMake 4.0+, Ninja, `mold` (tested 3.0.0); `libstdc++` |
-| Exact Geometry Kernels | oneTBB **2023.2.0**, OpenCASCADE **7.9.3**, CGAL **6.2.1**, Manifold **3.4.1**, Eigen **3/5** (`/usr/include/eigen3`, required for CGAL Heat Method geodesics & MCF skeletonization) |
+| C++26 Compiler & Linker | **GCC 16.0+** (`-std=c++26 -freflection`, P2996 static reflection); CMake 4.0+, Ninja, `mold` (tested 3.0.0); `libstdc++` |
+| Mandatory NVIDIA GPU Stack | Linux x86-64 NVIDIA driver, **NVIDIA CUDA Toolkit** (`nvcc` 12.8+ / 13.5 for Blackwell `sm_120`), **user-downloaded NVIDIA OptiX 9.1+ headers** (`optix.h`) |
+| Exact Geometry Kernels | oneTBB **2023.2.0**, OpenCASCADE **7.9.3**, CGAL **6.2.1**, Verdict **1.4.5** (FEA mesh quality), Manifold **3.4.1**, Eigen **3/5** (`/usr/include/eigen3`, required for CGAL Heat Method geodesics & MCF skeletonization) |
 | Core Runtime & Media | OpenVDB (tested 13.0, with NanoVDB headers), SDL3, cpptrace, Boost, xxHash (`xxhash.h`), zstd (`libzstd`), Vulkan loader, FFmpeg (`libavformat`, `libavcodec`, `libavutil`, `libswresample`), OpenSSL |
-| Skia Build & Link | Clang/GCC, GN, Ninja, Fontconfig, FreeType, Expat, zlib, libpng, ICU, HarfBuzz, libjpeg-turbo, libwebp (`webp`, `webpdemux`, `webpmux`), Noto fonts (`noto-fonts`, `noto-fonts-cjk`) |
+| Skia Build & Link | GCC/Clang, GN, Ninja, Fontconfig, FreeType, Expat, zlib, libpng, ICU, HarfBuzz, libjpeg-turbo, libwebp (`webp`, `webpdemux`, `webpmux`), Noto fonts (`noto-fonts`, `noto-fonts-cjk`) |
 | Rust FFI | Cargo / rustc (tested **1.100.0**, edition 2024; `rust/ffi_backend/Cargo.lock` locks all crates for offline builds) |
-| Optional Local GPU Ray Tracing | Local NVIDIA CUDA Toolkit (`nvcc` 12.8+ for `sm_120`), local NVIDIA OptiX 9.1+ headers, optional local NVIDIA NGX DLSS 4.5 SDK (not distributed) |
+| GPU Semantic API Search (Python) | Python 3.12+ (`.venv-semantic` via `./scripts/setup_third_party.sh --setup-semantic-venv`): `torch` (`cu128` CUDA wheel) + `sentence-transformers` (`intfloat/multilingual-e5-small`) |
 
 ### Arch / CachyOS Installation
 
 ```sh
-sudo pacman -Syu --needed base-devel clang llvm gcc cmake ninja mold python git curl \
-  pkgconf rust onetbb opencascade cgal eigen manifold openvdb boost xxhash zstd sdl3 \
+sudo pacman -Syu --needed base-devel gcc cuda cmake ninja mold python git curl \
+  pkgconf rust onetbb opencascade cgal verdict eigen manifold openvdb boost xxhash zstd sdl3 \
   cpptrace ffmpeg vulkan-icd-loader openssl fontconfig freetype2 expat zlib \
   libpng icu harfbuzz libjpeg-turbo libwebp noto-fonts noto-fonts-cjk
 ```
@@ -36,14 +37,14 @@ sudo pacman -Syu --needed base-devel clang llvm gcc cmake ninja mold python git 
 
 [`scripts/setup_third_party.sh`](scripts/setup_third_party.sh) fetches exact pinned Git commits for:
 
-- `third_party/vortex` (Git submodule — decoupled Wavefront OpenPBR path tracer)
+- `third_party/vortex` (Git submodule — decoupled Wavefront OpenPBR CUDA/OptiX path tracer)
 - `Vulkan-Headers`, `VulkanMemoryAllocator` (VMA), `stb`, `JoltPhysics`, `Box2D`, `ipc-toolkit`, `StuPlot`, `Skia`, `Dear ImGui`, Apache-2.0 `PhysX Flow` headers
 - `Slang` **v2026.23** (`slangc` shader compiler)
 - Locked Rust FFI crates via `cargo fetch --locked`
 
 ## Optional six-backend physics test (Linux x86-64)
 
-Run the normal project bootstrap first. The [physics installer](scripts/bootstrap_multiphysics.sh) adds the following local dependencies under `third_party/physics_deps/`. It checks archive SHA-256 values and the Chrono revision. The build needs Clang, Eigen, Ninja, CMake, mold, make, git, curl, binutils, xz, zlib, and an OpenMPI runtime providing `libmpi.so.40` for the Debian binaries. The Flow velocity test requires Vulkan. No system package installation is performed.
+Run the normal project bootstrap first. The [physics installer](scripts/bootstrap_multiphysics.sh) adds the following local dependencies under `third_party/physics_deps/`. It checks archive SHA-256 values and the Chrono revision. The build needs GCC 16+, Eigen, Ninja, CMake, mold, make, git, curl, binutils, xz, zlib, and an OpenMPI runtime providing `libmpi.so.40` for the Debian binaries. The Flow velocity test requires Vulkan. No system package installation is performed.
 
 | Component | Pinned source | Tested use |
 | --- | --- | --- |
@@ -53,13 +54,9 @@ Run the normal project bootstrap first. The [physics installer](scripts/bootstra
 | [OpenLB](https://zenodo.org/records/17899765) | 1.9r0 | CPU SISD double precision D2Q9, embedded tinyxml2 |
 | NVIDIA Flow, Jolt, IPC Toolkit | Reuse [existing pinned sources](scripts/setup_third_party.sh) | Flow Vulkan runtime and NanoVDB velocity export, Jolt soft bodies, IPC normal contact |
 
-The installer reuses an existing Flow release build or invokes its upstream build script. To reproduce with a configured development build, run from the repository root.
-
 ```sh
 scripts/bootstrap_multiphysics.sh 6
-cmake -S . -B build-clang-dev -DSTUCANVAS_BUILD_TESTS=ON -DSTUCANVAS_MULTIPHYSICS=ON
-cmake --build build-clang-dev --target stucanvas_multiphysics -j4
-ctest --test-dir build-clang-dev -R '^stucanvas.multiphysics$' -V
+cmake --preset gcc-dev -DSTUCANVAS_MULTIPHYSICS=ON -DVORTEX_OPTIX_INCLUDE_DIR=/path/to/optix/include
+cmake --build build-gcc-dev --target stucanvas_multiphysics -j4
+ctest --test-dir build-gcc-dev -R '^stucanvas.multiphysics$' -V
 ```
-
-The option defaults to OFF. The extra libraries only link to isolated test executables. The Python runner creates a fresh temporary case for every run. Chrono generates the initial shear amplitude from 0.1 s of free fall. OpenFOAM advances the periodic mode for 10 ms. OpenLB continues the 8 × 16 velocity samples for another 10 ms with the same kinematic viscosity (0.02 m²/s). Both fields must stay within 2.5% relative L2 error of the exact decaying sinusoid. The peak speed drives a 3D Flow emitter. An actual velocity sample from its center drives two Jolt trials with and without IPC. The latter must cross the fixed plane and the former must maintain a 1 mm minimum gap. This checks one-way data exchange, not simultaneous two-way fluid–structure coupling.

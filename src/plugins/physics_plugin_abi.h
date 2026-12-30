@@ -104,6 +104,13 @@ struct ScOlb2dParamsC {
     double gravityMps2;
 };
 
+// v2 adds optional macroscopic fields, leaving the original entry point intact.
+struct ScOlbInitial2dC {
+    const double* gaugePressurePa;
+    const double* temperatureK;
+    const std::uint8_t* solidMask;
+};
+
 using ScOlbSimulate2dFn = int (*)(const ScOlb2dParamsC* params,
                                   const ScOlbObstacle2dC* obstacles,
                                   const ScOlbHeatSource2dC* heatSources,
@@ -115,5 +122,18 @@ using ScOlbSimulate2dFn = int (*)(const ScOlb2dParamsC* params,
                                   double* outPressurePa,
                                   double* outTemperatureK,
                                   std::uint8_t* outSolidMask);
+
+using ScOlbSimulate2dV2Fn = int (*)(const ScOlb2dParamsC* params,
+                                  const ScOlbObstacle2dC* obstacles,
+                                  const ScOlbHeatSource2dC* heatSources,
+                                  const ScOlbBlast2dC* blasts,
+                                  const double* inUxMps,
+                                  const double* inUyMps,
+                                  double* outUxMps,
+                                  double* outUyMps,
+                                  double* outPressurePa,
+                                  double* outTemperatureK,
+                                  std::uint8_t* outSolidMask,
+                                  const ScOlbInitial2dC* initial);
 
 } // extern "C"

@@ -2,51 +2,90 @@
 set -euo pipefail
 
 # Prepare pinned open-source third-party dependencies and locked Cargo cache.
+# Platform policy: Linux x86-64 + NVIDIA GPU (CUDA + user-supplied OptiX) + GCC 16+ (C++26).
 # NOTE: Proprietary NVIDIA SDKs (OptiX, NGX/DLSS, CUDA) are intentionally NOT
-# redistributed or bundled in this repository. Users supply local SDK paths via
-# CMake cache variables (VORTEX_OPTIX_INCLUDE_DIR, VORTEX_NGX_SDK_DIR) if desired.
+# downloaded, bundled, or redistributed by this repository. Users MUST download
+# NVIDIA OptiX SDK (9.1+) themselves and provide OPTIX_INCLUDE_DIR / -DVORTEX_OPTIX_INCLUDE_DIR=...
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TP_DIR="${ROOT_DIR}/third_party"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/setup_third_party.sh [--skip-skia] [--skip-nvflow-headers]
+Usage: scripts/setup_third_party.sh [--skip-skia] [--skip-nvflow-headers] [--skip-optix-check] [--setup-semantic-venv]
 
 Fetches pinned open-source third-party repositories, initializes the
 third_party/vortex submodule, downloads Slang v2026.23, fetches locked Rust
 crates, and builds Skia.
 
-No proprietary NVIDIA SDKs (OptiX, NGX/DLSS, CUDA) are downloaded or distributed
-by this script. Pass -DVORTEX_OPTIX_INCLUDE_DIR=... and optionally
--DVORTEX_NGX_SDK_DIR=... at CMake configure time when building with local SDKs.
+Platform & NVIDIA SDK policy:
+  - Exclusively targets Linux x86-64 with an NVIDIA GPU (CUDA + OptiX) and GCC 16+ (C++26 -freflection).
+  - No proprietary NVIDIA SDKs (OptiX, NGX/DLSS, CUDA) are downloaded or distributed.
+  - Download NVIDIA OptiX SDK (9.1+) yourself from https://developer.nvidia.com/designworks/optix/download
+    and set OPTIX_INCLUDE_DIR=/path/to/optix/include (or pass -DVORTEX_OPTIX_INCLUDE_DIR=...).
+
+Options:
+  --skip-skia            Skip building Skia static libraries
+  --skip-nvflow-headers  Skip fetching Apache-2.0 PhysX Flow headers
+  --skip-optix-check     Skip checking for local nvcc and optix.h during bootstrap
+  --setup-semantic-venv  Create .venv-semantic (Python 3.12 + PyTorch cu128 + sentence-transformers)
+                         for GPU-accelerated semantic API search
 
 Environment variables:
-  STUCANVAS_JOBS   Build parallelism (defaults to nproc)
-  SKIA_CC          C compiler for Skia build (default: clang)
-  SKIA_CXX         C++ compiler for Skia build (default: clang++)
+  OPTIX_INCLUDE_DIR  Path to user-downloaded NVIDIA OptiX include/ directory (containing optix.h)
+  STUCANVAS_JOBS     Build parallelism (defaults to nproc)
+  SKIA_CC            C compiler for Skia build (default: clang if available, else gcc)
+  SKIA_CXX           C++ compiler for Skia build (default: clang++ if available, else g++)
+  SEMANTIC_PYTHON    Python 3.12 interpreter for --setup-semantic-venv (default: python3.12)
 EOF
 }
 
 build_skia=1
 fetch_nvflow_headers=1
+check_optix=1
+setup_semantic_venv=0
 while (($#)); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --skip-skia) build_skia=0 ;;
         --skip-nvflow-headers) fetch_nvflow_headers=0 ;;
+        --skip-optix-check) check_optix=0 ;;
+        --setup-semantic-venv) setup_semantic_venv=1 ;;
         *) usage >&2; exit 2 ;;
     esac
     shift
 done
 
 fail() { printf 'setup_third_party: %s\n' "$*" >&2; exit 1; }
-[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail 'Linux x86_64 is required'
-for cmd in git curl tar cargo rustc python3 cmake ninja mold pkg-config; do
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail 'Linux x86_64 is required (Linux + NVIDIA exclusive)'
+for cmd in git curl tar cargo rustc python3 cmake ninja mold pkg-config g++; do
     command -v "$cmd" >/dev/null || fail "missing $cmd (see DEPENDENCIES.md)"
 done
-if ! command -v clang++ >/dev/null && ! command -v g++ >/dev/null; then
-    fail 'missing C++23 compiler (install clang++ or g++)'
+
+gcc_major=$(g++ -dumpversion | cut -d. -f1)
+if [[ ! $gcc_major =~ ^[0-9]+$ ]] || (( gcc_major < 16 )); then
+    fail "GCC 16+ is required for C++26 modules and P2996 reflection (-freflection); found g++ $(g++ -dumpversion)"
+fi
+
+if ((check_optix)); then
+    command -v nvcc >/dev/null || fail 'missing NVIDIA CUDA Toolkit (nvcc). Install CUDA 12.8+ (Linux + NVIDIA exclusive).'
+    optix_dir=""
+    for cand in \
+        "${OPTIX_INCLUDE_DIR:-}" \
+        "${TP_DIR}/optix-dev/include" \
+        "${TP_DIR}/vortex/third_party/optix-dev/include" \
+        "/opt/optix/include" \
+        "/usr/include/optix" \
+        "/usr/local/include/optix"; do
+        if [[ -n $cand && -f "${cand}/optix.h" ]]; then
+            optix_dir="$cand"
+            break
+        fi
+    done
+    if [[ -z $optix_dir ]]; then
+        fail "NVIDIA OptiX SDK headers (optix.h) are REQUIRED and not redistributed. Download OptiX 9.1+ from https://developer.nvidia.com/designworks/optix/download and set OPTIX_INCLUDE_DIR=/path/to/optix/include (or pass --skip-optix-check)."
+    fi
+    echo "[ok] GCC $(g++ -dumpversion), nvcc $(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p'), OptiX headers at ${optix_dir}"
 fi
 
 jobs="${STUCANVAS_JOBS:-$(nproc)}"
@@ -114,8 +153,16 @@ if ((build_skia)); then
         [[ -s "${TP_DIR}/skia/out/Release/lib${lib}.a" ]] || missing_skia=1
     done
     if ((missing_skia)); then
-        skia_cc="${SKIA_CC:-clang}"
-        skia_cxx="${SKIA_CXX:-clang++}"
+        if [[ -z ${SKIA_CC:-} ]]; then
+            if command -v clang >/dev/null; then skia_cc=clang; else skia_cc=gcc; fi
+        else
+            skia_cc="${SKIA_CC}"
+        fi
+        if [[ -z ${SKIA_CXX:-} ]]; then
+            if command -v clang++ >/dev/null; then skia_cxx=clang++; else skia_cxx=g++; fi
+        else
+            skia_cxx="${SKIA_CXX}"
+        fi
         command -v "$skia_cxx" >/dev/null || fail "missing $skia_cxx for Skia build"
         (
             cd "${TP_DIR}/skia"
@@ -127,6 +174,18 @@ if ((build_skia)); then
     fi
 fi
 
-echo "=== Done! Build with Clang or GCC: ==="
-echo "  Clang: cmake --preset clang-dev && cmake --build --preset clang-dev && ctest --preset clang-dev"
-echo "  GCC:   cmake --preset gcc-dev   && cmake --build --preset gcc-dev   && ctest --preset gcc-dev"
+if ((setup_semantic_venv)); then
+    echo "=== 6. Setting up GPU semantic search Python venv (.venv-semantic) ==="
+    sem_py="${SEMANTIC_PYTHON:-python3.12}"
+    command -v "$sem_py" >/dev/null || fail "missing $sem_py for GPU semantic search venv (PyTorch cu128 requires Python 3.12)"
+    if [[ ! -x "${ROOT_DIR}/.venv-semantic/bin/python" ]]; then
+        "$sem_py" -m venv "${ROOT_DIR}/.venv-semantic"
+    fi
+    "${ROOT_DIR}/.venv-semantic/bin/pip" install --upgrade pip
+    "${ROOT_DIR}/.venv-semantic/bin/pip" install torch --index-url https://download.pytorch.org/whl/cu128
+    "${ROOT_DIR}/.venv-semantic/bin/pip" install sentence-transformers
+fi
+
+echo "=== Done! Build with GCC 16+ (C++26 -freflection) + CUDA/OptiX: ==="
+echo "  cmake --preset gcc-dev -DVORTEX_OPTIX_INCLUDE_DIR=/path/to/optix/include"
+echo "  cmake --build --preset gcc-dev && ctest --preset gcc-dev"

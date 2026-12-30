@@ -115,6 +115,8 @@ struct SoftBody3DDesc {
     std::uint32_t numIterations{5};
     bool facesDoubleSided{false};
     ClothAerodynamics aerodynamics{};
+    // Jolt quad diagonals. Omitted values inherit stretch compliance.
+    std::optional<double> shearCompliance{};
 };
 
 enum class ClothMaterialPreset : std::uint8_t {
@@ -164,6 +166,9 @@ struct Joint3DDesc {
     bool enableMotor{false};
     double motorTargetVelocity{0.0};
     double motorMaxForceOrTorque{100.0};
+    // Per-constraint solver overrides, 0 uses the Jolt system defaults.
+    std::uint32_t velocityIterations{0};
+    std::uint32_t positionIterations{0};
 };
 
 enum class ForceField3DKind : std::uint8_t {
@@ -246,7 +251,9 @@ public:
                                        double maxDistanceMeters = 100.0) const;
 
     // Advance physics by `iterations` steps (dt <= 0 uses config.fixedTimeStepSeconds)
-    // and return the contiguous array of all body states.
+    // and return the contiguous array of all body states. If a backend step
+    // or replay throws, only the last published snapshot remains readable.
+    // Recreate the world to continue. Rejected input before dispatch is safe.
     std::span<const BodyState3D> step(std::uint32_t iterations = 1, double dt = -1.0);
 
     // Run `iterations` steps and return per-iteration state arrays [iteration][bodyIdx].
@@ -368,7 +375,9 @@ public:
                       double angleRad = 0.0);
 
     // Advance physics by `iterations` steps (dt <= 0 uses config.fixedTimeStepSeconds)
-    // and return the contiguous array of all body states.
+    // and return the contiguous array of all body states. If a backend step
+    // or replay throws, only the last published snapshot remains readable.
+    // Recreate the world to continue. Rejected input before dispatch is safe.
     std::span<const BodyState2D> step(std::uint32_t iterations = 1, double dt = -1.0);
 
     // Run `iterations` steps and return per-iteration state arrays [iteration][bodyIdx].
@@ -401,7 +410,7 @@ struct FluidWorld3DConfig {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<FluidWorld3DConfig> designatedInitOnly{};
     double cellSizeMeters{0.05};
     std::uint32_t maxBlocks{1024};
-    bool preferGpu{true};
+    bool preferGpu{true}; // This Flow build requires Vulkan. CPU dispatch is unavailable.
     std::array<double, 3> gravityMps2{0.0, -9.81, 0.0};
     double buoyancyPerTemp{1.5};
     double buoyancyPerSmoke{-0.1};
@@ -476,6 +485,8 @@ public:
     void updateSphereEmitter(std::uint32_t emitterId, const FluidSphereEmitterDesc& desc);
     void updateBoxEmitter(std::uint32_t emitterId, const FluidBoxEmitterDesc& desc);
 
+    // Flow accepts [0.0001, 0.1] seconds and readback maxDim in [8, 512].
+    // A failed backend step invalidates the world and its readback buffers.
     void step(double dt = 1.0 / 60.0);
     [[nodiscard]] FluidVoxelGrid readbackVoxelGrid(std::uint32_t maxDim = 96) const;
     // Nearest active voxel of the last Flow snapshot, or nullopt when unavailable.
@@ -818,7 +829,12 @@ struct VelocityField2D {
     double dxMeters{0.01};
     std::vector<double> uxMps{};
     std::vector<double> uyMps{};
+    // SonicBlast uses absolute Pa. OpenLB uses gauge Pa at rho_ref = 1 kg/m³.
+    // Incompressible OpenFOAM returns kinematic pressure (equivalent Pa at rho_ref = 1).
     std::vector<double> pressurePa{};
+    // Absolute pressure = pressurePa + pressureDatumPa at unit reference density.
+    // Untagged user fields are assumed to use the destination solver's convention.
+    std::optional<double> pressureDatumPa{};
     std::vector<double> vorticityPerSec{};
     std::vector<double> temperatureK{};
     std::vector<std::uint8_t> solidMask{};
@@ -1053,6 +1069,8 @@ public:
                                                          double thermalDiffusivityM2ps = 0.0015,
                                                          double thermalExpansionPerK = 3.3e-3,
                                                          double gravityMps2 = 9.81);
+    // Prescribed temperature during advection and diffusion. For free cooling,
+    // set temperatureK in withInitialField instead. Overlaps use the last source.
     [[nodiscard]] LatticeBoltzmann2D addHeatSource(this LatticeBoltzmann2D self,
                                                    double centerXMeters,
                                                    double centerYMeters,
@@ -1078,6 +1096,7 @@ public:
     [[nodiscard]] LatticeBoltzmann2D withInitialVelocity(this LatticeBoltzmann2D self,
                                                          std::vector<double> uxMps,
                                                          std::vector<double> uyMps = {});
+    // Imports velocity, gauge pressure, temperature and solids. Temperature enables thermal transport.
     [[nodiscard]] LatticeBoltzmann2D withInitialField(this LatticeBoltzmann2D self, const VelocityField2D& field);
     [[nodiscard]] LatticeBoltzmann2D withCache(this LatticeBoltzmann2D self, PhysicsCachePolicy policy);
 
@@ -1107,6 +1126,8 @@ enum class FoamSolverKind : std::uint8_t {
     SonicBlast = 3           // Compressible supersonic shockwave/blast (rhoCentralFoam)
 };
 
+// Non-laminar models require PimpleFoam. k-epsilon seeds use 5% intensity
+// and a mixing length of 7% of the smaller in-plane domain extent.
 enum class FoamTurbulenceModel : std::uint8_t {
     Laminar = 0,
     KEpsilon = 1,
@@ -1153,6 +1174,7 @@ public:
     [[nodiscard]] OpenFoamScene2D withInitialVelocity(this OpenFoamScene2D self,
                                                       std::vector<double> uxMps,
                                                       std::vector<double> uyMps = {});
+    // Rectangular fluid domain only. Isothermal solvers preserve uniform temperature only.
     [[nodiscard]] OpenFoamScene2D withInitialField(this OpenFoamScene2D self, const VelocityField2D& field);
     [[nodiscard]] OpenFoamScene2D withCache(this OpenFoamScene2D self, PhysicsCachePolicy policy);
 
@@ -1187,6 +1209,13 @@ struct LiquidFrame3D {
     std::vector<double> densitiesKgPerM3{}; // N (kg/m^3)
     std::vector<double> temperaturesK{};    // N (Kelvin)
     std::vector<double> vorticityMag{};     // N (1/s)
+    // Full 3D OpenFOAM interFoam VOF volume fraction grid (nx * ny * nz, x fastest, then y, then z)
+    std::uint32_t gridNx{0};
+    std::uint32_t gridNy{0};
+    std::uint32_t gridNz{0};
+    std::array<double, 3> domainMinMeters{0.0, 0.0, 0.0};
+    std::array<double, 3> domainMaxMeters{0.0, 0.0, 0.0};
+    std::vector<float> alphaWaterGrid{};
 
     [[nodiscard]] std::size_t particleCount() const noexcept { return positionsXyz.size() / 3U; }
     [[nodiscard]] double peakSpeedMps() const noexcept;
@@ -1203,6 +1232,25 @@ struct LiquidTrajectory3D {
     [[nodiscard]] std::size_t frameCount() const noexcept { return frames.size(); }
     [[nodiscard]] const LiquidFrame3D& frame(std::size_t index) const;
     [[nodiscard]] const LiquidFrame3D& finalFrame() const;
+};
+
+enum class LiquidBoundaryFace : std::uint8_t {
+    MinX = 0,
+    MaxX = 1,
+    MinY = 2,
+    MaxY = 3,
+    MinZ = 4,
+    MaxZ = 5
+};
+
+struct LiquidVelocityBoundary {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<LiquidVelocityBoundary> designatedInitOnly{};
+    LiquidBoundaryFace face{LiquidBoundaryFace::MinY};
+    std::array<double, 3> velocityMps{0.0, 0.0, 0.0}; // Constant velocity or peak amplitude when frequencyHz > 0
+    double frequencyHz{0.0};                          // 0 = constant; >0 = sinusoidal v(t) = velocityMps * sin(2*pi*f*t)
+    double spanMinU{0.0};                             // Normalized patch span [0, 1] along primary tangential axis
+    double spanMaxU{1.0};
+    double alphaWater{1.0};                           // VOF phase fraction on boundary (1 = liquid, 0 = air)
 };
 
 class LiquidScene3D {
@@ -1222,6 +1270,7 @@ public:
                                                  std::array<double, 3> minMeters,
                                                  std::array<double, 3> maxMeters);
     [[nodiscard]] LiquidScene3D withGravity(this LiquidScene3D self, std::array<double, 3> gravityMps2);
+    // Rounded cell counts must fit X [8,96], Y [8,72], Z [4,48].
     [[nodiscard]] LiquidScene3D withParticleSpacing(this LiquidScene3D self, double spacingMeters);
     [[nodiscard]] LiquidScene3D withTimeStep(this LiquidScene3D self, double dtSeconds);
     [[nodiscard]] LiquidScene3D withMaterialPreset(this LiquidScene3D self, LiquidMaterialPreset preset);
@@ -1229,10 +1278,14 @@ public:
                                                      double restDensityKgPerM3,
                                                      double viscosity,
                                                      double surfaceTension = 0.05);
+    // Approximate water at 293 K. Diffusivity [m²/s] = conductivity / (rho * Cp).
+    // Set both coefficients explicitly for other fluids or accelerated thermal effects.
     [[nodiscard]] LiquidScene3D withThermal(this LiquidScene3D self,
                                             double ambientTempK = 293.15,
-                                            double thermalDiffusivity = 0.008,
-                                            double buoyancyPerK = 0.004);
+                                            double thermalDiffusivity = 0.6 / (1000.0 * 4184.0),
+                                            double buoyancyPerK = 2.1e-4);
+    // Positive strength enables Smagorinsky LES. Seed each velocity component
+    // once with amplitude strengthMps2 * dt and spatial frequency in cycles/m.
     [[nodiscard]] LiquidScene3D withTurbulence(this LiquidScene3D self,
                                                double strengthMps2,
                                                double frequencyPerMeter = 2.5);
@@ -1252,6 +1305,9 @@ public:
     [[nodiscard]] LiquidScene3D addSphereObstacle(this LiquidScene3D self,
                                                   std::array<double, 3> centerMeters,
                                                   double radiusMeters);
+    [[nodiscard]] LiquidScene3D withVelocityBoundary(this LiquidScene3D self,
+                                                     LiquidVelocityBoundary boundary);
+    // Inject after sampling stepIndex and before integrating the next step.
     [[nodiscard]] LiquidScene3D addBlastImpulse(this LiquidScene3D self,
                                                 std::uint32_t stepIndex,
                                                 std::array<double, 3> originMeters,
@@ -1501,7 +1557,10 @@ enum class FeaMaterialKind : std::uint8_t {
     LinearElastic = 0,
     ElastoplasticJ2 = 1,
     HyperelasticNeoHookean = 2,
-    HyperelasticMooneyRivlin = 3
+    HyperelasticMooneyRivlin = 3,
+    HyperelasticArrudaBoyce = 4,
+    OrthotropicComposite = 5,
+    ViscoplasticCreep = 6
 };
 
 enum class FeaMaterialPreset : std::uint8_t {
@@ -1510,7 +1569,8 @@ enum class FeaMaterialPreset : std::uint8_t {
     TitaniumTi6Al4V = 2,
     ConcreteC30 = 3,
     AbsPlastic = 4,
-    SiliconeRubber = 5
+    SiliconeRubber = 5,
+    CarbonFiberComposite = 6
 };
 
 struct FeaMaterialDesc {
@@ -1520,34 +1580,79 @@ struct FeaMaterialDesc {
     double poissonsRatio{0.30};
     double densityKgPerM3{7850.0};
     double yieldStressPa{250.0e6};         // 250 MPa (used for J2 plasticity & safety factor)
-    double hardeningModulusPa{2.0e9};      // Isotropic linear hardening tangent modulus
-    double mooneyC10Pa{0.5e6};             // Hyperelastic C10 (Pa)
+    double hardeningModulusPa{2.0e9};      // d(yield stress)/d(equivalent plastic strain)
+    double mooneyC10Pa{0.5e6};             // Hyperelastic C10 / Arruda-Boyce mu (Pa)
     double mooneyC01Pa{0.1e6};             // Hyperelastic C01 (Pa)
     double mooneyD1PerPa{1.0e-7};          // Compressibility D1 (1/Pa)
+    double arrudaLambdaM{7.0};             // Arruda-Boyce locking stretch lambda_m
     double thermalExpansionPerK{12.0e-6};  // Coefficient of thermal expansion (1/K)
+    double thermalConductivityWmK{50.0};   // Thermal conductivity k (W/(m*K))
+    double specificHeatJPerKgK{460.0};     // Specific heat c_p (J/(kg*K))
+    // Orthotropic composite constants (*ELASTIC, TYPE=ORTHOTROPIC / ENGINEERING CONSTANTS)
+    std::array<double, 3> orthoYoungsPa{140.0e9, 10.0e9, 10.0e9};
+    std::array<double, 3> orthoPoissons{0.30, 0.30, 0.42}; // nu12, nu13, nu23
+    std::array<double, 3> orthoShearPa{5.0e9, 5.0e9, 3.5e9}; // G12, G13, G23
+    // Norton power-law creep (*CREEP, LAW=NORTON): eps_dot = A * sigma^n * t^m
+    double creepA{1.0e-28};
+    double creepN{3.0};
+    double creepM{0.0};
 };
 
-[[nodiscard]] FeaMaterialDesc makeFeaMaterial(FeaMaterialPreset preset) noexcept;
+[[nodiscard]] FeaMaterialDesc makeFeaMaterial(FeaMaterialPreset preset);
 
 enum class FeaAnalysisKind : std::uint8_t {
     StaticLinear = 0,
     StaticNonlinear = 1,
     ModalFrequencies = 2,
     Buckling = 3,
-    ThermalMechanical = 4
+    ThermalMechanical = 4,
+    HeatTransfer = 5,
+    DynamicTransient = 6,
+    SteadyStateDynamics = 7
+};
+
+enum class FeaElementKind : std::uint8_t {
+    TetC3D4 = 0,
+    TetC3D10 = 1,
+    HexC3D8 = 2,
+    HexC3D20R = 3,
+    ShellS8R = 4,
+    BeamB32 = 5,
+    HexC3D20 = 6 // full integration for quadratic hex buckling
+};
+
+struct FeaDynamicFrame3D {
+    double timeSeconds{0.0};
+    std::vector<double> displacementsMeters{}; // 3 * nodeCount
+    std::vector<double> vonMisesPa{};          // 1 * nodeCount
+    std::vector<double> temperaturesK{};       // optional 1 * nodeCount
 };
 
 struct FeaResult3D {
+    // Near-incompressible solids (K/G >= 100) use quadratic elements.
+    FeaElementKind solvedElementKind{FeaElementKind::TetC3D10};
+    // Final CCX face-to-face contact maxima over all reported integration points.
+    double maxContactPressurePa{};
+    double maxContactShearPa{};
+    double maxContactShearRatio{}; // max ||shear|| / pressure at the same compressed contact point
+    double maxContactOverclosureMeters{};
+    double maxContactTangentialDisplacementMeters{};
     std::vector<double> restPositionsXyz{};        // 3 * nodeCount
     std::vector<double> displacementsMeters{};     // 3 * nodeCount (ux, uy, uz)
     std::vector<double> vonMisesPa{};              // 1 * nodeCount
     std::vector<double> stressTensorPa{};          // 6 * nodeCount (Sxx, Syy, Szz, Sxy, Syz, Sxz)
+    std::vector<double> temperaturesK{};           // 1 * nodeCount (populated for HeatTransfer / ThermalMechanical)
+    std::vector<double> plasticStrainPeeq{};       // 1 * nodeCount (populated for ElastoplasticJ2 / Creep)
     std::vector<std::uint32_t> surfaceTriIndices{};
     std::vector<std::uint32_t> tetIndices{};
-    std::vector<double> eigenFrequenciesHz{};      // populated for ModalFrequencies
+    std::vector<double> eigenFrequenciesHz{};      // populated for ModalFrequencies / SteadyStateDynamics
     std::vector<double> bucklingLoadFactors{};     // populated for Buckling
+    std::vector<FeaDynamicFrame3D> dynamicFrames{}; // populated for DynamicTransient
     double maxDisplacementMeters{0.0};
     double maxVonMisesPa{0.0};
+    double minTemperatureK{0.0};
+    double maxTemperatureK{0.0};
+    double maxPlasticStrain{0.0};
     double minSafetyFactor{0.0};
     bool fromDiskCache{false};
     std::string cacheFilePath{};
@@ -1561,6 +1666,7 @@ class FeaScene3D {
 public:
     FeaScene3D();
 
+    // --- Geometry & Industrial Element Types (C3D4/C3D10, C3D8/C3D20R, S8R Shell, B32 Beam, Multi-Part Assembly) ---
     [[nodiscard]] FeaScene3D withTetMesh(this FeaScene3D self, TetMesh3D mesh);
     [[nodiscard]] FeaScene3D withBoxMesh(this FeaScene3D self,
                                          std::uint32_t nx,
@@ -1568,24 +1674,128 @@ public:
                                          std::uint32_t nz,
                                          std::array<double, 3> minMeters,
                                          std::array<double, 3> maxMeters);
+    [[nodiscard]] FeaScene3D withHexBoxMesh(this FeaScene3D self,
+                                            std::uint32_t nx,
+                                            std::uint32_t ny,
+                                            std::uint32_t nz,
+                                            std::array<double, 3> minMeters,
+                                            std::array<double, 3> maxMeters,
+                                            bool quadraticC3D20R = true);
+    [[nodiscard]] FeaScene3D withShellGridMesh(this FeaScene3D self,
+                                               std::uint32_t nx,
+                                               std::uint32_t ny,
+                                               std::array<double, 2> minXyMeters,
+                                               std::array<double, 2> maxXyMeters,
+                                               double zMeters,
+                                               double thicknessMeters);
+    [[nodiscard]] FeaScene3D withBeamChain(this FeaScene3D self,
+                                           std::vector<std::array<double, 3>> pointsXyzMeters,
+                                           double sectionWidthMeters,
+                                           double sectionHeightMeters);
+    [[nodiscard]] FeaScene3D addPart(this FeaScene3D self,
+                                     std::string partName,
+                                     TetMesh3D mesh,
+                                     FeaMaterialDesc material);
+
+    // --- Material & Analysis Configuration ---
     [[nodiscard]] FeaScene3D withMaterial(this FeaScene3D self, FeaMaterialDesc material);
     [[nodiscard]] FeaScene3D withMaterialPreset(this FeaScene3D self, FeaMaterialPreset preset);
     [[nodiscard]] FeaScene3D withAnalysis(this FeaScene3D self, FeaAnalysisKind kind);
+    [[nodiscard]] FeaScene3D withQuadraticElements(this FeaScene3D self, bool enabled);
+    [[nodiscard]] FeaScene3D withModalCount(this FeaScene3D self, std::uint32_t numModes);
+    // Also controls the maximum increment and duration of Norton creep (*VISCO).
+    [[nodiscard]] FeaScene3D withDynamicTime(this FeaScene3D self, double timeStepSeconds, double totalTimeSeconds);
+    [[nodiscard]] FeaScene3D withRayleighDamping(this FeaScene3D self, double alpha, double beta);
+    [[nodiscard]] FeaScene3D withHarmonicSweep(this FeaScene3D self,
+                                               double minFreqHz,
+                                               double maxFreqHz,
+                                               std::uint32_t numPoints = 10U);
+
+    // --- Structural Boundary Conditions, MPC & Rigid Body Constraints ---
     [[nodiscard]] FeaScene3D withGravity(this FeaScene3D self, std::array<double, 3> gravityMps2);
+    [[nodiscard]] FeaScene3D withCentrifugalLoad(this FeaScene3D self,
+                                                 std::array<double, 3> axisPointMeters,
+                                                 std::array<double, 3> axisDirection,
+                                                 double omegaRadPerSec);
     [[nodiscard]] FeaScene3D withFixedBox(this FeaScene3D self,
                                           std::array<double, 3> minMeters,
                                           std::array<double, 3> maxMeters);
+    [[nodiscard]] FeaScene3D withSymmetryPlane(this FeaScene3D self,
+                                               std::uint8_t normalAxis012,
+                                               double coordinateMeters,
+                                               double toleranceMeters = 1e-4);
     [[nodiscard]] FeaScene3D withForceBox(this FeaScene3D self,
                                           std::array<double, 3> minMeters,
                                           std::array<double, 3> maxMeters,
                                           std::array<double, 3> totalForceN);
+    [[nodiscard]] FeaScene3D withPressureBox(this FeaScene3D self,
+                                             std::array<double, 3> minMeters,
+                                             std::array<double, 3> maxMeters,
+                                             std::array<double, 3> outwardNormalHint,
+                                             double pressurePa);
     [[nodiscard]] FeaScene3D withDisplacementBox(this FeaScene3D self,
                                                  std::array<double, 3> minMeters,
                                                  std::array<double, 3> maxMeters,
                                                  std::array<double, 3> displacementMeters);
+    [[nodiscard]] FeaScene3D withRigidBodyBox(this FeaScene3D self,
+                                              std::array<double, 3> minMeters,
+                                              std::array<double, 3> maxMeters,
+                                              std::array<double, 3> refNodeMeters,
+                                              std::array<double, 3> appliedForceN = {0.0, 0.0, 0.0},
+                                              std::array<double, 3> appliedMomentNm = {0.0, 0.0, 0.0});
+    [[nodiscard]] FeaScene3D withMpcEquation(this FeaScene3D self,
+                                             std::array<double, 3> boxAMin,
+                                             std::array<double, 3> boxAMax,
+                                             std::uint8_t dofA123,
+                                             double coeffA,
+                                             std::array<double, 3> boxBMin,
+                                             std::array<double, 3> boxBMax,
+                                             std::uint8_t dofB123,
+                                             double coeffB);
+
+    // --- Thermal & Coupled Thermo-Mechanical Loads ---
     [[nodiscard]] FeaScene3D withTemperatureDelta(this FeaScene3D self, double deltaTKelvin);
-    [[nodiscard]] FeaScene3D withQuadraticElements(this FeaScene3D self, bool enabled);
-    [[nodiscard]] FeaScene3D withModalCount(this FeaScene3D self, std::uint32_t numModes);
+    [[nodiscard]] FeaScene3D withInitialTemperature(this FeaScene3D self, double tempKelvin);
+    [[nodiscard]] FeaScene3D withTemperatureBox(this FeaScene3D self,
+                                                std::array<double, 3> minMeters,
+                                                std::array<double, 3> maxMeters,
+                                                double tempKelvin);
+    [[nodiscard]] FeaScene3D withConvectionFilmBox(this FeaScene3D self,
+                                                   std::array<double, 3> minMeters,
+                                                   std::array<double, 3> maxMeters,
+                                                   double filmCoeffWm2K,
+                                                   double sinkTempKelvin);
+    [[nodiscard]] FeaScene3D withRadiationBox(this FeaScene3D self,
+                                              std::array<double, 3> minMeters,
+                                              std::array<double, 3> maxMeters,
+                                              double emissivity,
+                                              double sinkTempKelvin);
+
+    // --- Multi-Body Nonlinear Contact, Tie & Bolt Pre-Tension ---
+    [[nodiscard]] FeaScene3D withTieContact(this FeaScene3D self,
+                                            std::string slavePartName,
+                                            std::string masterPartName,
+                                            double positionToleranceMeters = 0.02);
+    [[nodiscard]] FeaScene3D withSurfaceContact(this FeaScene3D self,
+                                                std::string slavePartName,
+                                                std::string masterPartName,
+                                                double frictionCoeff = 0.25,
+                                                double penaltyStiffnessPaPerM = 1.0e10,
+                                                double stickSlopePaPerM = 1.0e8);
+    [[nodiscard]] FeaScene3D withPretensionBox(this FeaScene3D self,
+                                               std::array<double, 3> minMeters,
+                                               std::array<double, 3> maxMeters,
+                                               std::array<double, 3> axisDir,
+                                               double pretensionForceN);
+
+    // --- One-Way Fluid-Structure Coupling (OpenFOAM / OpenLB 2D Velocity/Pressure -> CalculiX Surface Load) ---
+    [[nodiscard]] FeaScene3D withFluidLoadFromOpenFoam(this FeaScene3D self,
+                                                       const VelocityField2D& fluidField,
+                                                       std::array<double, 3> targetBoxMin,
+                                                       std::array<double, 3> targetBoxMax,
+                                                       double fluidDensityKgPerM3 = 1.225,
+                                                       double pressureScale = 1.0);
+
     [[nodiscard]] FeaScene3D withCache(this FeaScene3D self, PhysicsCachePolicy policy);
 
     [[nodiscard]] std::string contentHashHex() const;

@@ -7,6 +7,9 @@
 
 namespace stucanvas::storm::detail {
 
+// Shared by all three Jolt adapters. Jolt registration is process-wide.
+void ensureJoltInitialized();
+
 struct ScBody3DDesc {
     std::uint8_t motionType{1}; // 0=Static, 1=Dynamic, 2=Kinematic
     std::uint8_t shapeKind{0};  // 0=Box, 1=Sphere, 2=Capsule, 3=Cylinder, 4=ConvexHull, 5=TriangleMesh
@@ -56,6 +59,7 @@ struct ScSoftBody3DDesc {
     double rotationQuat[4]{0.0, 0.0, 0.0, 1.0};
     double compliance{1e-4};
     double bendCompliance{1e-3};
+    double shearCompliance{1e-4};
     double pressure{0.0};
     double friction{0.3};
     double restitution{0.1};
@@ -109,6 +113,7 @@ struct ScJoint3DDesc {
     bool enableMotor{false};
     double motorTargetVelocity{0.0};
     double motorMaxForceOrTorque{100.0};
+    std::uint32_t velocityIterations{}, positionIterations{};
 };
 
 struct ScForceField3DDesc {
@@ -189,6 +194,7 @@ struct ScWorld2DConfig {
 
 class JoltWorldBackend {
 public:
+    static void validateWorkerCount(std::uint32_t count);
     explicit JoltWorldBackend(const ScWorld3DConfig& cfg);
     ~JoltWorldBackend();
 

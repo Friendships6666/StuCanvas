@@ -2,11 +2,15 @@
 
 #include "modeling_kernels.h"
 
+#include <cstddef>
 #include <cstdint>
 
 extern "C" {
 
 // Category A: CGAL Subdivision & Artistic Topology
+int sc_art_triangulate_face3(const double* xyz, const std::uint32_t* face,
+                             std::size_t count, std::uint32_t* triangles);
+
 int sc_art_subdivide_catmull_clark_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
@@ -106,13 +110,7 @@ int sc_art_wireframe_mesh3(
     double thickness_meters, std::uint32_t radial_segments,
     ScMeshBuffer* out_mesh);
 
-// Category D: Bevel, Extrude Faces, Inset Faces, Shrinkwrap (CGAL AABB), Fairing, Voxel Remesh, Flip Normals
-int sc_art_bevel_edges_mesh3(
-    const double* positions_xyz, std::uint64_t vertex_count,
-    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
-    double width_meters, double angle_threshold_radians, ScMeshBuffer* out_mesh,
-    const std::uint8_t* face_mask = nullptr);
-
+// Category D: Extrude Faces, Inset Faces, Shrinkwrap (CGAL AABB), Fairing, Voxel Remesh, Flip Normals
 int sc_art_extrude_faces_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
@@ -248,7 +246,7 @@ int sc_art_displace_sinusoidal_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
     double freq_x, double freq_y, double freq_z,
-    double amplitude_meters, ScMeshBuffer* out_mesh);
+    double amplitude_meters, double phase_radians, ScMeshBuffer* out_mesh);
 
 // Category I: Blender Extra Mesh Primitives (Capsule, TorusKnot, HelixTube, StarPrism)
 int sc_art_capsule_mesh3(

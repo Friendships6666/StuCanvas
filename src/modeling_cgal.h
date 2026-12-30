@@ -141,6 +141,12 @@ int sc_cgal_clip_mesh_by_mesh3(
     std::uint8_t close_clip,
     ScMeshBuffer* out_mesh);
 
+// Automatically orient closed triangle mesh (or closed polygon soup) so all closed volumes face outward.
+int sc_cgal_orient_outward_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    ScMeshBuffer* out_mesh);
+
 // Tangential vertex relaxation to improve triangle quality while preserving shape.
 int sc_cgal_tangential_relax_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,

@@ -8,7 +8,9 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <mutex>
+#include <limits>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -64,7 +66,7 @@ bool isInsideObstacle(double x, double y, const ScOlbObstacle2dC* obs, std::uint
 } // namespace
 
 extern "C" __attribute__((visibility("default")))
-int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
+int sc_olb_simulate_2d_v2(const ScOlb2dParamsC* params,
                        const ScOlbObstacle2dC* obstacles,
                        const ScOlbHeatSource2dC* heatSources,
                        const ScOlbBlast2dC* blasts,
@@ -74,11 +76,15 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
                        double* outUyMps,
                        double* outPressurePa,
                        double* outTemperatureK,
-                       std::uint8_t* outSolidMask) {
+                       std::uint8_t* outSolidMask,
+                       const ScOlbInitial2dC* initial) {
     using namespace olb;
     if (params == nullptr || inUxMps == nullptr || inUyMps == nullptr ||
         outUxMps == nullptr || outUyMps == nullptr ||
-        params->nx < 4U || params->ny < 4U ||
+        params->nx < 4U || params->ny < 4U || params->nx > 2147483647U / params->ny ||
+        (params->obstacleCount && !obstacles) || (params->heatSourceCount && !heatSources) ||
+        (params->blastCount && !blasts) || params->boundaryMode > 3 || params->turbulenceModel > 1 ||
+        !std::isfinite(params->dxMeters + params->dtSeconds + params->viscosityM2ps) ||
         params->dxMeters <= 0.0 || params->dtSeconds <= 0.0 || params->viscosityM2ps <= 0.0) {
         return 1;
     }
@@ -93,6 +99,9 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
         const double nu = params->viscosityM2ps;
         const double velToLat = dt / dx;
         const double latToVel = dx / dt;
+        // Reference density is 1 kg/m^3. D2Q9 gauge pressure = (rho-1)*cs².
+        const double pScale = latToVel * latToVel / 3.0;
+        if (!(pScale > 0) || !std::isfinite(pScale)) return 2;
         const double omega = 1.0 / (0.5 + 3.0 * nu * dt / (dx * dx));
         if (!std::isfinite(omega) || omega <= 0.05 || omega >= 1.98) {
             return 4; // unstable relaxation parameter
@@ -120,7 +129,11 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
             for (int x = 0; x < nx; ++x) {
                 const double wx = (static_cast<double>(x) + 0.5) * dx;
                 const double wy = (static_cast<double>(y) + 0.5) * dx;
-                bool solid = isInsideObstacle(wx, wy, obstacles, params->obstacleCount);
+                const auto idx = static_cast<std::size_t>(y)*params->nx + static_cast<std::size_t>(x);
+                bool solid = (initial && initial->solidMask && initial->solidMask[idx]) ||
+                             (isPeriodic && !params->periodicX && (x == 0 || x == nx-1)) ||
+                             (isPeriodic && !params->periodicY && (y == 0 || y == ny-1)) ||
+                             isInsideObstacle(wx, wy, obstacles, params->obstacleCount);
                 if (isWindTunnel && (y == 0 || y == ny - 1)) {
                     solid = true;
                 } else if (isCavity && (y == 0 || x == 0 || x == nx - 1)) {
@@ -141,19 +154,19 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
         if (params->turbulenceModel == 1U) {
             lattice.defineDynamics<SmagorinskyBGKdynamics>(geometry, 1);
             lattice.setParameter<collision::LES::SMAGORINSKY>(
-                std::clamp(params->smagorinskyConstant, 0.05, 0.40));
+                params->smagorinskyConstant);
         } else {
             lattice.defineDynamics<BGKdynamics>(geometry, 1);
         }
         lattice.defineDynamics<BounceBack>(geometry, 2);
         lattice.setParameter<descriptors::OMEGA>(omega);
 
-        const double tAmb = (params->ambientTempK > 1.0) ? params->ambientTempK : 300.0;
-        const bool thermalOn = (params->enableThermal != 0U) ||
+        const double tAmb = params->ambientTempK;
+        const bool thermalOn = (initial && initial->temperatureK) || (params->enableThermal != 0U) ||
                                (params->heatSourceCount > 0U) ||
                                (params->blastCount > 0U);
         std::vector<double> tempField(nCells, tAmb);
-        std::vector<double> tempNext(nCells, tAmb);
+        std::vector<double> tempNext(thermalOn ? nCells : 0, 0.0);
 
         for (int y = 0; y < ny; ++y) {
             for (int x = 0; x < nx; ++x) {
@@ -166,45 +179,108 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
                 double ux = inUxMps[idx];
                 double uy = inUyMps[idx];
                 if (!std::isfinite(ux) || !std::isfinite(uy)) return 2;
-                const double uLat[2]{std::clamp(ux * velToLat, -0.25, 0.25),
-                                     std::clamp(uy * velToLat, -0.25, 0.25)};
-                lattice.get(0, x, y).iniEquilibrium(1.0, uLat);
+                const double uLat[2]{ux * velToLat, uy * velToLat};
+                if (std::hypot(uLat[0], uLat[1]) > 0.25) return 5;
+                const double rho = initial && initial->gaugePressurePa ? 1 + initial->gaugePressurePa[idx]/pScale : 1;
+                if (initial && initial->temperatureK) tempField[idx] = initial->temperatureK[idx];
+                if (!(rho > 0 && tempField[idx] > 0) || !std::isfinite(rho + tempField[idx])) return 2;
+                lattice.get(0, x, y).iniEquilibrium(rho, uLat);
             }
         }
         lattice.initialize();
 
-        const double uInLat = std::clamp(params->inletVelocityMps * velToLat, -0.20, 0.20);
+        const bool wrapX = isPeriodic && params->periodicX;
+        const bool wrapY = isPeriodic && params->periodicY;
+        const double uInLatRaw = params->inletVelocityMps * velToLat;
+        if ((isWindTunnel || isCavity) && std::abs(uInLatRaw) > 0.22) {
+            return 5; // Inlet lattice Mach number exceeds BGK stability limit (refuse silent velocity clamping)
+        }
+        const double uInLat = uInLatRaw;
         const double invH = 1.0 / static_cast<double>(std::max(1, ny - 2));
-        const double diffCoeff = std::min(0.20, std::max(0.0, params->thermalDiffusivityM2ps) * dt / (dx * dx));
+        const double rawDiffCoeff = std::max(0.0, params->thermalDiffusivityM2ps) * dt / (dx * dx);
+        if (!std::isfinite(rawDiffCoeff) || rawDiffCoeff > 0.2 * (std::numeric_limits<int>::max() - 1))
+            return 6;
+        const int diffSubSteps = (rawDiffCoeff > 0.0)
+                                     ? std::max(1, static_cast<int>(std::ceil(4.0 * rawDiffCoeff / 0.8)))
+                                     : 0;
+        const double diffSubCoeff = (diffSubSteps > 0) ? (rawDiffCoeff / static_cast<double>(diffSubSteps)) : 0.0;
         const double buoyScale = params->gravityMps2 * params->thermalExpansionPerK * dt * velToLat;
 
+        if (!std::isfinite(buoyScale)) return 2;
+        // Rasterize persistent sources once. Minimum-image distances also
+        // cover sources straddling a periodic edge or corner without duplicates.
+        auto delta = [dx](int i, double center, int n, bool periodic) {
+            const double d = (i + 0.5)*dx - center;
+            return periodic ? std::remainder(d, n*dx) : d;
+        };
+        std::vector<std::pair<std::size_t, double>> heaters;
+        for (std::uint32_t h = 0; h < params->heatSourceCount; ++h) {
+            const auto& src = heatSources[h];
+            std::vector<int> columns;
+            for (int x = 0; x < nx; ++x)
+                if (std::abs(delta(x,src.centerXMeters,nx,wrapX)) <= src.radiusMeters) columns.push_back(x);
+            for (int y = 0; y < ny; ++y) {
+                const double ry = delta(y,src.centerYMeters,ny,wrapY);
+                if (std::abs(ry) > src.radiusMeters) continue;
+                for (const int x : columns) {
+                    const auto idx = static_cast<std::size_t>(y)*params->nx + static_cast<std::size_t>(x);
+                    if (!solidMask[idx] && std::hypot(delta(x,src.centerXMeters,nx,wrapX),ry) <= src.radiusMeters)
+                        tempNext[idx] = src.temperatureK;
+                }
+            }
+        }
+        // Reuse the advection scratch buffer to coalesce overlapping heaters.
+        // The last source wins, just as in sequential application.
+        if (params->heatSourceCount) {
+            for (std::size_t i = 0; i < nCells; ++i)
+                if (tempNext[i] > 0) heaters.emplace_back(i, tempNext[i]);
+        }
+        const auto imposeTemperature = [&] {
+            for (const auto& [idx, temp] : heaters) tempField[idx] = temp;
+        };
+        // Pre-validate and group timed blasts by stepIndex so per-step lookup is O(1)
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> blastsByStep;
+        if (blasts != nullptr && params->blastCount > 0U) {
+            for (std::uint32_t b = 0; b < params->blastCount; ++b) {
+                if (!(blasts[b].radiusMeters > 0.0) ||
+                    !std::isfinite(blasts[b].radiusMeters + blasts[b].centerXMeters + blasts[b].centerYMeters +
+                                   blasts[b].radialSpeedMps + blasts[b].densityJump + blasts[b].peakTemperatureK)) {
+                    return 1;
+                }
+                blastsByStep[blasts[b].stepIndex].push_back(b);
+            }
+        }
         for (std::uint32_t step = 0; step < params->iterations; ++step) {
-            // 1. Timed blast / shockwave impulses (radial velocity + overpressure density jump + fireball temperature)
-            if (blasts != nullptr && params->blastCount > 0U) {
-                for (std::uint32_t b = 0; b < params->blastCount; ++b) {
-                    if (blasts[b].stepIndex != step) continue;
-                    const double r0 = std::max(dx, blasts[b].radiusMeters);
-                    const double vMaxLat = std::clamp(blasts[b].radialSpeedMps * velToLat, 0.0, 0.22);
-                    const double dRhoMax = std::clamp(blasts[b].densityJump, 0.0, 0.30);
-                    for (int y = 0; y < ny; ++y) {
-                        for (int x = 0; x < nx; ++x) {
+            // 1. Timed blast / shockwave impulses (step-indexed + bounding-box clipped)
+            if (auto itB = blastsByStep.find(step); itB != blastsByStep.end()) {
+                for (const std::uint32_t b : itB->second) {
+                    const double r0 = blasts[b].radiusMeters;
+                    const double cut = r0 * 2.5;
+                    const double vMaxLat = blasts[b].radialSpeedMps * velToLat;
+                    const double dRhoMax = blasts[b].densityJump;
+                    const int xMin = wrapX ? 0 : std::max(0, static_cast<int>(std::floor((blasts[b].centerXMeters - cut) / dx)) - 1);
+                    const int xMax = wrapX ? (nx - 1) : std::min(nx - 1, static_cast<int>(std::ceil((blasts[b].centerXMeters + cut) / dx)) + 1);
+                    const int yMin = wrapY ? 0 : std::max(0, static_cast<int>(std::floor((blasts[b].centerYMeters - cut) / dx)) - 1);
+                    const int yMax = wrapY ? (ny - 1) : std::min(ny - 1, static_cast<int>(std::ceil((blasts[b].centerYMeters + cut) / dx)) + 1);
+                    for (int y = yMin; y <= yMax; ++y) {
+                        for (int x = xMin; x <= xMax; ++x) {
                             const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x);
                             if (solidMask[idx] != 0U) continue;
-                            const double rx = (static_cast<double>(x) + 0.5) * dx - blasts[b].centerXMeters;
-                            const double ry = (static_cast<double>(y) + 0.5) * dx - blasts[b].centerYMeters;
-                            const double dist = std::sqrt(rx * rx + ry * ry);
-                            if (dist <= r0 * 2.5) {
-                                const double w = std::exp(-(dist * dist) / (r0 * r0));
+                            const double rx = delta(x, blasts[b].centerXMeters, nx, wrapX);
+                            const double ry = delta(y, blasts[b].centerYMeters, ny, wrapY);
+                            const double dist = std::hypot(rx, ry);
+                            if (dist <= cut) {
+                                const double w = std::exp(-(dist / r0) * (dist / r0));
                                 double uCur[2]{};
                                 const double rhoCur = lattice.get(0, x, y).computeRho();
                                 lattice.get(0, x, y).computeU(uCur);
-                                if (dist > 1e-9) {
-                                    const double radialW = (dist / r0) * w * 1.65;
-                                    uCur[0] = std::clamp(uCur[0] + (rx / dist) * vMaxLat * radialW, -0.24, 0.24);
-                                    uCur[1] = std::clamp(uCur[1] + (ry / dist) * vMaxLat * radialW, -0.24, 0.24);
-                                }
-                                const double rhoNew = std::clamp(rhoCur + dRhoMax * w, 0.75, 1.40);
-                                lattice.get(0, x, y).iniEquilibrium(rhoNew, uCur);
+                                // Normalize q*exp(-q²) to unit peak at q=1/sqrt(2).
+                                const double scale = std::sqrt(2.0 * std::exp(1.0)) * vMaxLat * w;
+                                uCur[0] += (rx / r0) * scale;
+                                uCur[1] += (ry / r0) * scale;
+                                const double rhoNew = rhoCur + dRhoMax * w;
+                                if (!(rhoNew > 0) || !std::isfinite(rhoNew) || std::hypot(uCur[0], uCur[1]) > 0.25) return 8;
+                                lattice.get(0, x, y).defineRhoU(rhoNew, uCur);
                                 tempField[idx] = std::max(tempField[idx], tAmb + (blasts[b].peakTemperatureK - tAmb) * w);
                             }
                         }
@@ -212,37 +288,22 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
                 }
             }
 
-            // 2. Persistent heat sources + Boussinesq thermal buoyancy coupling
+            // 2. Persistent heat sources (bounding-box clipped O(covered cells)) + Boussinesq thermal buoyancy coupling
             if (thermalOn) {
-                if (heatSources != nullptr && params->heatSourceCount > 0U) {
-                    for (std::uint32_t h = 0; h < params->heatSourceCount; ++h) {
-                        const double r2 = heatSources[h].radiusMeters * heatSources[h].radiusMeters;
-                        for (int y = 0; y < ny; ++y) {
-                            for (int x = 0; x < nx; ++x) {
-                                const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x);
-                                if (solidMask[idx] != 0U) continue;
-                                const double rx = (static_cast<double>(x) + 0.5) * dx - heatSources[h].centerXMeters;
-                                const double ry = (static_cast<double>(y) + 0.5) * dx - heatSources[h].centerYMeters;
-                                if (rx * rx + ry * ry <= r2) {
-                                    tempField[idx] = heatSources[h].temperatureK;
-                                }
-                            }
-                        }
-                    }
-                }
-                if (std::abs(buoyScale) > 1e-12) {
-                    for (int y = 1; y < ny - 1; ++y) {
-                        for (int x = 1; x < nx - 1; ++x) {
+                imposeTemperature();
+                if (buoyScale != 0) {
+                    for (int y = wrapY ? 0 : 1; y < (wrapY ? ny : ny - 1); ++y) {
+                        for (int x = wrapX ? 0 : 1; x < (wrapX ? nx : nx - 1); ++x) {
                             const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x);
                             if (solidMask[idx] != 0U) continue;
                             const double dT = tempField[idx] - tAmb;
-                            if (std::abs(dT) < 0.05) continue;
+                            if (dT == 0) continue;
                             double uCur[2]{};
-                            const double rhoCur = lattice.get(0, x, y).computeRho();
                             lattice.get(0, x, y).computeU(uCur);
-                            const double duY = std::clamp(buoyScale * dT, -0.012, 0.012);
-                            uCur[1] = std::clamp(uCur[1] + duY, -0.22, 0.22);
-                            lattice.get(0, x, y).iniEquilibrium(rhoCur, uCur);
+                            uCur[1] += buoyScale * dT;
+                            if (!std::isfinite(uCur[1]) || std::abs(uCur[1]) > 0.25) return 8;
+                            // Shift momentum without erasing the non-equilibrium viscous stress.
+                            lattice.get(0, x, y).defineU(uCur);
                         }
                     }
                 }
@@ -254,16 +315,21 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
                 for (int y = 1; y < ny - 1; ++y) {
                     const double yn = (static_cast<double>(y) - 0.5) * invH;
                     const double profile = 4.0 * yn * (1.0 - yn);
-                    const double asym = 1.0 + 0.02 * std::sin(6.283185307179586 * yn);
-                    const double uIn[2]{uInLat * ramp * profile * asym, 0.0};
-                    lattice.get(0, 0, y).iniEquilibrium(1.0, uIn);
+                    const auto row = static_cast<std::size_t>(y) * nx;
+                    if (!solidMask[row]) {
+                        const double uIn[2]{uInLat * ramp * profile, 0.0};
+                        lattice.get(0, 0, y).iniEquilibrium(1.0, uIn);
+                    }
+                    if (solidMask[row + nx - 1]) continue;
                     double uPrev[2]{};
-                    lattice.get(0, nx - 2, y).computeU(uPrev);
+                    if (!solidMask[row + nx - 2])
+                        lattice.get(0, nx - 2, y).computeU(uPrev);
                     lattice.get(0, nx - 1, y).iniEquilibrium(1.0, uPrev);
                 }
             } else if (isCavity) {
                 const double uLid[2]{uInLat, 0.0};
                 for (int x = 1; x < nx - 1; ++x) {
+                    if (solidMask[static_cast<std::size_t>(ny - 1) * nx + x]) continue;
                     lattice.get(0, x, ny - 1).iniEquilibrium(1.0, uLid);
                 }
             }
@@ -271,7 +337,10 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
             // 4. LBM collide & stream
             lattice.collideAndStream();
 
-            // 5. Semi-Lagrangian thermal advection + 5-point thermal diffusion
+            // 5. Operator-split thermal transport:
+            //    (a) strictly convex bilinear semi-Lagrangian advection (preserves [min, max]),
+            //    (b) sub-stepped 5-point diffusion with center weight (1 - 4*diffSubCoeff) >= 0.20 > 0
+            //        (strictly satisfies discrete maximum principle — never undershoots or overshoots).
             if (thermalOn) {
                 for (int y = 0; y < ny; ++y) {
                     for (int x = 0; x < nx; ++x) {
@@ -282,43 +351,62 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
                         }
                         double uLat[2]{};
                         lattice.get(0, x, y).computeU(uLat);
-                        const double sx = std::clamp(static_cast<double>(x) - uLat[0], 0.0, static_cast<double>(nx - 1));
-                        const double sy = std::clamp(static_cast<double>(y) - uLat[1], 0.0, static_cast<double>(ny - 1));
-                        const int x0 = static_cast<int>(std::floor(sx));
-                        const int y0 = static_cast<int>(std::floor(sy));
-                        const int x1 = std::min(x0 + 1, nx - 1);
-                        const int y1 = std::min(y0 + 1, ny - 1);
+                        if (!std::isfinite(uLat[0]) || !std::isfinite(uLat[1])) return 7;
+                        auto backtrace = [](double coord, int n, bool wrap) {
+                            if (!wrap) return std::clamp(coord, 0.0, static_cast<double>(n - 1));
+                            const double r = std::fmod(coord, static_cast<double>(n));
+                            return r < 0.0 ? r + n : r;
+                        };
+                        const double sx = backtrace(x - uLat[0], nx, wrapX);
+                        const double sy = backtrace(y - uLat[1], ny, wrapY);
+                        const int x0 = std::min(static_cast<int>(sx), nx - 1);
+                        const int y0 = std::min(static_cast<int>(sy), ny - 1);
+                        const int x1 = wrapX ? (x0 + 1) % nx : std::min(x0 + 1, nx - 1);
+                        const int y1 = wrapY ? (y0 + 1) % ny : std::min(y0 + 1, ny - 1);
                         const double fx = sx - static_cast<double>(x0);
                         const double fy = sy - static_cast<double>(y0);
                         const double t00 = tempField[static_cast<std::size_t>(y0) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x0)];
                         const double t10 = tempField[static_cast<std::size_t>(y0) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x1)];
                         const double t01 = tempField[static_cast<std::size_t>(y1) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x0)];
                         const double t11 = tempField[static_cast<std::size_t>(y1) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x1)];
-                        const double tAdv = (t00 + (t10 - t00) * fx) * (1.0 - fy) + (t01 + (t11 - t01) * fx) * fy;
-
-                        const int xm = std::max(0, x - 1);
-                        const int xp = std::min(nx - 1, x + 1);
-                        const int ym = std::max(0, y - 1);
-                        const int yp = std::min(ny - 1, y + 1);
-                        const double tL = tempField[static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(xm)];
-                        const double tR = tempField[static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(xp)];
-                        const double tB = tempField[static_cast<std::size_t>(ym) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x)];
-                        const double tT = tempField[static_cast<std::size_t>(yp) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x)];
-                        const double lap = (tL + tR + tB + tT - 4.0 * tempField[idx]);
-                        tempNext[idx] = std::clamp(tAdv + diffCoeff * lap, 50.0, 5000.0);
+                        tempNext[idx] = (t00 + (t10 - t00) * fx) * (1.0 - fy) + (t01 + (t11 - t01) * fx) * fy;
                     }
                 }
                 tempField.swap(tempNext);
+                imposeTemperature();
+                for (int sub = 0; sub < diffSubSteps; ++sub) {
+                    for (int y = 0; y < ny; ++y) {
+                        const int ym = (y > 0 ? y - 1 : (wrapY ? ny - 1 : 0));
+                        const int yp = (y + 1 < ny ? y + 1 : (wrapY ? 0 : ny - 1));
+                        for (int x = 0; x < nx; ++x) {
+                            const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x);
+                            if (solidMask[idx] != 0U) {
+                                tempNext[idx] = tAmb;
+                                continue;
+                            }
+                            const int xm = (x > 0 ? x - 1 : (wrapX ? nx - 1 : 0));
+                            const int xp = (x + 1 < nx ? x + 1 : (wrapX ? 0 : nx - 1));
+                            const double tC = tempField[idx];
+                            const double tL = tempField[static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(xm)];
+                            const double tR = tempField[static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(xp)];
+                            const double tB = tempField[static_cast<std::size_t>(ym) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x)];
+                            const double tT = tempField[static_cast<std::size_t>(yp) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x)];
+                            tempNext[idx] = tC + diffSubCoeff * (tL + tR + tB + tT - 4.0 * tC);
+                        }
+                    }
+                    tempField.swap(tempNext);
+                    imposeTemperature();
+                }
             }
         }
         lattice.setProcessingContext(ProcessingContext::Evaluation);
 
         // Speed of sound squared in D2Q9 is cs^2 = 1/3 (lattice units)
-        const double pScale = (latToVel * latToVel) / 3.0;
         for (int y = 0; y < ny; ++y) {
             for (int x = 0; x < nx; ++x) {
                 const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x);
                 if (outSolidMask != nullptr) outSolidMask[idx] = solidMask[idx];
+                if (!(tempField[idx] > 0) || !std::isfinite(tempField[idx])) return 7;
                 if (outTemperatureK != nullptr) outTemperatureK[idx] = tempField[idx];
                 if (solidMask[idx] != 0U) {
                     outUxMps[idx] = 0.0;
@@ -331,6 +419,8 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
                 lattice.get(0, x, y).computeU(uLat);
                 outUxMps[idx] = uLat[0] * latToVel;
                 outUyMps[idx] = uLat[1] * latToVel;
+                if (!(rho > 0) || !std::isfinite((rho-1)*pScale) ||
+                    !std::isfinite(outUxMps[idx]) || !std::isfinite(outUyMps[idx])) return 7;
                 if (outPressurePa != nullptr) {
                     outPressurePa[idx] = (rho - 1.0) * pScale;
                 }
@@ -340,4 +430,20 @@ int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
     } catch (...) {
         return 3;
     }
+}
+
+extern "C" __attribute__((visibility("default")))
+int sc_olb_simulate_2d(const ScOlb2dParamsC* params,
+                       const ScOlbObstacle2dC* obstacles,
+                       const ScOlbHeatSource2dC* heatSources,
+                       const ScOlbBlast2dC* blasts,
+                       const double* inUxMps,
+                       const double* inUyMps,
+                       double* outUxMps,
+                       double* outUyMps,
+                       double* outPressurePa,
+                       double* outTemperatureK,
+                       std::uint8_t* outSolidMask) {
+    return sc_olb_simulate_2d_v2(params, obstacles, heatSources, blasts, inUxMps, inUyMps,
+                                 outUxMps, outUyMps, outPressurePa, outTemperatureK, outSolidMask, nullptr);
 }

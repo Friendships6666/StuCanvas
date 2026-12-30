@@ -74,15 +74,15 @@ SoftBody3DDesc makeSoftBodyFromMesh(const stucanvas::modeling::Mesh3d& mesh,
 
 stucanvas::modeling::Mat4d bodyStateToMat4d(const BodyState3D& state) noexcept {
     // BodyState3D::matrixCols is column-major; stucanvas::modeling::Mat4d is row-major.
-    const auto& c = state.matrixCols;
-    stucanvas::modeling::Mat4d m{};
-    m.m = {
-        c[0], c[4], c[8],  c[12],
-        c[1], c[5], c[9],  c[13],
-        c[2], c[6], c[10], c[14],
-        c[3], c[7], c[11], c[15],
+    const auto& colsColMajor = state.matrixCols;
+    stucanvas::modeling::Mat4d matRowMajor{};
+    matRowMajor.rows = {
+        colsColMajor[0], colsColMajor[4], colsColMajor[8],  colsColMajor[12],
+        colsColMajor[1], colsColMajor[5], colsColMajor[9],  colsColMajor[13],
+        colsColMajor[2], colsColMajor[6], colsColMajor[10], colsColMajor[14],
+        colsColMajor[3], colsColMajor[7], colsColMajor[11], colsColMajor[15],
     };
-    return m;
+    return matRowMajor;
 }
 
 stucanvas::modeling::Mesh3d applyBodyState(stucanvas::modeling::Mesh3d mesh,
@@ -597,7 +597,7 @@ stucanvas::modeling::Mesh3d hairMeshFromCharacterFrame(const CharacterFrame3D& f
     using namespace stucanvas::modeling;
     const std::size_t edgeCount = frame.hairEdgeIndices.size() / 2U;
     const std::size_t nv = frame.hairVertexCount();
-    const double r = std::max(0.002, strandRadiusMeters);
+    const double r = std::max(1e-5, strandRadiusMeters);
     std::vector<Mesh3d> segs;
     segs.reserve(edgeCount);
     for (std::size_t e = 0; e < edgeCount; ++e) {

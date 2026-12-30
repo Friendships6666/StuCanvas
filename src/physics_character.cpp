@@ -2,7 +2,7 @@
 #include "physics_ipc.h"
 
 #include <Jolt/Jolt.h>
-#include <Jolt/Core/Factory.h>
+#include "physics_solvers.h"
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
@@ -17,7 +17,6 @@
 #include <Jolt/Physics/SoftBody/SoftBodyCreationSettings.h>
 #include <Jolt/Physics/SoftBody/SoftBodyMotionProperties.h>
 #include <Jolt/Physics/SoftBody/SoftBodySharedSettings.h>
-#include <Jolt/RegisterTypes.h>
 #include <Jolt/Skeleton/Skeleton.h>
 #include <Jolt/Skeleton/SkeletonPose.h>
 
@@ -81,25 +80,17 @@ public:
     }
 };
 
-void ensureJoltReady() {
-    static std::mutex mtx;
-    std::lock_guard<std::mutex> lock(mtx);
-    if (JPH::Factory::sInstance == nullptr) {
-        JPH::RegisterDefaultAllocator();
-        JPH::Factory::sInstance = new JPH::Factory();
-        JPH::RegisterTypes();
-    }
-}
+
 
 [[nodiscard]] JPH::Vec3 toJphVec3(const std::array<double, 3>& v) noexcept {
     return JPH::Vec3(static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]));
 }
 
-[[nodiscard]] JPH::Quat toJphQuat(const std::array<double, 4>& q) noexcept {
-    JPH::Quat jq(static_cast<float>(q[0]), static_cast<float>(q[1]),
-                 static_cast<float>(q[2]), static_cast<float>(q[3]));
-    const float len = jq.Length();
-    return (len > 1e-6f) ? (jq / len) : JPH::Quat::sIdentity();
+[[nodiscard]] JPH::Quat toJphQuat(const std::array<double, 4>& q) {
+    const double length = std::hypot(std::hypot(q[0], q[1]), std::hypot(q[2], q[3]));
+    if (!(length > 0) || !std::isfinite(length))
+        throw std::invalid_argument("CharacterScene3D: invalid quaternion");
+    return JPH::Quat(float(q[0] / length), float(q[1] / length), float(q[2] / length), float(q[3] / length));
 }
 
 } // namespace
@@ -110,12 +101,105 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
     if (cfg.bones.empty()) {
         throw std::invalid_argument("CharacterScene3D: at least one bone is required");
     }
-    ensureJoltReady();
+    ensureJoltInitialized();
 
     const std::uint32_t stride = std::max(1U, sampleEveryNSteps);
     const std::size_t numBones = cfg.bones.size();
+    const auto checkFloat = [](double v) {
+        if (!std::isfinite(static_cast<float>(v)) || (v != 0 && static_cast<float>(v) == 0))
+            throw std::invalid_argument("CharacterScene3D: parameter outside single-precision range");
+    };
+    const auto extraBodies = unsigned(cfg.enableFloor) + unsigned(!cfg.skinTriIndices.empty()) +
+                             unsigned(!cfg.hairStrands.empty());
+    if (numBones > 1024U - extraBodies)
+        throw std::invalid_argument("CharacterScene3D: Jolt body capacity exceeded");
+    for (double v : cfg.gravityMps2) checkFloat(v);
+    for (double v : cfg.windVelocityMps) checkFloat(v);
+    if (cfg.enableFloor) checkFloat(cfg.floorYMeters);
+    for (double v : {cfg.motorFrequencyHz, cfg.motorDamping, cfg.skinCompliance, cfg.skinBendCompliance,
+                     cfg.skinBackStopDistance, cfg.hairStretchCompliance, cfg.hairBendTwistCompliance,
+                     cfg.hairLinearDamping}) {
+        checkFloat(v);
+        if (v < 0) throw std::invalid_argument("CharacterScene3D: negative motor, skin or hair parameter");
+    }
+    for (const auto& ev : cfg.poseTargets) {
+        if (!cfg.activeRagdollMotors || ev.boneIndex == 0 || ev.boneIndex >= numBones)
+            throw std::invalid_argument("CharacterScene3D: target requires a motorized child joint");
+        (void)toJphQuat(ev.targetQuat);
+    }
+    if (!std::isfinite(cfg.timeStepSeconds) || cfg.timeStepSeconds <= 0.0 ||
+        !std::isfinite(static_cast<float>(cfg.timeStepSeconds)) || static_cast<float>(cfg.timeStepSeconds) == 0)
+        throw std::invalid_argument("CharacterScene3D: invalid time step");
+    if (cfg.enableIpcContact && (!(cfg.ipcActivationDistance > 0) || !(cfg.ipcMinimumGap >= 0) ||
+        !(cfg.ipcStiffness > 0) || !(cfg.ipcFrictionCoeff >= 0) || cfg.ipcMaxNewtonIterations == 0 ||
+        !std::isfinite(cfg.ipcActivationDistance + cfg.ipcMinimumGap + cfg.ipcStiffness + cfg.ipcFrictionCoeff)))
+        throw std::invalid_argument("CharacterScene3D: invalid IPC parameters");
+    for (std::size_t i = 0; i < numBones; ++i) {
+        const auto& b = cfg.bones[i];
+        for (auto v : b.positionMeters) checkFloat(v);
+        for (auto v : {b.massKg, b.halfHeightMeters, b.radiusMeters}) checkFloat(v);
+        (void)toJphQuat(b.rotationQuat);
+        if (i && !(b.twistMinDeg >= -180 && b.twistMinDeg <= b.twistMaxDeg && b.twistMaxDeg <= 180 &&
+                   b.swingHalfConeDeg >= 0 && b.swingHalfConeDeg <= 180))
+            throw std::invalid_argument("CharacterScene3D: invalid swing/twist limits");
+        if (i == 0 ? b.parentIndex != -1 : (b.parentIndex < 0 || static_cast<std::size_t>(b.parentIndex) >= i))
+            throw std::invalid_argument("CharacterScene3D: expected one root followed by children in parent-first order");
+        if (!(b.massKg > 0 && b.halfHeightMeters > 0 && b.radiusMeters > 0) ||
+            !std::isfinite(b.massKg + b.halfHeightMeters + b.radiusMeters))
+            throw std::invalid_argument("CharacterScene3D: bone dimensions and mass must be positive and finite");
+    }
+    if (cfg.skinBindPositionsXyz.size() % 3 || cfg.skinTriIndices.size() % 3 ||
+        (!cfg.skinTriIndices.empty() && cfg.skinBindPositionsXyz.size() < 9))
+        throw std::invalid_argument("CharacterScene3D: incomplete skin geometry");
+    // Validate ALL skin indices, skin bone weights, and hair root bone indices UPFRONT
+    // before adding any Ragdoll/bodies into Jolt PhysicsSystem (prevents Jolt destructor asserts on throw).
+    const std::size_t numSkinVertsPre = cfg.skinBindPositionsXyz.size() / 3U;
+    if (cfg.skinTriIndices.empty() != cfg.skinBindPositionsXyz.empty() ||
+        (!cfg.skinWeights.empty() && cfg.skinWeights.size() != numSkinVertsPre))
+        throw std::invalid_argument("CharacterScene3D: incomplete skin geometry or vertex weights");
+    for (double v : cfg.skinBindPositionsXyz) checkFloat(v);
+    if (numSkinVertsPre >= 3U && !cfg.skinTriIndices.empty()) {
+        for (std::size_t idx = 0; idx < cfg.skinTriIndices.size(); ++idx) {
+            if (idx % 3 == 0) {
+                const auto* tri = cfg.skinTriIndices.data() + idx;
+                if (tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0])
+                    throw std::invalid_argument("CharacterScene3D: degenerate skin triangle");
+            }
+            if (cfg.skinTriIndices[idx] >= numSkinVertsPre) {
+                throw std::out_of_range("CharacterScene3D: skin triangle vertex index out of range");
+            }
+        }
+        for (std::size_t v = 0; v < std::min(numSkinVertsPre, cfg.skinWeights.size()); ++v) {
+            const auto& sw = cfg.skinWeights[v];
+            if (!(sw.maxDistanceMeters >= 0) || !std::isfinite(sw.maxDistanceMeters) ||
+                std::abs(double(sw.weights[0]) + sw.weights[1] + sw.weights[2] + sw.weights[3] - 1) > 1e-5)
+                throw std::invalid_argument("CharacterScene3D: require nonnegative skin distance and unit weight sum");
+            for (std::size_t k = 0; k < 4U; ++k) {
+                if (!std::isfinite(sw.weights[k]) || sw.weights[k] < 0)
+                    throw std::invalid_argument("CharacterScene3D: invalid skin weight");
+                if (sw.weights[k] > 0.0f && sw.boneIndices[k] >= numBones) {
+                    throw std::out_of_range("CharacterScene3D: skin vertex weight references out-of-range boneIndex");
+                }
+            }
+        }
+    }
+    for (const auto& strand : cfg.hairStrands) {
+        const auto& xyz = strand.positionsXyz;
+        if (xyz.size() < 6 || xyz.size() % 3)
+            throw std::invalid_argument("CharacterScene3D: hair needs at least two complete points");
+        for (double v : xyz) checkFloat(v);
+        for (std::size_t k = 3; k < xyz.size(); k += 3) {
+            const auto delta = [&](std::size_t i) { return float(xyz[i]) - float(xyz[i - 3]); };
+            const float lengthSq = JPH::Vec3(delta(k), delta(k+1), delta(k+2)).LengthSq();
+            if (!(lengthSq > 0) || !std::isfinite(lengthSq))
+                throw std::invalid_argument("CharacterScene3D: degenerate hair segment");
+        }
+        if (strand.rootBoneIndex >= numBones) {
+            throw std::out_of_range("CharacterScene3D: hair strand rootBoneIndex out of range");
+        }
+    }
 
-    JPH::TempAllocatorImpl tempAlloc(16U * 1024U * 1024U);
+    JPH::TempAllocatorImplWithMallocFallback tempAlloc(16U * 1024U * 1024U);
     const unsigned int hwThreads = std::max(1U, std::min(4U, std::thread::hardware_concurrency()));
     JPH::JobSystemThreadPool jobSystem(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
                                        static_cast<int>(hwThreads > 1U ? hwThreads - 1U : 1U));
@@ -147,7 +231,7 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
     for (const auto& b : cfg.bones) {
         skeleton->AddJoint(b.name.c_str(), b.parentIndex);
     }
-    skeleton->CalculateParentJointIndices();
+    // AddJoint already stored the parent index. Name lookup aliases unnamed or repeated bones.
 
     JPH::Ref<JPH::RagdollSettings> ragSettings = new JPH::RagdollSettings();
     ragSettings->mSkeleton = skeleton;
@@ -161,14 +245,14 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
         bindWorldMatrices[i] = JPH::Mat44::sRotationTranslation(rot, pos);
 
         auto& part = ragSettings->mParts[i];
-        part.SetShape(new JPH::CapsuleShape(static_cast<float>(std::max(0.01, b.halfHeightMeters)),
-                                            static_cast<float>(std::max(0.01, b.radiusMeters))));
+        part.SetShape(new JPH::CapsuleShape(static_cast<float>(b.halfHeightMeters),
+                                            static_cast<float>(b.radiusMeters)));
         part.mPosition = JPH::RVec3(pos);
         part.mRotation = rot;
         part.mMotionType = (i == 0U && cfg.pinRootBone) ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic;
         part.mObjectLayer = CharLayers::MOVING;
         part.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
-        part.mMassPropertiesOverride.mMass = static_cast<float>(std::max(0.1, b.massKg));
+        part.mMassPropertiesOverride.mMass = static_cast<float>(b.massKg);
         part.mLinearDamping = 0.25f;
         part.mAngularDamping = 0.35f;
 
@@ -208,7 +292,8 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
         }
     }
 
-    ragSettings->DisableParentChildCollisions();
+    // Exclude overlapping rest-pose capsules, including non-adjacent pairs such as chest/head.
+    ragSettings->DisableParentChildCollisions(bindWorldMatrices.data());
     ragSettings->Stabilize();
     ragSettings->CalculateBodyIndexToConstraintIndex();
     ragSettings->CalculateConstraintIndexToBodyIdxPair();
@@ -219,6 +304,42 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
         throw std::runtime_error("CharacterScene3D: Jolt Ragdoll creation failed");
     }
     ragdoll->AddToPhysicsSystem(JPH::EActivation::Activate);
+    bool ragdollInSystem = true;
+    JPH::BodyID skinBodyId;
+    JPH::BodyID hairBodyId;
+    bool skinAdded = false;
+    bool hairAdded = false;
+    struct CharCleanupGuard {
+        JPH::Ragdoll* rag;
+        bool& ragIn;
+        JPH::BodyInterface& bi;
+        JPH::BodyID& skinId;
+        bool& skinIn;
+        JPH::BodyID& hairId;
+        bool& hairIn;
+        JPH::BodyID floor;
+        bool hasFloor;
+        ~CharCleanupGuard() {
+            if (ragIn && rag) {
+                rag->RemoveFromPhysicsSystem();
+                ragIn = false;
+            }
+            if (skinIn && !skinId.IsInvalid()) {
+                bi.RemoveBody(skinId);
+                bi.DestroyBody(skinId);
+                skinIn = false;
+            }
+            if (hairIn && !hairId.IsInvalid()) {
+                bi.RemoveBody(hairId);
+                bi.DestroyBody(hairId);
+                hairIn = false;
+            }
+            if (hasFloor && !floor.IsInvalid()) {
+                bi.RemoveBody(floor);
+                bi.DestroyBody(floor);
+            }
+        }
+    } cleanupGuard{ragdoll.get(), ragdollInSystem, bodyIface, skinBodyId, skinAdded, hairBodyId, hairAdded, floorId, cfg.enableFloor};
 
     // Prepare target SkeletonPose (Jolt native)
     JPH::SkeletonPose targetPose;
@@ -229,7 +350,6 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
     // 2. Build Jolt Native Skinned Soft-Tissue Mesh (SoftBodySharedSettings::Skinned + SkinVertices)
     const std::size_t numSkinVerts = cfg.skinBindPositionsXyz.size() / 3U;
     const bool hasSkin = (numSkinVerts >= 3U && !cfg.skinTriIndices.empty());
-    JPH::BodyID skinBodyId;
     if (hasSkin) {
         JPH::Ref<JPH::SoftBodySharedSettings> skinShared = new JPH::SoftBodySharedSettings();
         skinShared->mVertices.resize(numSkinVerts);
@@ -259,16 +379,27 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
             skinShared->mInvBindMatrices.emplace_back(static_cast<JPH::uint32>(b), bindWorldMatrices[b].Inversed());
         }
 
-        // Bind per-vertex skin weights + backstop (Jolt native Skinned)
+        // Bind per-vertex skin weights + backstop (Jolt native Skinned).
+        // Jolt's SkinVertices loop breaks on the first zero weight, so compact all
+        // positive weights to the front slots before calling NormalizeWeights().
         skinShared->mSkinnedConstraints.reserve(numSkinVerts);
         for (std::size_t v = 0; v < numSkinVerts; ++v) {
             const ScSkinWeight sw = (v < cfg.skinWeights.size()) ? cfg.skinWeights[v] : ScSkinWeight{};
-            const float maxDist = std::max(0.0f, sw.maxDistanceMeters);
+            const float maxDist = sw.maxDistanceMeters;
             const float backStop = (maxDist > 1e-5f) ? static_cast<float>(cfg.skinBackStopDistance) : FLT_MAX;
             JPH::SoftBodySharedSettings::Skinned sc(static_cast<JPH::uint32>(v), maxDist, backStop, 40.0f);
+            std::size_t outSlot = 0U;
             for (std::size_t k = 0; k < 4U; ++k) {
-                const JPH::uint32 bi = static_cast<JPH::uint32>(std::min<std::size_t>(sw.boneIndices[k], numBones - 1U));
-                sc.mWeights[k] = JPH::SoftBodySharedSettings::SkinWeight(bi, sw.weights[k]);
+                if (sw.weights[k] > 0.0f) {
+                    sc.mWeights[outSlot++] = JPH::SoftBodySharedSettings::SkinWeight(
+                        static_cast<JPH::uint32>(sw.boneIndices[k]), sw.weights[k]);
+                }
+            }
+            for (std::size_t k = outSlot; k < 4U; ++k) {
+                sc.mWeights[k] = JPH::SoftBodySharedSettings::SkinWeight(0U, 0.0f);
+            }
+            if (outSlot == 0U) {
+                sc.mWeights[0] = JPH::SoftBodySharedSettings::SkinWeight(0U, 1.0f);
             }
             sc.NormalizeWeights();
             skinShared->mSkinnedConstraints.push_back(sc);
@@ -283,6 +414,8 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
         // Prevent skin soft body from colliding with internal ragdoll capsules (group 1)
         skinCreate.mCollisionGroup = JPH::CollisionGroup(nullptr, 1U, 0U);
         skinBodyId = bodyIface.CreateAndAddSoftBody(skinCreate, JPH::EActivation::Activate);
+        if (skinBodyId.IsInvalid()) throw std::runtime_error("CharacterScene3D: failed to create skin");
+        skinAdded = true;
     }
 
     // 3. Build Jolt Native Cosserat Rod Hair System (RodStretchShear + RodBendTwist + LRA)
@@ -298,7 +431,10 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
         if (pts < 2U) continue;
         const std::uint32_t baseV = static_cast<std::uint32_t>(hairInitPos.size() / 3U);
         const std::uint32_t firstRodIdx = static_cast<std::uint32_t>(hairShared->mRodStretchShearConstraints.size());
-        const std::uint32_t boneIdx = static_cast<std::uint32_t>(std::min<std::size_t>(strand.rootBoneIndex, numBones - 1U));
+        if (strand.rootBoneIndex >= numBones) {
+            throw std::out_of_range("CharacterScene3D: hair strand rootBoneIndex out of range");
+        }
+        const std::uint32_t boneIdx = strand.rootBoneIndex;
 
         for (std::size_t p = 0; p < pts; ++p) {
             const double px = strand.positionsXyz[p * 3U + 0U];
@@ -334,7 +470,6 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
 
     const std::size_t numHairVerts = hairInitPos.size() / 3U;
     const bool hasHair = (numHairVerts >= 2U && !hairEdges.empty());
-    JPH::BodyID hairBodyId;
     if (hasHair) {
         for (auto [vRoot, vDyn] : hairLraPairs) {
             hairShared->mLRAConstraints.emplace_back(vRoot, vDyn, 0.0f);
@@ -351,6 +486,8 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
         hairCreate.mUpdatePosition = false;
         hairCreate.mCollisionGroup = JPH::CollisionGroup(nullptr, 1U, 0U);
         hairBodyId = bodyIface.CreateAndAddSoftBody(hairCreate, JPH::EActivation::Activate);
+        if (hairBodyId.IsInvalid()) throw std::runtime_error("CharacterScene3D: failed to create hair");
+        hairAdded = true;
     }
 
     // 4. Build Unified Codimensional IPC Contact (1D Hair Strands + 2D Skinned Body + Coulomb Friction)
@@ -393,14 +530,14 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
 
     // 5. Coupled Simulation Loop (Jolt Ragdoll + Jolt SkinVertices + Jolt Cosserat Hair + IPC Barrier & Friction)
     std::vector<ScCharacterFrame> frames;
-    const double dt = std::max(1e-4, cfg.timeStepSeconds);
+    const double dt = cfg.timeStepSeconds;
     const JPH::Vec3 windAcc = toJphVec3(cfg.windVelocityMps);
     const bool hasWind = (windAcc.LengthSq() > 1e-8f);
 
     for (std::uint32_t step = 0U; step < iterations; ++step) {
         // Apply any scheduled target pose rotations
         for (const auto& ev : cfg.poseTargets) {
-            if (ev.stepIndex == step && ev.boneIndex < numBones) {
+            if (ev.stepIndex == step) {
                 targetPose.GetJoint(static_cast<int>(ev.boneIndex)).mRotation = toJphQuat(ev.targetQuat);
             }
         }
@@ -434,6 +571,7 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
                     }
                 }
             }
+            if (cursor != ipcBeforeXyz.size()) throw std::runtime_error("IPC: incomplete character snapshot");
         }
 
         // Apply optional wind impulse to dynamic hair vertices
@@ -489,7 +627,8 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
         }
 
         // Advance Jolt Physics (Ragdoll + Skinned Soft Tissue + Cosserat Rod Hair)
-        physSys.Update(static_cast<float>(dt), 1, &tempAlloc, &jobSystem);
+        if (physSys.Update(static_cast<float>(dt), 1, &tempAlloc, &jobSystem) != JPH::EPhysicsUpdateError::None)
+            throw std::runtime_error("CharacterScene3D: Jolt contact capacity exhausted");
 
         // Enforce IPC Codimensional Barrier + Coulomb Friction Contact (Hair <-> Head/Body & Hair <-> Hair)
         CodimensionalContactResult ipcRes{};
@@ -519,6 +658,7 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
                 }
             }
 
+            if (cursor != ipcPredXyz.size()) throw std::runtime_error("IPC: incomplete character prediction");
             ipcRes = ipcContact->project(ipcBeforeXyz, ipcPredXyz, dt);
 
             // Write IPC-projected collision-free positions & velocities back into Jolt hair body
@@ -534,11 +674,9 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
                             const JPH::Vec3 newP(static_cast<float>(ipcPredXyz[idx + 0U]),
                                                  static_cast<float>(ipcPredXyz[idx + 1U]),
                                                  static_cast<float>(ipcPredXyz[idx + 2U]));
-                            const JPH::Vec3 oldP(static_cast<float>(ipcBeforeXyz[idx + 0U]),
-                                                 static_cast<float>(ipcBeforeXyz[idx + 1U]),
-                                                 static_cast<float>(ipcBeforeXyz[idx + 2U]));
+                            // Preserve the integrator's velocity when no IPC correction is needed.
+                            verts[v].mVelocity += (newP - verts[v].mPosition) * invDt;
                             verts[v].mPosition = newP;
-                            verts[v].mVelocity = (newP - oldP) * invDt;
                         }
                     }
                 }
@@ -595,20 +733,6 @@ std::vector<ScCharacterFrame> scSimulateCharacter3D(const ScCharacterSimConfig &
 
             frames.push_back(std::move(frame));
         }
-    }
-
-    ragdoll->RemoveFromPhysicsSystem();
-    if (hasSkin) {
-        bodyIface.RemoveBody(skinBodyId);
-        bodyIface.DestroyBody(skinBodyId);
-    }
-    if (hasHair) {
-        bodyIface.RemoveBody(hairBodyId);
-        bodyIface.DestroyBody(hairBodyId);
-    }
-    if (cfg.enableFloor) {
-        bodyIface.RemoveBody(floorId);
-        bodyIface.DestroyBody(floorId);
     }
 
     return frames;

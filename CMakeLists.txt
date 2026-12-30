@@ -1,12 +1,23 @@
 cmake_minimum_required(VERSION 4.0)
 
 set(CMAKE_LINKER_TYPE MOLD CACHE STRING "Required linker")
-project(StuCanvasReborn VERSION 0.2.0 LANGUAGES C CXX)
+project(StuCanvasReborn VERSION 0.3.0 LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 23)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    message(FATAL_ERROR "StuCanvas-Reborn exclusively targets Linux x86-64 on NVIDIA GPU platforms.")
+endif()
+
+set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES ON)
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16.0)
+    message(FATAL_ERROR
+        "StuCanvas-Reborn requires GCC 16.0+ for ISO C++26 modules and P2996 static reflection (-freflection). "
+        "Detected: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}."
+    )
+endif()
+add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CXX>,$<STREQUAL:$<TARGET_PROPERTY:CXX_STANDARD>,26>>:-freflection>)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -17,14 +28,11 @@ endif()
 option(STUCANVAS_BUILD_TESTS "Build StuCanvas tests" ON)
 option(STUCANVAS_BUILD_RUST_FFI "Build the Rust FFI library" ON)
 
-if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    message(FATAL_ERROR "StuCanvas-Reborn requires Clang or GCC")
-endif()
-
 find_program(MOLD_EXECUTABLE mold REQUIRED)
 find_package(TBB 2023.2.0 EXACT CONFIG REQUIRED COMPONENTS tbb)
 find_package(OpenCASCADE 7.9.3 EXACT CONFIG REQUIRED COMPONENTS FoundationClasses ModelingData ModelingAlgorithms)
 find_package(CGAL 6.2.1 EXACT CONFIG REQUIRED)
+find_package(Verdict 1.4 CONFIG REQUIRED)
 find_package(manifold 3.4.1 EXACT CONFIG REQUIRED)
 list(APPEND CMAKE_MODULE_PATH "/usr/lib/cmake/OpenVDB")
 find_package(OpenVDB REQUIRED)
@@ -104,7 +112,9 @@ add_compile_options(
 )
 
 add_library(stucanvas_physics_solvers STATIC
-    src/physics_solvers.cpp
+    src/physics_jolt.cpp
+    src/physics_box2d.cpp
+    src/physics_nvflow.cpp
     src/physics_ipc.cpp
     src/physics_character.cpp
     src/physics_vehicle.cpp
@@ -161,15 +171,20 @@ endif()
 add_library(stucanvas_modeling_kernels STATIC
     src/modeling_occt.cpp
     src/modeling_cgal.cpp
+    src/modeling_cgal_recon.cpp
+    src/modeling_cgal_uv_ops.cpp
+    src/modeling_cgal_point_cloud.cpp
     src/modeling_manifold.cpp
     src/modeling_openvdb.cpp
     src/modeling_sculpt.cpp
+    src/modeling_sculpt_modern.cpp
     src/modeling_tetmesh.cpp
+    src/modeling_fea_geometry.cpp
 )
 target_include_directories(stucanvas_modeling_kernels PRIVATE ${OpenCASCADE_INCLUDE_DIR} /usr/include/eigen3)
 target_compile_definitions(stucanvas_modeling_kernels PRIVATE CGAL_EIGEN3_ENABLED)
 target_link_libraries(stucanvas_modeling_kernels PRIVATE
-    TBB::tbb CGAL::CGAL manifold::manifold OpenVDB::openvdb
+    TBB::tbb CGAL::CGAL Verdict::verdict manifold::manifold OpenVDB::openvdb
     ${OpenCASCADE_FoundationClasses_LIBRARIES}
     ${OpenCASCADE_ModelingData_LIBRARIES}
     ${OpenCASCADE_ModelingAlgorithms_LIBRARIES}
@@ -210,6 +225,8 @@ stucanvas_add_slang_stage("src/shaders/vector_mesh.slang" vertex vertexMain vect
 stucanvas_add_slang_stage("src/shaders/vector_mesh.slang" fragment fragmentMain vector_mesh_frag kVectorMeshFragSpirv)
 stucanvas_add_slang_stage("src/shaders/vector_path_sample.slang" compute computeMain vector_path_sample kVectorPathSampleSpirv)
 set(VORTEX_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(VORTEX_ENABLE_OPTIX ON CACHE BOOL "" FORCE)
+set(VORTEX_REQUIRE_OPTIX ON CACHE BOOL "" FORCE)
 add_subdirectory(third_party/vortex EXCLUDE_FROM_ALL)
 
 stucanvas_add_slang_stage("src/shaders/vector_path_fill.slang" vertex vertexMain vector_path_fill_vert kVectorPathFillVertSpirv)
@@ -237,10 +254,17 @@ add_library(stucanvas
     src/stucanvas.algebra.cpp
     src/stucanvas.timeline.cpp
     src/stucanvas.modeling.cpp
+    src/stucanvas.modeling.mesh.cpp
+    src/stucanvas.modeling.brep.cpp
+    src/stucanvas.modeling.volume.cpp
+    src/stucanvas.modeling.group.cpp
+    src/stucanvas.modeling.point_cloud.cpp
     src/stucanvas.modeling.svgx.cpp
     src/stucanvas.modeling.vector_path.cpp
     src/stucanvas.vortex.fbip.cpp
     src/stucanvas.vector.fbip.cpp
+    src/stucanvas.vector.charts.cpp
+    src/stucanvas.vector.primitives.cpp
     src/stucanvas.svgx.fbip.cpp
     src/stucanvas.render_object.cpp
     src/stucanvas.art.cpp
@@ -252,10 +276,20 @@ add_library(stucanvas
     src/stucanvas.shadow.layout.cpp
     src/stucanvas.shadow.svgx.cpp
     src/stucanvas.graphics.cpp
+    src/stucanvas.graphics.skia.cpp
+    src/stucanvas.graphics.io.cpp
+    src/stucanvas.graphics.vector.cpp
+    src/stucanvas.graphics.vortex.cpp
+    src/stucanvas.graphics.execute.cpp
+    src/stucanvas.graphics.postprocess.cpp
     src/stucanvas.sound.cpp
     src/stucanvas.storm.cpp
-    src/stucanvas.storm.fbip.cpp
-    src/stucanvas.storm.multiphysics.cpp
+    src/stucanvas.storm.scene3d.cpp
+    src/stucanvas.storm.scene2d.cpp
+    src/stucanvas.storm.fluid.cpp
+    src/stucanvas.storm.chrono.cpp
+    src/stucanvas.storm.openlb.cpp
+    src/stucanvas.storm.openfoam.cpp
     src/stucanvas.storm.liquid.cpp
     src/stucanvas.storm.character.cpp
     src/stucanvas.storm.vehicle.cpp
@@ -447,6 +481,11 @@ if(STUCANVAS_BUILD_TESTS)
     target_link_libraries(stucanvas_modeling_tests PRIVATE stucanvas)
     add_test(NAME stucanvas.modeling COMMAND stucanvas_modeling_tests)
 
+    add_executable(stucanvas_modeling_stress_tests tests/modeling_stress_tests.cpp)
+    target_compile_options(stucanvas_modeling_stress_tests PRIVATE -UNDEBUG)
+    target_link_libraries(stucanvas_modeling_stress_tests PRIVATE stucanvas)
+    add_test(NAME stucanvas.modeling_stress COMMAND stucanvas_modeling_stress_tests)
+
     add_executable(stucanvas_ai_modeling_tests tests/ai_modeling.cpp)
     target_compile_options(stucanvas_ai_modeling_tests PRIVATE -UNDEBUG)
     target_link_libraries(stucanvas_ai_modeling_tests PRIVATE stucanvas)
@@ -455,7 +494,7 @@ if(STUCANVAS_BUILD_TESTS)
     set(ai_examples "${CMAKE_CURRENT_BINARY_DIR}/ai_examples.cpp")
     add_custom_command(OUTPUT "${ai_examples}"
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/ai_recipes.py "${ai_examples}"
-        DEPENDS ai_api.py scripts/ai_symbols.py tests/ai_recipes.py VERBATIM)
+        DEPENDS ai_api.py api/api.json tests/ai_recipes.py VERBATIM)
     add_library(stucanvas_ai_examples OBJECT "${ai_examples}")
     target_link_libraries(stucanvas_ai_examples PRIVATE stucanvas)
     add_dependencies(stucanvas_ai_modeling_tests stucanvas_ai_examples)
@@ -468,6 +507,16 @@ if(STUCANVAS_BUILD_TESTS)
     target_compile_options(stucanvas_shadow_tests PRIVATE -UNDEBUG)
     target_link_libraries(stucanvas_shadow_tests PRIVATE stucanvas)
     add_test(NAME stucanvas.shadow COMMAND stucanvas_shadow_tests)
+
+    add_executable(stucanvas_shadow_stress_tests tests/shadow_stress_tests.cpp)
+    target_compile_options(stucanvas_shadow_stress_tests PRIVATE -UNDEBUG)
+    target_link_libraries(stucanvas_shadow_stress_tests PRIVATE stucanvas)
+    add_test(NAME stucanvas.shadow_stress COMMAND stucanvas_shadow_stress_tests)
+
+    add_executable(stucanvas_graphics_pool_stress tests/graphics_pool_stress.cpp)
+    target_compile_options(stucanvas_graphics_pool_stress PRIVATE -UNDEBUG)
+    target_link_libraries(stucanvas_graphics_pool_stress PRIVATE stucanvas)
+    add_test(NAME stucanvas.graphics_pool_stress COMMAND stucanvas_graphics_pool_stress)
 
     add_executable(stucanvas_svgx_write_preview tests/svgx_write_preview.cpp)
     target_link_libraries(stucanvas_svgx_write_preview PRIVATE stucanvas)
@@ -515,6 +564,9 @@ if(STUCANVAS_BUILD_TESTS)
     target_include_directories(stucanvas_vortex_earth_preview PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
     target_link_libraries(stucanvas_vortex_earth_preview PRIVATE stucanvas)
 
+    add_executable(stucanvas_vortex_smart_uv_test tests/vortex_smart_uv_test.cpp)
+    target_link_libraries(stucanvas_vortex_smart_uv_test PRIVATE stucanvas)
+
     add_executable(stucanvas_vortex_earth_xian_la_video tests/vortex_earth_xian_la_video.cpp)
     target_include_directories(stucanvas_vortex_earth_xian_la_video PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
     target_link_libraries(stucanvas_vortex_earth_xian_la_video PRIVATE stucanvas)
@@ -534,6 +586,33 @@ if(STUCANVAS_BUILD_TESTS)
     target_compile_options(stucanvas_cloth_tests PRIVATE -UNDEBUG)
     target_link_libraries(stucanvas_cloth_tests PRIVATE stucanvas)
     add_test(NAME stucanvas.cloth COMMAND stucanvas_cloth_tests)
+
+    add_executable(stucanvas_storm_invariants tests/storm_invariants.cpp)
+    target_compile_options(stucanvas_storm_invariants PRIVATE -UNDEBUG)
+    target_link_libraries(stucanvas_storm_invariants PRIVATE stucanvas)
+    add_test(NAME stucanvas.storm_invariants COMMAND stucanvas_storm_invariants)
+
+    add_executable(stucanvas_reflect_hash_tests tests/reflect_hash_tests.cpp)
+    target_compile_options(stucanvas_reflect_hash_tests PRIVATE -UNDEBUG)
+    target_include_directories(stucanvas_reflect_hash_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(stucanvas_reflect_hash_tests PRIVATE stucanvas)
+    add_test(NAME stucanvas.reflect_hash COMMAND stucanvas_reflect_hash_tests)
+
+    add_executable(stucanvas_api_reflect tools/api_reflect.cpp)
+    target_compile_options(stucanvas_api_reflect PRIVATE -fconstexpr-ops-limit=200000000 -fconstexpr-loop-limit=2000000)
+    target_link_libraries(stucanvas_api_reflect PRIVATE stucanvas)
+    add_custom_target(stucanvas_api_index
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_SOURCE_DIR}/api
+        COMMAND $<TARGET_FILE:stucanvas_api_reflect> ${CMAKE_CURRENT_SOURCE_DIR}/api/api.generated.json
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/scripts/ai_index.py --root ${CMAKE_CURRENT_SOURCE_DIR}
+        DEPENDS stucanvas_api_reflect
+        COMMENT "Generating C++26 reflected API index (api/api.generated.json -> api/api.json)"
+    )
+    add_custom_target(stucanvas_api_semantic_index
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/ai_api.py semantic --build
+        DEPENDS stucanvas_api_index
+        COMMENT "Building GPU semantic vector database (api/api.json -> api/api.semantic.db)"
+    )
     option(STUCANVAS_MULTIPHYSICS "Run the six-backend physics slice" OFF)
     if(STUCANVAS_MULTIPHYSICS)
         add_subdirectory(tests/multiphysics)
@@ -545,6 +624,12 @@ if(STUCANVAS_BUILD_TESTS)
     target_link_libraries(stucanvas_lilac PRIVATE stucanvas)
     add_executable(stucanvas_v8studio EXCLUDE_FROM_ALL tests/v8studio.cpp)
     target_link_libraries(stucanvas_v8studio PRIVATE stucanvas)
+    add_executable(stucanvas_moment_of_inertia_video EXCLUDE_FROM_ALL tests/moment_of_inertia_video.cpp)
+    target_link_libraries(stucanvas_moment_of_inertia_video PRIVATE stucanvas)
+    add_executable(stucanvas_storm_fea_video EXCLUDE_FROM_ALL tests/storm_fea_video.cpp)
+    target_link_libraries(stucanvas_storm_fea_video PRIVATE stucanvas)
+    add_executable(stucanvas_aquarium_piston_vortex EXCLUDE_FROM_ALL tests/aquarium_piston_vortex.cpp)
+    target_link_libraries(stucanvas_aquarium_piston_vortex PRIVATE stucanvas)
 
     find_library(STUCANVAS_CAIRO_LIBRARY cairo)
     find_path(STUCANVAS_CAIRO_INCLUDE_DIR cairo/cairo.h)
@@ -592,4 +677,12 @@ if(STUCANVAS_BUILD_VIDEO1)
 
     add_executable(stucanvas_vpn_principle_video video1/vpn_principle_8k60.cpp)
     target_link_libraries(stucanvas_vpn_principle_video PRIVATE stucanvas)
+
+    add_executable(stucanvas_icmp_protocol_video video1/icmp_protocol_8k60.cpp)
+    target_link_libraries(stucanvas_icmp_protocol_video PRIVATE stucanvas)
+
+    add_executable(stucanvas_icmp_earth_video video1/icmp_earth_cn_us.cpp)
+    target_include_directories(stucanvas_icmp_earth_video PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
+    target_compile_definitions(stucanvas_icmp_earth_video PRIVATE STUCANVAS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(stucanvas_icmp_earth_video PRIVATE stucanvas)
 endif()

@@ -1,7 +1,6 @@
 module;
 
-#define XXH_INLINE_ALL
-#include <xxhash.h>
+#include "detail_reflect_hash.h"
 #include <zstd.h>
 
 #include "physics_character.h"
@@ -25,14 +24,21 @@ module;
 
 module stucanvas.storm;
 
+#include "storm_cache_payload.h"
+
+template <>
+struct stucanvas::reflect::SkipHash<stucanvas::storm::PhysicsCachePolicy> : std::true_type {};
+
 namespace stucanvas::storm {
 
 namespace {
 
 constexpr std::uint32_t kCharMagic = 0x53435043U; // "SCPC"
-constexpr std::uint32_t kCharVersion = 1U;
+constexpr std::uint32_t kCharVersion = 7U; // strict IPC convergence
 constexpr std::uint32_t kBackendCharacter3D = 9U;
 constexpr double kPi = 3.14159265358979323846;
+
+using CharHash128 = stucanvas::reflect::Hash128;
 
 struct CharCacheHeader {
     std::uint32_t magic{kCharMagic};
@@ -43,53 +49,7 @@ struct CharCacheHeader {
     std::uint64_t hashHi{0};
     std::uint64_t rawBytes{0};
     std::uint64_t compressedBytes{0};
-};
-
-struct CharHash128 {
-    std::uint64_t lo{0};
-    std::uint64_t hi{0};
-
-    [[nodiscard]] std::string toHex() const {
-        char buf[33]{};
-        std::snprintf(buf, sizeof(buf), "%016llx%016llx",
-                      static_cast<unsigned long long>(hi),
-                      static_cast<unsigned long long>(lo));
-        return std::string(buf);
-    }
-};
-
-class CharHasher {
-public:
-    CharHasher() : state_(XXH3_createState()) {
-        if (state_ == nullptr) throw std::runtime_error("stucanvas.storm: XXH3_createState failed");
-        XXH3_128bits_reset(state_);
-    }
-    ~CharHasher() { if (state_ != nullptr) XXH3_freeState(state_); }
-    CharHasher(const CharHasher&) = delete;
-    CharHasher& operator=(const CharHasher&) = delete;
-
-    void bytes(const void* data, std::size_t size) noexcept {
-        if (data != nullptr && size > 0U) XXH3_128bits_update(state_, data, size);
-    }
-    template <typename T>
-    void pod(const T& v) noexcept { bytes(&v, sizeof(T)); }
-    void str(std::string_view s) noexcept {
-        const std::uint64_t len = static_cast<std::uint64_t>(s.size());
-        pod(len);
-        bytes(s.data(), s.size());
-    }
-    template <typename T>
-    void vec(const std::vector<T>& v) noexcept {
-        const std::uint64_t len = static_cast<std::uint64_t>(v.size());
-        pod(len);
-        if (!v.empty()) bytes(v.data(), v.size() * sizeof(T));
-    }
-    [[nodiscard]] CharHash128 finish() const noexcept {
-        const XXH128_hash_t d = XXH3_128bits_digest(state_);
-        return {.lo = d.low64, .hi = d.high64};
-    }
-private:
-    XXH3_state_t* state_{nullptr};
+    std::uint64_t payloadHash{0};
 };
 
 class CharWriter {
@@ -174,18 +134,9 @@ bool readCharBlob(const std::filesystem::path& path,
         hdr.rawBytes > 512ULL * 1024ULL * 1024ULL) {
         return false;
     }
-    std::vector<std::uint8_t> payload(static_cast<std::size_t>(hdr.compressedBytes));
-    if (!payload.empty()) {
-        in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-        if (!in) return false;
-    }
-    if ((hdr.flags & 1U) != 0U) {
-        outRaw.resize(static_cast<std::size_t>(hdr.rawBytes));
-        const std::size_t dec = ZSTD_decompress(outRaw.data(), outRaw.size(), payload.data(), payload.size());
-        if (ZSTD_isError(dec) != 0U || dec != outRaw.size()) return false;
-    } else {
-        outRaw = std::move(payload);
-    }
+    if (!readStoredPayload(in, hdr, outRaw)) return false;
+    std::error_code touchError;
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), touchError);
     return true;
 }
 
@@ -230,6 +181,7 @@ void writeCharBlob(const std::filesystem::path& path,
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return;
+        hdr.payloadHash = storedPayloadHash(hdr, ptr);
         out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (sz > 0U) out.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(sz));
         out.flush();
@@ -364,58 +316,13 @@ struct CharacterScene3D::Data {
     PhysicsCachePolicy cachePolicy{};
 
     [[nodiscard]] CharHash128 computeHash(std::uint32_t iterations, std::uint32_t stride) const {
-        CharHasher h;
-        h.pod(kCharVersion);
-        h.pod(kBackendCharacter3D);
-        h.pod(cfg.gravityMps2);
-        h.pod(cfg.windVelocityMps);
-        h.pod(cfg.timeStepSeconds);
-        h.pod(cfg.floorYMeters);
-        h.pod(cfg.enableFloor);
-        h.pod(cfg.activeRagdollMotors);
-        h.pod(cfg.motorFrequencyHz);
-        h.pod(cfg.motorDamping);
-        h.pod(cfg.pinRootBone);
-        h.pod(cfg.skinCompliance);
-        h.pod(cfg.skinBendCompliance);
-        h.pod(cfg.skinBackStopDistance);
-        h.pod(cfg.hairStretchCompliance);
-        h.pod(cfg.hairBendTwistCompliance);
-        h.pod(cfg.hairLinearDamping);
-        h.pod(cfg.hairEnableLRA);
-        h.pod(cfg.enableIpcContact);
-        h.pod(cfg.ipcActivationDistance);
-        h.pod(cfg.ipcMinimumGap);
-        h.pod(cfg.ipcStiffness);
-        h.pod(cfg.ipcFrictionCoeff);
-        h.pod(cfg.ipcMaxNewtonIterations);
-        h.pod(iterations);
-        h.pod(stride);
-        const std::uint64_t bc = static_cast<std::uint64_t>(cfg.bones.size());
-        h.pod(bc);
-        for (const auto& b : cfg.bones) {
-            h.str(b.name);
-            h.pod(b.parentIndex);
-            h.pod(b.positionMeters);
-            h.pod(b.rotationQuat);
-            h.pod(b.halfHeightMeters);
-            h.pod(b.radiusMeters);
-            h.pod(b.massKg);
-            h.pod(b.twistMinDeg);
-            h.pod(b.twistMaxDeg);
-            h.pod(b.swingHalfConeDeg);
-        }
-        h.vec(cfg.skinBindPositionsXyz);
-        h.vec(cfg.skinTriIndices);
-        h.vec(cfg.skinWeights);
-        const std::uint64_t hc = static_cast<std::uint64_t>(cfg.hairStrands.size());
-        h.pod(hc);
-        for (const auto& s : cfg.hairStrands) {
-            h.pod(s.rootBoneIndex);
-            h.vec(s.positionsXyz);
-        }
-        h.vec(cfg.poseTargets);
-        return h.finish();
+        stucanvas::reflect::ReflectHasher h;
+        h.add(kCharVersion);
+        h.add(kBackendCharacter3D);
+        h.add(*this);
+        h.add(iterations);
+        h.add(stride);
+        return h.finish128();
     }
 };
 
@@ -469,8 +376,10 @@ CharacterScene3D CharacterScene3D::humanoidWithHair(std::uint32_t hairStrandCoun
     });
 
     // Crown of Cosserat-rod hair strands pinned to Head bone (index 4), starting cleanly outside headRadius + clearance
-    const std::uint32_t nStrands = std::max(4U, hairStrandCount);
-    const std::uint32_t nPts = std::max(3U, pointsPerStrand);
+    if (hairStrandCount < 4 || pointsPerStrand < 3)
+        throw std::invalid_argument("humanoidWithHair: requires >= 4 strands with >= 3 points each");
+    const auto nStrands = hairStrandCount;
+    const auto nPts = pointsPerStrand;
     constexpr double segLen = 0.048;
     constexpr double rootClearance = 0.016;
     std::vector<HairStrandDesc> strands;
@@ -508,6 +417,29 @@ CharacterScene3D CharacterScene3D::humanoidWithHair(std::uint32_t hairStrandCoun
             px += (dx / dLen) * segLen;
             py += (dy / dLen) * segLen;
             pz += (dz / dLen) * segLen;
+            // Enforce strict geometric clearance outside head & chest skinned meshes for any (nStrands, nPts)
+            const double hrx = px - headCenter[0];
+            const double hry = py - headCenter[1];
+            const double hrz = pz - headCenter[2];
+            const double hDist = std::sqrt(hrx * hrx + hry * hry + hrz * hrz);
+            const double minHeadR = headRadius + rootClearance;
+            if (hDist < minHeadR && hDist > 1e-9) {
+                const double sPush = minHeadR / hDist;
+                px = headCenter[0] + hrx * sPush;
+                py = headCenter[1] + hry * sPush;
+                pz = headCenter[2] + hrz * sPush;
+            }
+            const double crx = px;
+            const double cry = py - 1.36;
+            const double crz = pz;
+            const double cDist = std::sqrt(crx * crx + cry * cry + crz * crz);
+            const double minChestR = 0.145 + rootClearance;
+            if (cDist < minChestR && cDist > 1e-9) {
+                const double sPush = minChestR / cDist;
+                px = crx * sPush;
+                py = 1.36 + cry * sPush;
+                pz = crz * sPush;
+            }
             strand.positionsXyz.insert(strand.positionsXyz.end(), {px, py, pz});
         }
         strands.push_back(std::move(strand));
@@ -656,7 +588,8 @@ std::string CharacterScene3D::contentHashHex(std::uint32_t iterations, std::uint
 CharacterTrajectory3D CharacterScene3D::simulate(std::uint32_t iterations, std::uint32_t sampleEveryNSteps) const {
     const Data empty{};
     const Data& d = data_ ? *data_ : empty;
-    const std::uint32_t stride = std::max(1U, sampleEveryNSteps);
+    if (!sampleEveryNSteps) throw std::invalid_argument("STORM: zero sample stride");
+    const auto stride = sampleEveryNSteps;
     const CharHash128 hash = d.computeHash(iterations, stride);
     const auto cachePath = resolveCharCacheRoot(d.cachePolicy.cacheDirectory) / "character3d" / (hash.toHex() + ".scpc");
 

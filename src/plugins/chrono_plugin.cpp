@@ -25,8 +25,8 @@ namespace {
 chrono::ChFramed makeFrameFromAxis(const double anchor[3], const double axis[3]) {
     chrono::ChVector3d pos(anchor[0], anchor[1], anchor[2]);
     chrono::ChVector3d zAxis(axis[0], axis[1], axis[2]);
-    const double len = zAxis.Length();
-    if (len < 1e-9) {
+    const double len = std::hypot(axis[0], axis[1], axis[2]);
+    if (len == 0) {
         zAxis = chrono::ChVector3d(0.0, 0.0, 1.0);
     } else {
         zAxis /= len;
@@ -44,6 +44,9 @@ int runSystem(chrono::ChSystem& sys,
               const ScChronoBodyC* bodies,
               const ScChronoLinkC* links,
               ScChronoBodyStateC* outFramesFlat) {
+    for (double g : params.gravityMps2) {
+        if (!std::isfinite(g)) return 1;
+    }
     sys.SetGravitationalAcceleration(
         chrono::ChVector3d(params.gravityMps2[0], params.gravityMps2[1], params.gravityMps2[2]));
 
@@ -55,12 +58,19 @@ int runSystem(chrono::ChSystem& sys,
     chBodies.reserve(params.bodyCount);
     for (std::uint32_t i = 0; i < params.bodyCount; ++i) {
         const auto& b = bodies[i];
+        if (!std::isfinite(b.massKg) || (b.fixed == 0U && !(b.massKg > 0.0))) return 3;
+        for (int k = 0; k < 3; ++k) {
+            if (!std::isfinite(b.position[k]) || !std::isfinite(b.velocity[k]) ||
+                !std::isfinite(b.inertiaDiag[k]) || (b.fixed == 0U && !(b.inertiaDiag[k] > 0.0))) {
+                return 3;
+            }
+        }
         auto body = std::make_shared<chrono::ChBody>();
-        body->SetMass(b.massKg > 1e-6 ? b.massKg : 1.0);
+        body->SetMass(b.massKg > 0.0 ? b.massKg : 1.0);
         body->SetInertiaXX(chrono::ChVector3d(
-            b.inertiaDiag[0] > 1e-6 ? b.inertiaDiag[0] : 0.1,
-            b.inertiaDiag[1] > 1e-6 ? b.inertiaDiag[1] : 0.1,
-            b.inertiaDiag[2] > 1e-6 ? b.inertiaDiag[2] : 0.1));
+            b.inertiaDiag[0] > 0.0 ? b.inertiaDiag[0] : 1.0,
+            b.inertiaDiag[1] > 0.0 ? b.inertiaDiag[1] : 1.0,
+            b.inertiaDiag[2] > 0.0 ? b.inertiaDiag[2] : 1.0));
         body->SetPos(chrono::ChVector3d(b.position[0], b.position[1], b.position[2]));
         body->SetPosDt(chrono::ChVector3d(b.velocity[0], b.velocity[1], b.velocity[2]));
         body->SetFixed(b.fixed != 0U);
@@ -68,17 +78,36 @@ int runSystem(chrono::ChSystem& sys,
         chBodies.push_back(std::move(body));
     }
 
-    auto getBody = [&](std::int32_t idx) -> std::shared_ptr<chrono::ChBody> {
-        if (idx < 0 || static_cast<std::uint32_t>(idx) >= chBodies.size()) {
-            return ground;
+    auto getBody = [&](std::int32_t idx, std::shared_ptr<chrono::ChBody>& out) -> bool {
+        if (idx < 0) {
+            out = ground;
+            return true;
         }
-        return chBodies[static_cast<std::size_t>(idx)];
+        if (static_cast<std::uint32_t>(idx) >= chBodies.size()) {
+            return false;
+        }
+        out = chBodies[static_cast<std::size_t>(idx)];
+        return true;
     };
 
     for (std::uint32_t i = 0; i < params.linkCount; ++i) {
         const auto& l = links[i];
-        auto bA = getBody(l.bodyA);
-        auto bB = getBody(l.bodyB);
+        std::shared_ptr<chrono::ChBody> bA, bB;
+        if (!getBody(l.bodyA, bA) || !getBody(l.bodyB, bB) || bA == bB) {
+            return 3;
+        }
+        for (int k = 0; k < 3; ++k) {
+            if (!std::isfinite(l.anchorA[k]) || !std::isfinite(l.anchorB[k]) ||
+                !std::isfinite(l.axis[k]) || !std::isfinite(l.axisB[k])) {
+                return 3;
+            }
+        }
+        const bool needsAxis = (l.kind == 0U || l.kind == 2U || l.kind == 4U || l.kind == 5U ||
+                                l.kind == 6U || l.kind == 9U || l.kind == 10U || l.kind == 11U ||
+                                l.kind == 12U || l.kind == 13U);
+        if (needsAxis && !(std::hypot(l.axis[0], l.axis[1], l.axis[2]) > 0.0)) {
+            return 3;
+        }
         if (l.kind == 0U) {
             auto rev = std::make_shared<chrono::ChLinkLockRevolute>();
             rev->Initialize(bA, bB, makeFrameFromAxis(l.anchorA, l.axis));
@@ -136,13 +165,23 @@ int runSystem(chrono::ChSystem& sys,
             gear->SetFrameShaft2(chrono::ChFramed(
                 bB->TransformPointParentToLocal(chrono::ChVector3d(l.anchorB[0], l.anchorB[1], l.anchorB[2])),
                 makeFrameFromAxis(l.anchorB, l.axisB).GetRot()));
-            gear->SetTransmissionRatio(std::abs(l.ratioOrPitch) > 1e-6 ? std::abs(l.ratioOrPitch) : 1.0);
+            if (!std::isfinite(l.ratioOrPitch) || l.ratioOrPitch == 0.0 ||
+                !(std::hypot(l.axisB[0], l.axisB[1], l.axisB[2]) > 0.0)) {
+                return 3; // Invalid gear ratio or secondary shaft axis
+            }
+            // Chrono's SetTransmissionRatio takes |ratio| and distinguishes external (opposite spin)
+            // vs internal/epicyclic (same spin) via SetEpicyclic. Positive ratio = external gear.
+            gear->SetTransmissionRatio(std::abs(l.ratioOrPitch));
+            gear->SetEpicyclic(l.ratioOrPitch < 0.0);
             gear->SetEnforcePhase(true);
             sys.AddLink(gear);
         } else if (l.kind == 10U) { // Screw / Leadscrew Joint
+            if (l.ratioOrPitch == 0.0) {
+                return 3; // Invalid zero screw pitch
+            }
             auto screw = std::make_shared<chrono::ChLinkLockScrew>();
             screw->Initialize(bA, bB, makeFrameFromAxis(l.anchorA, l.axis));
-            screw->SetTransmissionRatio(std::abs(l.ratioOrPitch) > 1e-6 ? l.ratioOrPitch : 0.02);
+            screw->SetTransmissionRatio(l.ratioOrPitch);
             sys.AddLink(screw);
         } else if (l.kind == 11U) { // Rotary Motor (Constant Speed): drives bB relative to bA along +axis
             auto mot = std::make_shared<chrono::ChLinkMotorRotationSpeed>();
@@ -152,7 +191,7 @@ int runSystem(chrono::ChSystem& sys,
         } else if (l.kind == 12U) { // Rotary Motor (Angle / Sinusoidal Servo): drives bB relative to bA along +axis
             auto mot = std::make_shared<chrono::ChLinkMotorRotationAngle>();
             mot->Initialize(bB, bA, makeFrameFromAxis(l.anchorA, l.axis));
-            if (std::abs(l.motorAmplitude) > 1e-6 && l.motorFrequencyHz > 1e-6) {
+            if (l.motorFrequencyHz > 0.0) {
                 mot->SetAngleFunction(std::make_shared<chrono::ChFunctionSine>(l.motorAmplitude, l.motorFrequencyHz));
             } else {
                 mot->SetAngleFunction(std::make_shared<chrono::ChFunctionConst>(l.motorSpeedOrTarget));
@@ -173,9 +212,9 @@ int runSystem(chrono::ChSystem& sys,
         }
     }
 
-    const double dt = (params.timeStepSeconds > 0.0) ? params.timeStepSeconds : (1.0 / 100.0);
+    const double dt = params.timeStepSeconds;
     for (std::uint32_t step = 0; step < params.iterations; ++step) {
-        sys.DoStepDynamics(dt);
+        if (!sys.DoStepDynamics(dt)) return 4;
         for (std::uint32_t i = 0; i < params.bodyCount; ++i) {
             const auto& body = chBodies[i];
             ScChronoBodyStateC& dst = outFramesFlat[static_cast<std::size_t>(step) * params.bodyCount + i];
@@ -196,6 +235,10 @@ int runSystem(chrono::ChSystem& sys,
             dst.angularVelocity[0] = ang.x();
             dst.angularVelocity[1] = ang.y();
             dst.angularVelocity[2] = ang.z();
+            for (double x : dst.position) if (!std::isfinite(x)) return 5;
+            for (double x : dst.rotationQuat) if (!std::isfinite(x)) return 5;
+            for (double x : dst.velocity) if (!std::isfinite(x)) return 5;
+            for (double x : dst.angularVelocity) if (!std::isfinite(x)) return 5;
         }
     }
     return 0;
@@ -208,7 +251,8 @@ int sc_chrono_simulate_3d(const ScChronoSimParamsC* params,
                           const ScChronoBodyC* bodies,
                           const ScChronoLinkC* links,
                           ScChronoBodyStateC* outFramesFlat) {
-    if (params == nullptr || (params->bodyCount > 0U && (bodies == nullptr || outFramesFlat == nullptr))) {
+    if (params == nullptr || (params->linkCount && !links) || !(params->timeStepSeconds > 0) ||
+        !std::isfinite(params->timeStepSeconds) || (params->bodyCount > 0U && (bodies == nullptr || outFramesFlat == nullptr))) {
         return 1;
     }
     try {

@@ -104,7 +104,7 @@ struct Plane3d { Point3d origin{}; Point3d normal{}; };
 struct Patch3d { Point3d p0{}; Point3d p1{}; Point3d p2{}; Point3d p3{}; };
 
 struct Mat4d {
-    std::array<double, 16> m{
+    std::array<double, 16> rows{
         1.0, 0.0, 0.0, 0.0,
         0.0, 1.0, 0.0, 0.0,
         0.0, 0.0, 1.0, 0.0,
@@ -115,9 +115,10 @@ struct Mat4d {
     [[nodiscard]] bool isIdentity() const noexcept;
     [[nodiscard]] Point3d transformPoint(Point3d p) const noexcept;
     [[nodiscard]] Point3d transformVector(Point3d v) const noexcept;
-    [[nodiscard]] Mat4d operator*(const Mat4d& rhs) const noexcept;
+    [[nodiscard]] Mat4d operator*(const Mat4d& rhsRowMajor) const noexcept;
     bool operator==(const Mat4d&) const = default;
 };
+using Mat4dRowMajor = Mat4d;
 
 // ============================================================================
 // Shared Enums, Attributes, Regions & Metrics
@@ -256,6 +257,95 @@ using BrepFaceSelector = LambdaSelector<BrepFaceSample>;
 using VolumeRegionSelector = LambdaSelector<VolumeVoxelSample>;
 using SvgXRegionSelector = LambdaSelector<SvgXPointSample>;
 
+// ============================================================================
+// Modern Blender-Like Sculpting & Shaping Descriptors (CGAL + Manifold)
+// ============================================================================
+
+enum class SculptFalloff : std::uint8_t {
+    Smooth = 0,
+    Smoother = 1,
+    Sphere = 2,
+    Sharp = 3,
+    Linear = 4,
+    Constant = 5
+};
+
+enum class SculptSymmetry : std::uint8_t {
+    None = 0,
+    MirrorX = 1,
+    MirrorY = 2,
+    MirrorZ = 4,
+    RadialY = 8
+};
+
+[[nodiscard]] constexpr SculptSymmetry operator|(SculptSymmetry a, SculptSymmetry b) noexcept {
+    return static_cast<SculptSymmetry>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b));
+}
+
+[[nodiscard]] constexpr SculptSymmetry operator&(SculptSymmetry a, SculptSymmetry b) noexcept {
+    return static_cast<SculptSymmetry>(static_cast<std::uint8_t>(a) & static_cast<std::uint8_t>(b));
+}
+
+enum class SculptBrushKind : std::uint8_t {
+    Draw = 0,
+    Clay = 1,
+    Inflate = 2,
+    Crease = 3,
+    Flatten = 4,
+    Scrape = 5,
+    Fill = 6,
+    Pinch = 7,
+    Smooth = 8,
+    Grab = 9,
+    SnakeHook = 10,
+    Twist = 11
+};
+
+struct SculptBrushDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SculptBrushDesc> designatedInitOnly{};
+    SculptBrushKind kind{SculptBrushKind::Draw};
+    double radius{0.25};
+    double strength{0.1};
+    SculptFalloff falloff{SculptFalloff::Smooth};
+    bool geodesicFalloff{false};
+    bool dyntopoRemesh{false};
+    double dyntopoEdgeLength{0.0};
+    double planeOffset{0.0};
+    double pinchFactor{0.5};
+    int smoothIterations{2};
+    SculptSymmetry symmetry{SculptSymmetry::None};
+    std::uint32_t radialSymmetryCount{1U};
+    MeshVertexSelector mask{};
+};
+
+enum class ArapEnergyKind : std::uint8_t {
+    SpokesAndRims = 0,
+    SreArap = 1,
+    OriginalArap = 2
+};
+
+struct SculptArapHandle {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SculptArapHandle> designatedInitOnly{};
+    MeshVertexSelector region{};
+    Point3d translate{0.0, 0.0, 0.0};
+    Point3d pivot{0.0, 0.0, 0.0};
+    bool useRegionCentroid{true};
+    Point3d rotateAxis{0.0, 1.0, 0.0};
+    double rotateDeg{0.0};
+    Point3d scale{1.0, 1.0, 1.0};
+};
+
+struct SculptArapDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<SculptArapDesc> designatedInitOnly{};
+    MeshVertexSelector roi{};
+    MeshVertexSelector anchor{};
+    std::vector<SculptArapHandle> handles{};
+    ArapEnergyKind energy{ArapEnergyKind::SpokesAndRims};
+    std::uint32_t maxIterations{8U};
+    double tolerance{1e-4};
+    double sreAlpha{0.02};
+};
+
 struct ArtBinding {
     std::uint32_t geometryId{0};
     std::uint32_t materialId{0};
@@ -277,6 +367,39 @@ struct BrepShapeStats {
 struct MeshValidation3d { bool valid{}; bool closed{}; bool selfIntersecting{}; };
 struct GeometryMetrics3d { double volume{}; double surfaceArea{}; };
 
+enum class UvParameterizationMethod : std::uint8_t {
+    Arap = 0,
+    Lscm = 1,
+    Conformal = 2,
+    Authalic = 3,
+    Barycentric = 4,
+    MeanValue = 5
+};
+
+struct PrincipalCurvature3d {
+    double kMin{};
+    double kMax{};
+    Point3d dirMin{};
+    Point3d dirMax{};
+};
+
+enum class PointCloudShapeKind : std::uint8_t {
+    Plane = 0,
+    Sphere = 1,
+    Cylinder = 2,
+    Cone = 3,
+    Torus = 4
+};
+
+struct DetectedPointCloudShape3d {
+    PointCloudShapeKind kind{PointCloudShapeKind::Plane};
+    std::uint32_t inlierCount{};
+    Point3d center{};
+    Point3d axis{};
+    double radius{};
+    double secondaryParam{};
+};
+
 // ============================================================================
 // Axis-aligned bounds in model coordinates, including pending transforms.
 struct Bounds3d {
@@ -284,6 +407,11 @@ struct Bounds3d {
     Point3d maximum{};
     [[nodiscard]] Point3d center() const noexcept;
     [[nodiscard]] Point3d size() const noexcept;
+};
+
+struct BoundingSphere3d {
+    Point3d center{};
+    double radius{};
 };
 
 struct MeshInspection3d {
@@ -595,6 +723,255 @@ struct VectorCoordinateBox3dDesc {
     bool showAxes{true};
 };
 
+// --- General-Purpose 2D/3D Vector Modeling & Scientific Viz Factory Descriptors ---
+
+struct VectorCircleDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorCircleDesc> designatedInitOnly{};
+    Point3d centerMeters{0.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    double radiusMeters{1.0};
+    double innerRadiusMeters{0.0}; // >0 produces a hollow ring/annulus
+    bool filled{true};
+    bool showOutline{false};
+    std::uint32_t segments{64U};
+    std::uint32_t spokeCount{0U};
+    double spokeAngleDeg{0.0};
+    double strokeWidthPx{2.5};
+    std::array<float, 4> fillColor{0.20f, 0.78f, 1.0f, 1.0f};
+    std::array<float, 4> strokeColor{0.92f, 0.96f, 1.0f, 1.0f};
+    stucanvas::art::VectorArtNode style{};
+};
+
+struct VectorArcDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorArcDesc> designatedInitOnly{};
+    Point3d centerMeters{0.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    double radiusMeters{1.0};
+    double startAngleDeg{0.0};
+    double endAngleDeg{120.0};
+    std::uint32_t segments{48U};
+    bool arrowStart{false};
+    bool arrowEnd{true};
+    double arrowHeadLengthMeters{0.18};
+    double strokeWidthPx{2.8};
+    std::array<float, 4> color{0.25f, 0.85f, 1.0f, 1.0f};
+};
+
+struct VectorRectDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorRectDesc> designatedInitOnly{};
+    Point3d centerMeters{0.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    double widthMeters{1.0};
+    double heightMeters{0.6};
+    double angleDeg{0.0};
+    double cornerRadiusMeters{0.0};
+    bool filled{true};
+    bool showOutline{false};
+    double strokeWidthPx{2.2};
+    std::array<float, 4> fillColor{0.25f, 0.72f, 0.98f, 1.0f};
+    std::array<float, 4> strokeColor{0.92f, 0.96f, 1.0f, 1.0f};
+    stucanvas::art::VectorArtNode style{};
+};
+
+struct VectorPolygonDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorPolygonDesc> designatedInitOnly{};
+    std::vector<Point3d> verticesMeters{}; // if empty, generates regular polygon using sides & radius
+    Point3d centerMeters{0.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    std::uint32_t sides{6U};
+    double radiusMeters{1.0};
+    double angleDeg{0.0};
+    bool filled{true};
+    bool showOutline{true};
+    double strokeWidthPx{2.2};
+    std::array<float, 4> fillColor{0.28f, 0.72f, 0.98f, 1.0f};
+    std::array<float, 4> strokeColor{0.92f, 0.96f, 1.0f, 1.0f};
+    stucanvas::art::VectorArtNode style{};
+};
+
+struct VectorLineDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorLineDesc> designatedInitOnly{};
+    Point3d startMeters{0.0, 0.0, 0.0};
+    Point3d endMeters{1.0, 0.0, 0.0};
+    bool dashed{false};
+    double dashLengthMeters{0.18};
+    double gapLengthMeters{0.10};
+    bool arrowStart{false};
+    bool arrowEnd{false};
+    double arrowHeadLengthMeters{0.18};
+    double strokeWidthPx{2.5};
+    std::array<float, 4> color{0.85f, 0.92f, 1.0f, 1.0f};
+};
+
+struct VectorSpringDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorSpringDesc> designatedInitOnly{};
+    Point3d startMeters{0.0, 0.0, 0.0};
+    Point3d endMeters{2.0, 0.0, 0.0};
+    Point3d planeNormal{0.0, 0.0, 1.0};
+    std::uint32_t coils{8U};
+    double radiusMeters{0.18};
+    double leadLengthMeters{0.15};
+    bool helical3d{false};
+    double strokeWidthPx{2.6};
+    std::array<float, 4> color{0.95f, 0.75f, 0.25f, 1.0f};
+};
+
+struct VectorTorsionSpringDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorTorsionSpringDesc> designatedInitOnly{};
+    Point3d centerMeters{0.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    double innerRadiusMeters{0.15};
+    double outerRadiusMeters{0.65};
+    double turns{3.0};
+    double startAngleDeg{0.0};
+    std::uint32_t samples{96U};
+    double strokeWidthPx{2.4};
+    std::array<float, 4> color{0.98f, 0.74f, 0.22f, 1.0f};
+};
+
+struct VectorDimensionDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorDimensionDesc> designatedInitOnly{};
+    Point3d startMeters{0.0, 0.0, 0.0};
+    Point3d endMeters{2.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    double offsetMeters{0.35};
+    double tickLengthMeters{0.16};
+    double arrowHeadLengthMeters{0.16};
+    double strokeWidthPx{2.0};
+    std::array<float, 4> color{0.75f, 0.88f, 1.0f, 1.0f};
+};
+
+struct VectorPlaneGridDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorPlaneGridDesc> designatedInitOnly{};
+    Point3d centerMeters{0.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    double halfWidthMeters{8.0};
+    double halfHeightMeters{4.5};
+    double minorStepMeters{1.0};
+    std::uint32_t majorEvery{2U};
+    double minorStrokeWidthPx{1.0};
+    double majorStrokeWidthPx{1.7};
+    std::array<float, 4> minorColor{0.12f, 0.18f, 0.28f, 1.0f};
+    std::array<float, 4> majorColor{0.20f, 0.30f, 0.46f, 1.0f};
+};
+
+struct VectorArrowItem {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorArrowItem> designatedInitOnly{};
+    Point3d startMeters{0.0, 0.0, 0.0};
+    Point3d endMeters{1.0, 0.0, 0.0};
+    std::optional<std::array<float, 4>> color{};
+};
+
+struct VectorArrowBatchDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorArrowBatchDesc> designatedInitOnly{};
+    std::vector<VectorArrowItem> arrows{};
+    double shaftRadiusMeters{0.025};
+    double headRadiusMeters{0.07};
+    double headLengthMeters{0.18};
+    std::uint32_t radialSegments{12U};
+    bool flat2d{false};
+    double flatStrokeWidthPx{2.8};
+    std::array<float, 4> defaultColor{0.25f, 0.85f, 1.0f, 1.0f};
+    stucanvas::art::VectorArtNode style{};
+};
+
+struct VectorHeatmap2dDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorHeatmap2dDesc> designatedInitOnly{};
+    std::vector<double> values{}; // row-major [rows * cols]
+    std::uint32_t rows{0U};
+    std::uint32_t cols{0U};
+    Point3d originMeters{0.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    double widthMeters{4.0};
+    double heightMeters{3.0};
+    VectorColormap colormap{VectorColormap::Viridis};
+    bool showGridLines{false};
+    stucanvas::art::VectorArtNode style{};
+};
+
+struct VectorContourPlot2dDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorContourPlot2dDesc> designatedInitOnly{};
+    std::vector<double> values{}; // row-major [rows * cols]
+    std::uint32_t rows{0U};
+    std::uint32_t cols{0U};
+    Point3d originMeters{0.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    double widthMeters{4.0};
+    double heightMeters{3.0};
+    std::uint32_t levelCount{8U};
+    std::vector<double> explicitLevels{};
+    double strokeWidthPx{2.2};
+    VectorColormap colormap{VectorColormap::Plasma};
+    stucanvas::art::VectorArtNode style{};
+};
+
+struct VectorHistogramDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorHistogramDesc> designatedInitOnly{};
+    std::vector<double> samples{};
+    std::uint32_t binCount{12U};
+    Point3d originMeters{0.0, 0.0, 0.0};
+    double widthMeters{4.0};
+    double maxHeightMeters{2.2};
+    double depthMeters{0.0}; // 0 -> flat 2D bars, >0 -> 3D prism bars
+    double gapRatio{0.12};
+    bool showAxes{true};
+    VectorColormap colormap{VectorColormap::Turbo};
+    stucanvas::art::VectorArtNode style{};
+};
+
+struct VectorBoxPlotDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorBoxPlotDesc> designatedInitOnly{};
+    std::vector<std::vector<double>> groups{}; // raw samples per group
+    Point3d originMeters{0.0, 0.0, 0.0};
+    double widthMeters{4.0};
+    double heightMeters{2.4};
+    double boxWidthRatio{0.48};
+    double strokeWidthPx{2.2};
+    VectorColormap colormap{VectorColormap::Viridis};
+    stucanvas::art::VectorArtNode style{};
+};
+
+struct VectorPolarSeries {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorPolarSeries> designatedInitOnly{};
+    std::vector<double> anglesRad{};
+    std::vector<double> radii{};
+    std::array<float, 4> color{0.25f, 0.85f, 1.0f, 1.0f};
+    double strokeWidthPx{2.8};
+    bool closed{true};
+};
+
+struct VectorPolarPlotDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorPolarPlotDesc> designatedInitOnly{};
+    std::vector<VectorPolarSeries> series{};
+    Point3d centerMeters{0.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    double maxRadiusMeters{1.8};
+    double maxDataRadius{0.0}; // <=0 auto-scales from series
+    std::uint32_t rings{4U};
+    std::uint32_t spokes{12U};
+    bool showGrid{true};
+};
+
+struct VectorRadarSeries {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorRadarSeries> designatedInitOnly{};
+    std::vector<double> values{}; // normalized [0, maxValue]
+    std::array<float, 4> color{0.25f, 0.85f, 1.0f, 1.0f};
+    bool filled{true};
+    double strokeWidthPx{2.6};
+};
+
+struct VectorRadarChartDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorRadarChartDesc> designatedInitOnly{};
+    std::vector<VectorRadarSeries> series{};
+    Point3d centerMeters{0.0, 0.0, 0.0};
+    Point3d normal{0.0, 0.0, 1.0};
+    double radiusMeters{1.8};
+    double maxValue{1.0};
+    std::uint32_t rings{4U};
+    bool showGrid{true};
+    stucanvas::art::VectorArtNode style{};
+};
+
 struct VectorDesc {
     [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<VectorDesc> designatedInitOnly{};
     std::vector<VectorPath3dDesc> paths{};
@@ -711,13 +1088,106 @@ struct SvgXFeatureMorphConfig {
     bool interpolateStyle{true};
 };
 
+// =========================================================================
+// Raw Construction Descriptors (裸构造): hand-written raw geometry directly
+// into Mesh3d, Volume3d, Brep3d, and SvgX2d, fully integrated with FBIP.
+// =========================================================================
+
+struct RawMesh3dDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<RawMesh3dDesc> designatedInitOnly{};
+    std::vector<Point3d> positions{};
+    std::vector<double> positionsXyz{};
+    std::vector<std::uint32_t> indices{};
+    std::vector<std::vector<std::uint32_t>> polygons{};
+    std::vector<float> uvs{};
+    std::vector<float> vertexColors{};
+    std::vector<MeshNamedAttribute> attributes{};
+};
+
+struct RawVolumeVoxel {
+    std::uint32_t x{0};
+    std::uint32_t y{0};
+    std::uint32_t z{0};
+    float density{0.0f};
+    float temperature{0.0f};
+    float flame{0.0f};
+};
+
+struct RawVolume3dDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<RawVolume3dDesc> designatedInitOnly{};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t depth{0};
+    Point3d boundsMin{-0.5, -0.5, -0.5};
+    Point3d boundsMax{0.5, 0.5, 0.5};
+    VolumeFieldKind fieldKind{VolumeFieldKind::Fog};
+    float backgroundValue{0.0f};
+    std::vector<float> density{};
+    std::vector<float> temperature{};
+    std::vector<float> flame{};
+    std::vector<RawVolumeVoxel> sparseVoxels{};
+};
+
+struct RawBrepFaceDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<RawBrepFaceDesc> designatedInitOnly{};
+    // Option A: Planar polygon face (outer boundary loop + optional inner hole loops)
+    std::vector<Point3d> outerLoop{};
+    std::vector<std::vector<Point3d>> innerHoles{};
+    // Option B: Raw NURBS / B-Spline surface patch (uCount x vCount control grid)
+    std::uint32_t uCount{0};
+    std::uint32_t vCount{0};
+    std::uint32_t uDegree{3};
+    std::uint32_t vDegree{3};
+    std::vector<Point3d> controlPoints{};
+    std::vector<double> weights{};
+};
+
+struct RawBrep3dDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<RawBrep3dDesc> designatedInitOnly{};
+    // Option 1: Indexed polyhedral faces (vertices + N-gon index loops)
+    std::vector<Point3d> vertices{};
+    std::vector<std::vector<std::uint32_t>> faces{};
+    // Option 2: Explicit planar-with-holes or NURBS faces
+    std::vector<RawBrepFaceDesc> surfaceFaces{};
+    // Option 3: Raw OpenCASCADE serialized BREP ASCII text
+    std::string rawBrepAscii{};
+    double sewTolerance{1e-4};
+    bool makeSolid{true};
+};
+
+struct RawSvgXPathDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<RawSvgXPathDesc> designatedInitOnly{};
+    std::string id{};
+    std::vector<stucanvas::svgx::SvgXPathSegment> segments{};
+    std::vector<Point2d> points{};
+    bool closed{false};
+    std::optional<stucanvas::svgx::SvgXColor> fillColor{};
+    double fillOpacity{1.0};
+    std::optional<stucanvas::svgx::SvgXColor> strokeColor{};
+    double strokeWidth{2.0};
+    double strokeOpacity{1.0};
+    stucanvas::svgx::SvgXLineCap lineCap{stucanvas::svgx::SvgXLineCap::Round};
+    stucanvas::svgx::SvgXLineJoin lineJoin{stucanvas::svgx::SvgXLineJoin::Round};
+};
+
+struct RawSvgX2dDesc {
+    [[no_unique_address]] stucanvas::detail::DesignatedInitOnly<RawSvgX2dDesc> designatedInitOnly{};
+    double width{0.0};
+    double height{0.0};
+    std::vector<RawSvgXPathDesc> paths{};
+    std::vector<stucanvas::svgx::SvgXNode> nodes{};
+};
+
 // Forward declarations for cross-type conversions
+class PointCloud3d;
 class Mesh3d;
 class Brep3d;
 class Volume3d;
 class SvgX2d;
 class Vector;
 class RenderObject;
+class ModelGroup;
+using Group = ModelGroup;
 
 // ============================================================================
 // Discrete & Plotting FBIP Value Types (C++23 deducing-this)
@@ -727,19 +1197,25 @@ class PointCloud2d {
 public:
     PointCloud2d() = default;
 
-    // --- Factories ---
+    // --- Factories (including Interval Function Plotting) ---
     [[nodiscard]] static PointCloud2d fromPoints(std::vector<Point2d> points);
     [[nodiscard]] static PointCloud2d fromPoints(std::span<const Point2d> points);
+    [[nodiscard]] static PointCloud2d fromRaw(std::span<const double> xy);
     [[nodiscard]] static PointCloud2d fromImplicit(const ImplicitPlot2DFunc& fn, Rectangle2d domain, int resolution = 64);
+    [[nodiscard]] static PointCloud2d fromImplicitAdaptive(const ImplicitPlot2DFunc& fn, Rectangle2d domain, double samplingThreshold = 0.02, std::uint64_t maxRecursionDepth = 32U);
     [[nodiscard]] static PointCloud2d fromParametric(const ParametricPlot2DFunc& fn, double tMin, double tMax, int samples = 128);
     [[nodiscard]] static PointCloud2d merge(std::span<const PointCloud2d> items);
 
-    // --- FBIP Chained Operators ---
+    // --- FBIP Chained Operators (CGAL-backed + Pure Geometry) ---
     [[nodiscard]] PointCloud2d translate(this PointCloud2d self, Point2d delta);
     [[nodiscard]] PointCloud2d rotate(this PointCloud2d self, double angleDeg);
     [[nodiscard]] PointCloud2d rotateAround(this PointCloud2d self, Point2d pivot, double angleDeg);
     [[nodiscard]] PointCloud2d scale(this PointCloud2d self, double uniform);
     [[nodiscard]] PointCloud2d scale(this PointCloud2d self, Point2d factors);
+    [[nodiscard]] PointCloud2d removeOutliers(this PointCloud2d self, std::uint32_t neighbors = 16U, double removePercent = 5.0);
+    [[nodiscard]] PointCloud2d simplifyGrid(this PointCloud2d self, double cellSize);
+    [[nodiscard]] PointCloud2d filter(this PointCloud2d self, std::function<bool(Point2d)> predicate);
+    [[nodiscard]] PointCloud2d cropRect(this PointCloud2d self, Rectangle2d domain);
     [[nodiscard]] PointCloud2d withGeometryId(this PointCloud2d self, std::uint32_t id);
     [[nodiscard]] PointCloud2d bindVectorArt(this PointCloud2d self, stucanvas::art::ArtStore& store, std::uint32_t vectorArtId);
     [[nodiscard]] PointCloud2d withVectorArt(this PointCloud2d self, std::uint32_t vectorArtId);
@@ -756,6 +1232,8 @@ public:
     [[nodiscard]] const std::vector<Point2d>& points() const noexcept { return points_; }
     [[nodiscard]] const ArtBinding& art() const noexcept { return art_; }
     [[nodiscard]] Rectangle2d bounds() const noexcept;
+    [[nodiscard]] std::vector<Point2d> convexHull() const;
+    [[nodiscard]] PointCloud3d toPointCloud3d(double z = 0.0) const;
     [[nodiscard]] SvgX2d toSvgX(double pointRadius = 2.0, stucanvas::svgx::SvgXColor fill = {255, 255, 255, 255}) const;
     [[nodiscard]] Vector toVector(double zMeters = 0.0, const stucanvas::art::VectorArtNode& style = {}) const;
 
@@ -763,6 +1241,9 @@ private:
     void applyTranslateImpl(Point2d delta);
     void applyRotateAroundImpl(Point2d pivot, double angleDeg);
     void applyScaleImpl(Point2d factors);
+    void applyRemoveOutliersImpl(std::uint32_t neighbors, double removePercent);
+    void applySimplifyGridImpl(double cellSize);
+    void applyFilterImpl(const std::function<bool(Point2d)>& predicate);
 
     std::vector<Point2d> points_{};
     ArtBinding art_{};
@@ -809,19 +1290,33 @@ class PointCloud3d {
 public:
     PointCloud3d() = default;
 
-    // --- Factories ---
+    // --- Factories (including Interval Function Plotting) ---
     [[nodiscard]] static PointCloud3d fromPoints(std::vector<Point3d> points);
     [[nodiscard]] static PointCloud3d fromPoints(std::span<const Point3d> points);
+    [[nodiscard]] static PointCloud3d fromRaw(std::span<const double> xyz);
+    [[nodiscard]] static PointCloud3d fromMeshVertices(const Mesh3d& mesh);
     [[nodiscard]] static PointCloud3d fromImplicit(const ImplicitPlot3DFunc& fn, Point3d boundsMin, Point3d boundsMax, int resolution = 24);
+    [[nodiscard]] static PointCloud3d fromImplicitAdaptive(const ImplicitPlot3DFunc& fn, Point3d boundsMin, Point3d boundsMax, double samplingThreshold = 0.08, std::uint64_t maxRecursionDepth = 24U);
     [[nodiscard]] static PointCloud3d fromParametric(const ParametricPlot3DFunc& fn, double uMin, double uMax, double vMin, double vMax, int uSamples = 32, int vSamples = 32);
     [[nodiscard]] static PointCloud3d merge(std::span<const PointCloud3d> items);
 
-    // --- FBIP Chained Operators ---
+    // --- FBIP Chained Operators (CGAL Point_set_processing_3 + Pure Geometry) ---
     [[nodiscard]] PointCloud3d translate(this PointCloud3d self, Point3d delta);
     [[nodiscard]] PointCloud3d rotate(this PointCloud3d self, Point3d eulerDeg);
     [[nodiscard]] PointCloud3d scale(this PointCloud3d self, double uniform);
     [[nodiscard]] PointCloud3d scale(this PointCloud3d self, Point3d factors);
-    [[nodiscard]] PointCloud3d transform(this PointCloud3d self, const Mat4d& m);
+    [[nodiscard]] PointCloud3d transform(this PointCloud3d self, const Mat4d& matrixRowMajor);
+    [[nodiscard]] PointCloud3d removeOutliers(this PointCloud3d self, std::uint32_t neighbors = 24U, double removePercent = 5.0);
+    [[nodiscard]] PointCloud3d smoothJet(this PointCloud3d self, std::uint32_t neighbors = 24U, std::uint32_t degreeFitting = 2U);
+    [[nodiscard]] PointCloud3d smoothBilateral(this PointCloud3d self, std::uint32_t neighbors = 24U, double sharpnessAngleDeg = 25.0, std::uint32_t iterations = 2U);
+    [[nodiscard]] PointCloud3d simplifyGrid(this PointCloud3d self, double cellSize);
+    [[nodiscard]] PointCloud3d simplifyHierarchy(this PointCloud3d self, std::uint32_t maxClusterSize = 10U, double maxSurfaceVariation = 0.05);
+    [[nodiscard]] PointCloud3d simplifyWlop(this PointCloud3d self, double retainPercent = 50.0, double neighborRadius = -1.0);
+    [[nodiscard]] PointCloud3d upsampleEdgeAware(this PointCloud3d self, double edgeSensitivity = 0.5, double sharpnessAngleDeg = 25.0, double neighborRadius = -1.0, std::uint32_t targetPointCount = 0U);
+    [[nodiscard]] PointCloud3d estimateNormals(this PointCloud3d self, std::uint32_t neighbors = 18U, bool useVcm = false);
+    [[nodiscard]] PointCloud3d withNormals(this PointCloud3d self, std::vector<Point3d> normals);
+    [[nodiscard]] PointCloud3d filter(this PointCloud3d self, std::function<bool(Point3d)> predicate);
+    [[nodiscard]] PointCloud3d cropBox(this PointCloud3d self, Point3d boundsMin, Point3d boundsMax);
     [[nodiscard]] PointCloud3d withGeometryId(this PointCloud3d self, std::uint32_t id);
     [[nodiscard]] PointCloud3d bindVectorArt(this PointCloud3d self, stucanvas::art::ArtStore& store, std::uint32_t vectorArtId);
     [[nodiscard]] PointCloud3d withVectorArt(this PointCloud3d self, std::uint32_t vectorArtId);
@@ -832,13 +1327,25 @@ public:
     [[nodiscard]] PointCloud3d withGlow(this PointCloud3d self, float intensity);
     [[nodiscard]] std::uint32_t geometryId() const noexcept { return art_.geometryId; }
 
-    // --- Queries & Conversions ---
+    // --- Queries & Conversions (CGAL Analysis + Surface Reconstruction) ---
     [[nodiscard]] bool empty() const noexcept { return points_.empty(); }
     [[nodiscard]] std::size_t size() const noexcept { return points_.size(); }
     [[nodiscard]] const std::vector<Point3d>& points() const noexcept { return points_; }
+    [[nodiscard]] const std::vector<Point3d>& normals() const noexcept { return normals_; }
+    [[nodiscard]] bool hasNormals() const noexcept { return !normals_.empty() && normals_.size() == points_.size(); }
     [[nodiscard]] const ArtBinding& art() const noexcept { return art_; }
+    [[nodiscard]] Bounds3d bounds() const noexcept;
+    [[nodiscard]] double averageSpacing(std::uint32_t neighbors = 6U) const;
+    [[nodiscard]] BoundingSphere3d boundingSphere() const;
+    [[nodiscard]] std::vector<PointCloud3d> cluster(double neighborRadius = -1.0) const;
+    [[nodiscard]] std::vector<DetectedPointCloudShape3d> detectShapes(std::uint32_t minPoints = 20U, double epsilon = -1.0, double normalThreshold = 0.85) const;
     [[nodiscard]] Mesh3d toMesh(double relativeAlpha = 20.0, double relativeOffset = 600.0) const;
     [[nodiscard]] Mesh3d toAdvancingFrontMesh(double radiusRatioBound = 5.0, double beta = 0.52) const;
+    [[nodiscard]] Mesh3d toConvexHull() const;
+    [[nodiscard]] Mesh3d toAlphaShapeMesh(double alpha = -1.0, bool solidOnly = true) const;
+    [[nodiscard]] Mesh3d toPoissonMesh(double smAngleDeg = 20.0, double smRadiusFactor = 30.0, double smDistanceFactor = 0.375, std::uint32_t normalNeighbors = 18U) const;
+    [[nodiscard]] Mesh3d toScaleSpaceMesh(std::uint32_t smoothIterations = 2U, std::uint32_t neighbors = 12U, bool useAdvancingFront = true) const;
+    [[nodiscard]] Mesh3d toDelaunay2dMesh() const;
     [[nodiscard]] Vector toVector(const stucanvas::art::VectorArtNode& style = {}) const;
     [[nodiscard]] RenderObject toRenderObject() const;
 
@@ -846,9 +1353,19 @@ private:
     void applyTranslateImpl(Point3d delta);
     void applyRotateImpl(Point3d eulerDeg);
     void applyScaleImpl(Point3d factors);
-    void applyTransformImpl(const Mat4d& m);
+    void applyTransformImpl(const Mat4d& matrixRowMajor);
+    void applyRemoveOutliersImpl(std::uint32_t neighbors, double removePercent);
+    void applySmoothJetImpl(std::uint32_t neighbors, std::uint32_t degreeFitting);
+    void applySmoothBilateralImpl(std::uint32_t neighbors, double sharpnessAngleDeg, std::uint32_t iterations);
+    void applySimplifyGridImpl(double cellSize);
+    void applySimplifyHierarchyImpl(std::uint32_t maxClusterSize, double maxSurfaceVariation);
+    void applySimplifyWlopImpl(double retainPercent, double neighborRadius);
+    void applyUpsampleEdgeAwareImpl(double edgeSensitivity, double sharpnessAngleDeg, double neighborRadius, std::uint32_t targetPointCount);
+    void applyEstimateNormalsImpl(std::uint32_t neighbors, bool useVcm);
+    void applyFilterImpl(const std::function<bool(Point3d)>& predicate);
 
     std::vector<Point3d> points_{};
+    std::vector<Point3d> normals_{};
     ArtBinding art_{};
 };
 
@@ -866,7 +1383,7 @@ public:
     [[nodiscard]] Polyline3d rotate(this Polyline3d self, Point3d eulerDeg);
     [[nodiscard]] Polyline3d scale(this Polyline3d self, double uniform);
     [[nodiscard]] Polyline3d scale(this Polyline3d self, Point3d factors);
-    [[nodiscard]] Polyline3d transform(this Polyline3d self, const Mat4d& m);
+    [[nodiscard]] Polyline3d transform(this Polyline3d self, const Mat4d& matrixRowMajor);
     [[nodiscard]] Polyline3d withGeometryId(this Polyline3d self, std::uint32_t id);
     [[nodiscard]] Polyline3d bindVectorArt(this Polyline3d self, stucanvas::art::ArtStore& store, std::uint32_t vectorArtId);
     [[nodiscard]] Polyline3d withVectorArt(this Polyline3d self, std::uint32_t vectorArtId);
@@ -886,7 +1403,7 @@ private:
     void applyTranslateImpl(Point3d delta);
     void applyRotateImpl(Point3d eulerDeg);
     void applyScaleImpl(Point3d factors);
-    void applyTransformImpl(const Mat4d& m);
+    void applyTransformImpl(const Mat4d& matrixRowMajor);
 
     std::vector<Point3d> points_{};
     ArtBinding art_{};
@@ -955,8 +1472,36 @@ public:
     [[nodiscard]] static Mesh3d patch(const Patch3d& p, int uSeg = 8, int vSeg = 8);
     [[nodiscard]] static Mesh3d fromRaw(std::vector<double> positionsXyz, std::vector<std::uint32_t> triangleIndices);
     [[nodiscard]] static Mesh3d fromRaw(std::span<const Point3d> positions, std::span<const std::uint32_t> triangleIndices);
+    [[nodiscard]] static Mesh3d fromRaw(RawMesh3dDesc desc);
     [[nodiscard]] static Mesh3d fromPointCloud(std::span<const Point3d> points, double relativeAlpha = 20.0, double relativeOffset = 600.0);
+    [[nodiscard]] static Mesh3d fromPointCloud(const PointCloud3d& cloud, double relativeAlpha = 20.0, double relativeOffset = 600.0);
     [[nodiscard]] static Mesh3d fromAdvancingFront(std::span<const Point3d> points, double radiusRatioBound = 5.0, double beta = 0.52);
+    [[nodiscard]] static Mesh3d fromAdvancingFront(const PointCloud3d& cloud, double radiusRatioBound = 5.0, double beta = 0.52);
+    [[nodiscard]] static Mesh3d convexHull(std::span<const Point3d> points);
+    [[nodiscard]] static Mesh3d convexHull(const PointCloud3d& cloud);
+    [[nodiscard]] static Mesh3d fromAlphaShape(std::span<const Point3d> points, double alpha = -1.0, bool solidOnly = true);
+    [[nodiscard]] static Mesh3d fromAlphaShape(const PointCloud3d& cloud, double alpha = -1.0, bool solidOnly = true);
+    [[nodiscard]] static Mesh3d fromPoisson(std::span<const Point3d> points,
+                                            std::span<const Point3d> normals = {},
+                                            double smAngleDeg = 20.0,
+                                            double smRadiusFactor = 10.0,
+                                            double smDistanceFactor = 0.375,
+                                            int normalNeighbors = 18);
+    [[nodiscard]] static Mesh3d fromPoisson(const PointCloud3d& cloud,
+                                            double smAngleDeg = 20.0,
+                                            double smRadiusFactor = 10.0,
+                                            double smDistanceFactor = 0.375,
+                                            int normalNeighbors = 18);
+    [[nodiscard]] static Mesh3d fromScaleSpace(std::span<const Point3d> points,
+                                               int smoothingIterations = 4,
+                                               int neighbors = 12,
+                                               bool useAdvancingFront = true);
+    [[nodiscard]] static Mesh3d fromScaleSpace(const PointCloud3d& cloud,
+                                               int smoothingIterations = 4,
+                                               int neighbors = 12,
+                                               bool useAdvancingFront = true);
+    [[nodiscard]] static Mesh3d fromDelaunay2d(std::span<const Point3d> points);
+    [[nodiscard]] static Mesh3d fromDelaunay2d(const PointCloud3d& cloud);
     [[nodiscard]] static Mesh3d fromImplicit(const ScalarImplicit3DFunc& fn, Point3d boundsMin, Point3d boundsMax, int resolution = 32);
     [[nodiscard]] static Mesh3d fromImplicit(const ImplicitPlot3DFunc& fn, Point3d boundsMin, Point3d boundsMax, int resolution = 32);
     [[nodiscard]] static Mesh3d fromParametric(const ScalarParametric3DFunc& fn, double uMin, double uMax, double vMin, double vMax, int uSeg = 32, int vSeg = 32);
@@ -989,7 +1534,7 @@ public:
 
     [[nodiscard]] Mesh3d scale(this Mesh3d self, double uniform);
 
-    [[nodiscard]] Mesh3d transform(this Mesh3d self, const Mat4d& matrix);
+    [[nodiscard]] Mesh3d transform(this Mesh3d self, const Mat4d& matrixRowMajor);
 
     [[nodiscard]] Mesh3d mirror(this Mesh3d self, const Plane3d& plane);
 
@@ -1028,6 +1573,13 @@ public:
     [[nodiscard]] Mesh3d fair(this Mesh3d self);
     [[nodiscard]] Mesh3d voxelizeRemesh(this Mesh3d self, double voxelSize = 0.05);
     [[nodiscard]] Mesh3d flipNormals(this Mesh3d self);
+    [[nodiscard]] Mesh3d orientOutward(this Mesh3d self);
+    [[nodiscard]] Mesh3d thicken(this Mesh3d self, double offsetMeters);
+    [[nodiscard]] Mesh3d extrudeAlong(this Mesh3d self, Point3d delta);
+    [[nodiscard]] Mesh3d remeshPlanarPatches(this Mesh3d self, double maxAngleDeg = 5.0, double maxOffset = 0.01);
+    [[nodiscard]] Mesh3d removeSelfIntersections(this Mesh3d self);
+    [[nodiscard]] Mesh3d autorefine(this Mesh3d self);
+    [[nodiscard]] Mesh3d approximateVsa(this Mesh3d self, std::uint32_t maxProxies = 64U, double minErrorDrop = 0.05);
     [[nodiscard]] Mesh3d weldVertices(this Mesh3d self, double eps = 1e-6);
     [[nodiscard]] Mesh3d symmetrize(this Mesh3d self, const Plane3d& plane);
     [[nodiscard]] Mesh3d splitEdges(this Mesh3d self);
@@ -1048,6 +1600,18 @@ public:
     [[nodiscard]] Mesh3d flattenRegion(this Mesh3d self, MeshVertexSelector sel, Plane3d plane, double strength = 1.0);
     [[nodiscard]] Mesh3d inflate(this Mesh3d self, double distance, MeshVertexSelector sel = {});
     [[nodiscard]] Mesh3d deformRegion(this Mesh3d self, MeshVertexSelector sel, std::function<Point3d(const MeshVertexSample&)> fn);
+
+    // --- Modern Blender-Like Sculpting & Shaping FBIP API (CGAL 6 + Manifold + Lambda Selectors) ---
+    [[nodiscard]] Mesh3d sculptDab(this Mesh3d self, Point3d center, SculptBrushDesc desc, Point3d direction = {});
+    [[nodiscard]] Mesh3d sculptStroke(this Mesh3d self, std::vector<Point3d> path, SculptBrushDesc desc);
+    [[nodiscard]] Mesh3d sculptRegion(this Mesh3d self, MeshVertexSelector sel, SculptBrushDesc desc, Point3d direction = {});
+    [[nodiscard]] Mesh3d sculptArap(this Mesh3d self, SculptArapDesc desc);
+    [[nodiscard]] Mesh3d remeshRegion(this Mesh3d self, MeshFaceSelector sel, double targetEdgeLength, int iterations = 2, bool protectBoundary = true);
+    [[nodiscard]] Mesh3d fairRegion(this Mesh3d self, MeshVertexSelector sel, std::uint32_t continuity = 1U);
+    [[nodiscard]] Mesh3d relaxRegion(this Mesh3d self, MeshVertexSelector sel, int iterations = 3, bool preserveShape = true);
+    [[nodiscard]] Mesh3d manifoldSmooth(this Mesh3d self, double minSharpAngleDeg = 60.0, double minSmoothness = 0.0, double targetEdgeLength = 0.0);
+    [[nodiscard]] Mesh3d sculptTrim(this Mesh3d self, const Mesh3d& cutter, BooleanOperation op = BooleanOperation::Difference, double bevelSmoothRadius = 0.0);
+    [[nodiscard]] Mesh3d sculptShrinkwrap(this Mesh3d self, const Mesh3d& target, MeshVertexSelector sel = {}, double offset = 0.0, double blend = 1.0);
 
     [[nodiscard]] Mesh3d arrayLinear(this Mesh3d self, std::uint32_t count, Point3d step, double stepScale = 1.0);
     [[nodiscard]] Mesh3d arrayX(this Mesh3d self, std::uint32_t count, double stepMeters);
@@ -1083,6 +1647,8 @@ public:
     [[nodiscard]] Mesh3d withBoxUV(this Mesh3d self, double scale = 1.0);
     [[nodiscard]] Mesh3d withSphericalUV(this Mesh3d self);
     [[nodiscard]] Mesh3d withCylindricalUV(this Mesh3d self, double heightScale = 1.0);
+    [[nodiscard]] Mesh3d parameterizeUv(this Mesh3d self, UvParameterizationMethod method = UvParameterizationMethod::Arap, double chartAngleDeg = 66.0, double islandMargin = 0.02);
+    [[nodiscard]] Mesh3d autoUv(this Mesh3d self, double chartAngleDeg = 66.0, double islandMargin = 0.02);
     [[nodiscard]] Mesh3d flatShaded(this Mesh3d self);
     [[nodiscard]] Mesh3d withAttribute(this Mesh3d self, MeshNamedAttribute attr);
     [[nodiscard]] Mesh3d paintRegion(this Mesh3d self, MeshVertexSelector sel, std::array<float, 4> rgba, bool blend = true);
@@ -1094,7 +1660,7 @@ public:
     [[nodiscard]] std::size_t vertexCount() const noexcept { return readData().positions.size() / 3U; }
     [[nodiscard]] std::size_t triangleCount() const noexcept { return readData().indices.size() / 3U; }
     [[nodiscard]] bool empty() const noexcept { const auto& d = readData(); return d.positions.empty() || d.indices.empty(); }
-    [[nodiscard]] const Mat4d& pendingTransform() const noexcept { return pendingTransform_; }
+    [[nodiscard]] const Mat4d& pendingTransform() const noexcept { return pendingTransformRowMajor_; }
     [[nodiscard]] const ArtBinding& art() const noexcept { return art_; }
     [[nodiscard]] const std::vector<float>& vertexColors() const noexcept { return readData().vertexColors; }
     [[nodiscard]] const std::vector<float>& uvs() const noexcept { return readData().uvs; }
@@ -1110,6 +1676,12 @@ public:
     [[nodiscard]] double hausdorffDistance(const Mesh3d& other) const;
     [[nodiscard]] std::vector<Mesh3d> extractComponents() const;
     [[nodiscard]] std::vector<Polyline3d> extractSkeleton() const;
+    [[nodiscard]] Polyline3d geodesicPath(Point3d startPt, Point3d endPt) const;
+    [[nodiscard]] std::vector<double> meanCurvature(double ballRadius = -1.0) const;
+    [[nodiscard]] std::vector<double> gaussianCurvature(double ballRadius = -1.0) const;
+    [[nodiscard]] std::vector<PrincipalCurvature3d> principalCurvatures(double ballRadius = -1.0) const;
+    [[nodiscard]] std::vector<Polyline3d> slicePlane(const Plane3d& plane) const;
+    [[nodiscard]] std::vector<Polyline3d> sliceContours(std::span<const double> zValues) const;
 
     [[nodiscard]] Brep3d toBrep(double tolerance = 1e-4) const;
     [[nodiscard]] Volume3d toVolume(double voxelSize = 0.05, VolumeFieldKind kind = VolumeFieldKind::LevelSet, double exteriorBand = 3.0, double interiorBand = 3.0) const;
@@ -1158,6 +1730,14 @@ private:
     void applyFairImpl();
     void applyVoxelizeRemeshImpl(double voxelSize);
     void applyFlipNormalsImpl();
+    void applyOrientOutwardImpl();
+    void applyParameterizeUvImpl(UvParameterizationMethod method, double chartAngleDeg, double islandMargin);
+    void applyThickenImpl(double offsetMeters);
+    void applyExtrudeAlongImpl(Point3d delta);
+    void applyRemeshPlanarPatchesImpl(double maxAngleDeg, double maxOffset);
+    void applyRemoveSelfIntersectionsImpl();
+    void applyAutorefineImpl();
+    void applyApproximateVsaImpl(std::uint32_t maxProxies, double minErrorDrop);
     void applyWeldVerticesImpl(double eps);
     void applySymmetrizeImpl(const Plane3d& plane);
     void applySplitEdgesImpl();
@@ -1177,6 +1757,16 @@ private:
     void applyFlattenRegionImpl(MeshVertexSelector sel, Plane3d plane, double strength);
     void applyInflateImpl(double distance, MeshVertexSelector sel);
     void applyDeformRegionImpl(MeshVertexSelector sel, std::function<Point3d(const MeshVertexSample&)> fn);
+    void applySculptDabImpl(Point3d center, const SculptBrushDesc& desc, Point3d direction);
+    void applySculptStrokeImpl(const std::vector<Point3d>& path, const SculptBrushDesc& desc);
+    void applySculptRegionImpl(MeshVertexSelector sel, const SculptBrushDesc& desc, Point3d direction);
+    void applySculptArapImpl(const SculptArapDesc& desc);
+    void applyRemeshRegionImpl(MeshFaceSelector sel, double targetEdgeLength, int iterations, bool protectBoundary);
+    void applyFairRegionImpl(MeshVertexSelector sel, std::uint32_t continuity);
+    void applyRelaxRegionImpl(MeshVertexSelector sel, int iterations, bool preserveShape);
+    void applyManifoldSmoothImpl(double minSharpAngleDeg, double minSmoothness, double targetEdgeLength);
+    void applySculptTrimImpl(const Mesh3d& cutter, BooleanOperation op, double bevelSmoothRadius);
+    void applySculptShrinkwrapImpl(const Mesh3d& target, MeshVertexSelector sel, double offset, double blend);
     void applyArrayLinearImpl(std::uint32_t count, Point3d step, double stepScale);
     void applyArrayRadialImpl(std::uint32_t count, const Line3d& axis, double totalAngleDeg);
     void applyArrayCurveSpiralImpl(std::uint32_t count, const Line3d& axis, double radius, double pitch, double turns);
@@ -1209,7 +1799,7 @@ private:
     }
 
     std::shared_ptr<MeshPayload> data_{};
-    Mat4d pendingTransform_{Mat4d::identity()};
+    Mat4d pendingTransformRowMajor_{Mat4d::identity()};
     ArtBinding art_{};
 };
 
@@ -1254,6 +1844,7 @@ public:
     [[nodiscard]] static Brep3d helicalSweep(const Line3d& axis, std::span<const Point2d> profileRz, double pitch, double length);
     [[nodiscard]] static Brep3d compound(std::span<const Brep3d> parts);
     [[nodiscard]] static Brep3d hull(std::span<const Point3d> points);
+    [[nodiscard]] static Brep3d fromRaw(const RawBrep3dDesc& desc);
     [[nodiscard]] static Brep3d fromMesh(const Mesh3d& mesh, double tolerance = 1e-4);
     [[nodiscard]] static Brep3d fromStep(std::string_view filePath);
     [[nodiscard]] static Brep3d fromBrep(std::string_view filePath);
@@ -1330,21 +1921,62 @@ private:
 // Volume3d: C++23 deducing-this FBIP Value-Semantic OpenVDB Volume
 // ============================================================================
 
+enum class VolumeFilterKind : std::uint8_t {
+    Mean = 0,
+    Gaussian = 1,
+    Median = 2,
+    MeanCurvature = 3,
+    Laplacian = 4,
+    Fillet = 5
+};
+
+enum class VolumeCompositeOp : std::uint8_t {
+    Sum = 0,
+    Max = 1,
+    Min = 2,
+    Multiply = 3,
+    Replace = 4
+};
+
+struct VolumeMetrics3d {
+    double volume{0.0};
+    double surfaceArea{0.0};
+    double averageMeanCurvature{0.0};
+    int eulerCharacteristic{0};
+    int genus{0};
+};
+
 class Volume3d {
 public:
     Volume3d() = default;
 
-    // --- Factories ---
+    // --- Factories (OpenVDB 13 Native) ---
     [[nodiscard]] static Volume3d sphere(Point3d center = {}, double radius = 0.5, double voxelSize = 0.05, double halfWidth = 3.0);
     [[nodiscard]] static Volume3d box(Point3d minPt = {-0.5, -0.5, -0.5}, Point3d maxPt = {0.5, 0.5, 0.5}, double voxelSize = 0.05, double halfWidth = 3.0);
+    [[nodiscard]] static Volume3d platonic(PlatonicKind kind, double radius = 0.5, Point3d center = {}, double voxelSize = 0.05, double halfWidth = 3.0);
+    [[nodiscard]] static Volume3d capsule(Point3d p0, Point3d p1, double radius = 0.25, double voxelSize = 0.05, double halfWidth = 3.0);
+    [[nodiscard]] static Volume3d taperedCapsule(Point3d p0, Point3d p1, double r0, double r1, double voxelSize = 0.05, double halfWidth = 3.0);
     [[nodiscard]] static Volume3d grid(std::uint32_t w, std::uint32_t h, std::uint32_t d, Point3d minPt, Point3d maxPt, VolumeFieldKind kind, std::vector<float> density, std::vector<float> temperature = {}, std::vector<float> flame = {});
+    [[nodiscard]] static Volume3d fromRaw(RawVolume3dDesc desc);
     [[nodiscard]] static Volume3d fromField(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, Point3d minMeters, Point3d maxMeters, std::function<float(Point3d)> densityFn, VolumeFieldKind kind = VolumeFieldKind::Fog);
+    [[nodiscard]] static Volume3d fromPoints(const PointCloud3d& cloud, double particleRadius = 0.1, double voxelSize = 0.05, double halfWidth = 3.0);
     [[nodiscard]] static Volume3d fromMesh(const Mesh3d& mesh, double voxelSize = 0.05, VolumeFieldKind kind = VolumeFieldKind::LevelSet, double exteriorBand = 3.0, double interiorBand = 3.0);
     [[nodiscard]] static Volume3d fromBrep(const Brep3d& brep, double voxelSize = 0.05, VolumeFieldKind kind = VolumeFieldKind::LevelSet, double exteriorBand = 3.0, double interiorBand = 3.0);
+    [[nodiscard]] static Volume3d fromVdb(std::string_view filePath, std::string_view gridName = {});
 
-    // --- FBIP Chained Operators ---
+    // --- FBIP Chained Operators (100% OpenVDB 13 Backed) ---
+    [[nodiscard]] Volume3d translate(this Volume3d self, Point3d delta);
+    [[nodiscard]] Volume3d rotate(this Volume3d self, Point3d eulerDeg);
+    [[nodiscard]] Volume3d scale(this Volume3d self, Point3d factors);
+    [[nodiscard]] Volume3d scale(this Volume3d self, double uniform);
     [[nodiscard]] Volume3d offset(this Volume3d self, double offsetWorld, VolumeRegionSelector sel = {});
+    [[nodiscard]] Volume3d dilate(this Volume3d self, double worldDistance, VolumeRegionSelector sel = {});
+    [[nodiscard]] Volume3d erode(this Volume3d self, double worldDistance, VolumeRegionSelector sel = {});
+    [[nodiscard]] Volume3d fillet(this Volume3d self, int iterations = 1, VolumeRegionSelector sel = {});
+    [[nodiscard]] Volume3d filter(this Volume3d self, VolumeFilterKind kind, int iterations = 1, int width = 1, VolumeRegionSelector sel = {});
     [[nodiscard]] Volume3d smooth(this Volume3d self, int iterations = 1, int filterWidth = 1, VolumeRegionSelector sel = {});
+    [[nodiscard]] Volume3d rebuildLevelSet(this Volume3d self, double isovalue = 0.0, double halfWidth = 3.0);
+    [[nodiscard]] Volume3d morphTo(this Volume3d self, const Volume3d& target, double t);
     [[nodiscard]] Volume3d sculptField(this Volume3d self, VolumeRegionSelector sel, std::function<float(const VolumeVoxelSample&)> fn);
     [[nodiscard]] Volume3d resample(this Volume3d self, double newVoxelSize);
     [[nodiscard]] Volume3d sdfToFog(this Volume3d self, double cutoffDistance = 0.0);
@@ -1352,6 +1984,12 @@ public:
     [[nodiscard]] Volume3d unite(this Volume3d self, const Volume3d& other);
     [[nodiscard]] Volume3d subtract(this Volume3d self, const Volume3d& other);
     [[nodiscard]] Volume3d intersect(this Volume3d self, const Volume3d& other);
+    [[nodiscard]] Volume3d composite(this Volume3d self, const Volume3d& other, VolumeCompositeOp op = VolumeCompositeOp::Sum);
+    [[nodiscard]] Volume3d clipBox(this Volume3d self, Point3d minPt, Point3d maxPt);
+    [[nodiscard]] Volume3d clipBy(this Volume3d self, const Volume3d& maskVolume, bool invert = false);
+    [[nodiscard]] Volume3d gradientMagnitude(this Volume3d self);
+    [[nodiscard]] Volume3d laplacianField(this Volume3d self);
+    [[nodiscard]] Volume3d meanCurvatureField(this Volume3d self);
 
     [[nodiscard]] Volume3d withGeometryId(this Volume3d self, std::uint32_t id);
     [[nodiscard]] Volume3d bindMaterial(this Volume3d self, stucanvas::art::ArtStore& store, std::uint32_t materialId);
@@ -1377,18 +2015,29 @@ public:
     [[nodiscard]] const std::vector<float>& flame() const noexcept { return readData().flame; }
     [[nodiscard]] const ArtBinding& art() const noexcept { return art_; }
 
+    [[nodiscard]] VolumeMetrics3d measure() const;
+    void exportVdb(std::string_view filePath, std::string_view gridName = "density") const;
+
     [[nodiscard]] Mesh3d toMesh(double isovalue = 0.0, double adaptivity = 0.0) const;
     [[nodiscard]] Brep3d toBrep(double tolerance = 1e-4) const { return toMesh().toBrep(tolerance); }
     [[nodiscard]] Vector toVector(double isovalue = 0.0, const stucanvas::art::VectorArtNode& style = {}) const;
     [[nodiscard]] RenderObject toRenderObject() const;
 
 private:
+    void applyTransformImpl(Point3d delta, Point3d eulerDeg, Point3d scale);
     void applyOffsetImpl(double offsetWorld, VolumeRegionSelector sel);
+    void applyFilterImpl(VolumeFilterKind kind, int iterations, int width, VolumeRegionSelector sel);
     void applySmoothImpl(int iterations, int filterWidth, VolumeRegionSelector sel);
+    void applyRebuildLevelSetImpl(double isovalue, double halfWidth);
+    void applyMorphToImpl(const Volume3d& target, double t);
     void applySculptFieldImpl(VolumeRegionSelector sel, std::function<float(const VolumeVoxelSample&)> fn);
     void applyResampleImpl(double newVoxelSize);
     void applySdfToFogImpl(double cutoffDistance);
     void applyBooleanImpl(const Volume3d& other, BooleanOperation op);
+    void applyCompositeImpl(const Volume3d& other, VolumeCompositeOp op);
+    void applyClipBoxImpl(Point3d minPt, Point3d maxPt);
+    void applyClipByImpl(const Volume3d& maskVolume, bool invert);
+    void applyDifferentialFieldImpl(int diffKind);
 
     struct VolumePayload {
         std::uint32_t width{0};
@@ -1455,6 +2104,22 @@ public:
     [[nodiscard]] static Vector graph3d(const VectorGraph3dDesc& desc);
     [[nodiscard]] static Vector boundingBox(const VectorBoundingBoxDesc& desc);
     [[nodiscard]] static Vector coordinateBox3d(const VectorCoordinateBox3dDesc& desc = {});
+    [[nodiscard]] static Vector circle(const VectorCircleDesc& desc = {});
+    [[nodiscard]] static Vector arc(const VectorArcDesc& desc = {});
+    [[nodiscard]] static Vector rect(const VectorRectDesc& desc = {});
+    [[nodiscard]] static Vector polygon(const VectorPolygonDesc& desc = {});
+    [[nodiscard]] static Vector line(const VectorLineDesc& desc);
+    [[nodiscard]] static Vector spring(const VectorSpringDesc& desc);
+    [[nodiscard]] static Vector torsionSpring(const VectorTorsionSpringDesc& desc = {});
+    [[nodiscard]] static Vector dimension(const VectorDimensionDesc& desc);
+    [[nodiscard]] static Vector planeGrid(const VectorPlaneGridDesc& desc = {});
+    [[nodiscard]] static Vector vectorArrows(const VectorArrowBatchDesc& desc);
+    [[nodiscard]] static Vector heatmap2d(const VectorHeatmap2dDesc& desc);
+    [[nodiscard]] static Vector contourPlot2d(const VectorContourPlot2dDesc& desc);
+    [[nodiscard]] static Vector histogram(const VectorHistogramDesc& desc);
+    [[nodiscard]] static Vector boxPlot(const VectorBoxPlotDesc& desc);
+    [[nodiscard]] static Vector polarPlot(const VectorPolarPlotDesc& desc);
+    [[nodiscard]] static Vector radarChart(const VectorRadarChartDesc& desc);
     [[nodiscard]] static Vector merge(std::span<const Vector> items);
 
     // --- FBIP Spatial Transforms & Composition ---
@@ -1463,7 +2128,7 @@ public:
     [[nodiscard]] Vector scale(this Vector self, Point3d factors);
     [[nodiscard]] Vector rotate(this Vector self, Point3d eulerDeg);
     [[nodiscard]] Vector rotateAround(this Vector self, Point3d pivot, Point3d axis, double angleDeg);
-    [[nodiscard]] Vector transform(this Vector self, const Mat4d& m);
+    [[nodiscard]] Vector transform(this Vector self, const Mat4d& matrixRowMajor);
     [[nodiscard]] Vector placeAt(this Vector self, Point3d target = {});
     [[nodiscard]] Vector mergeWith(this Vector self, const Vector& other);
 
@@ -1513,7 +2178,7 @@ public:
     [[nodiscard]] RenderObject toRenderObject() const;
 
 private:
-    void applyTransformImpl(const Mat4d& m);
+    void applyTransformImpl(const Mat4d& matrixRowMajor);
     void applyWriteImpl(double progress, const SvgXWriteAnimationConfig& config);
     void applyMorphImpl(const Vector& target, double progress);
     void applyWarpWaveImpl(double progress, double amplitude, double frequency);
@@ -1542,6 +2207,8 @@ public:
     explicit SvgX2d(stucanvas::svgx::SvgXDocument doc)
         : doc_(std::make_shared<stucanvas::svgx::SvgXDocument>(std::move(doc))) {}
 
+    [[nodiscard]] static SvgX2d fromRaw(RawSvgX2dDesc desc);
+    [[nodiscard]] static SvgX2d fromRaw(stucanvas::svgx::SvgXDocument doc);
     [[nodiscard]] static SvgX2d fromSvg(std::string_view svgXml);
     [[nodiscard]] static SvgX2d fromContours(const SvgXFlattenedContours& contours);
     [[nodiscard]] static SvgX2d fromCircle(const Circle2d& c, stucanvas::svgx::SvgXColor stroke = {255, 255, 255, 255}, double strokeWidth = 2.0);
@@ -1659,7 +2326,7 @@ public:
     [[nodiscard]] static RenderObject from(Vector vector);
     [[nodiscard]] static RenderObject make(GeometryResource resource,
                                            stucanvas::art::ArtPayload art,
-                                           Mat4d modelMatrix = Mat4d::identity());
+                                           Mat4d modelMatrixRowMajor = Mat4d::identity());
 
     // --- FBIP Resource / Art / Binding Modifiers ---
     [[nodiscard]] RenderObject withResource(this RenderObject self, GeometryResource resource);
@@ -1673,7 +2340,7 @@ public:
     [[nodiscard]] RenderObject scale(this RenderObject self, double uniform);
     [[nodiscard]] RenderObject scale(this RenderObject self, Point3d factors);
     [[nodiscard]] RenderObject rotate(this RenderObject self, Point3d eulerDeg);
-    [[nodiscard]] RenderObject transform(this RenderObject self, const Mat4d& m);
+    [[nodiscard]] RenderObject transform(this RenderObject self, const Mat4d& matrixRowMajor);
 
     // --- FBIP Stateless Animations & Deformations (returns new Resource-Art-Binding) ---
     [[nodiscard]] RenderObject animateTransform(this RenderObject self, double progress,
@@ -1693,14 +2360,107 @@ public:
     [[nodiscard]] const GeometryResource& resource() const noexcept { return resource_; }
     [[nodiscard]] const std::optional<stucanvas::art::ArtPayload>& art() const noexcept { return art_; }
     [[nodiscard]] const ArtBinding& binding() const noexcept { return binding_; }
-    [[nodiscard]] const Mat4d& modelMatrix() const noexcept { return modelMatrix_; }
+    [[nodiscard]] const Mat4d& modelMatrix() const noexcept { return modelMatrixRowMajor_; }
     [[nodiscard]] std::uint32_t geometryId() const noexcept { return binding_.geometryId; }
 
 private:
     GeometryResource resource_{};
     std::optional<stucanvas::art::ArtPayload> art_{};
     ArtBinding binding_{};
-    Mat4d modelMatrix_{Mat4d::identity()};
+    Mat4d modelMatrixRowMajor_{Mat4d::identity()};
+};
+
+// ============================================================================
+// ModelGroup (alias Group): Pure Geometry Value-Semantic FBIP Composition
+// ============================================================================
+
+class ModelGroup;
+using Group = ModelGroup;
+
+using ModelGroupItem = std::variant<
+    Mesh3d,
+    Brep3d,
+    Volume3d,
+    PointCloud3d,
+    Polyline3d,
+    Vector,
+    SvgX2d,
+    std::shared_ptr<const ModelGroup>
+>;
+
+class ModelGroup {
+public:
+    ModelGroup() = default;
+
+    // --- Factories ---
+    [[nodiscard]] static ModelGroup empty() { return ModelGroup{}; }
+
+    template <typename... Ts>
+        requires (sizeof...(Ts) > 0)
+    [[nodiscard]] static ModelGroup of(Ts&&... items) {
+        ModelGroup g;
+        ((g = std::move(g).add(std::forward<Ts>(items))), ...);
+        return g;
+    }
+
+    // --- FBIP Pure Geometry Composition & Filtering ---
+    [[nodiscard]] ModelGroup add(this ModelGroup self, Mesh3d item);
+    [[nodiscard]] ModelGroup add(this ModelGroup self, Brep3d item);
+    [[nodiscard]] ModelGroup add(this ModelGroup self, Volume3d item);
+    [[nodiscard]] ModelGroup add(this ModelGroup self, PointCloud3d item);
+    [[nodiscard]] ModelGroup add(this ModelGroup self, Polyline3d item);
+    [[nodiscard]] ModelGroup add(this ModelGroup self, Vector item);
+    [[nodiscard]] ModelGroup add(this ModelGroup self, SvgX2d item);
+    [[nodiscard]] ModelGroup add(this ModelGroup self, ModelGroup nested);
+    [[nodiscard]] ModelGroup merge(this ModelGroup self, const ModelGroup& other);
+    [[nodiscard]] ModelGroup filter(this ModelGroup self, std::function<bool(const ModelGroupItem&)> pred);
+
+    // --- FBIP Whole-Group Spatial Transforms & Alignment ---
+    [[nodiscard]] ModelGroup translate(this ModelGroup self, Point3d delta);
+    [[nodiscard]] ModelGroup rotate(this ModelGroup self, Point3d eulerDeg);
+    [[nodiscard]] ModelGroup rotateAround(this ModelGroup self, const Line3d& axis, double angleDeg);
+    [[nodiscard]] ModelGroup scale(this ModelGroup self, double uniform);
+    [[nodiscard]] ModelGroup scale(this ModelGroup self, Point3d factors);
+    [[nodiscard]] ModelGroup mirror(this ModelGroup self, const Plane3d& plane);
+    [[nodiscard]] ModelGroup placeAt(this ModelGroup self, Point3d target = {});
+    [[nodiscard]] ModelGroup alignToGround(this ModelGroup self, double groundY = 0.0);
+    [[nodiscard]] ModelGroup centerOrigin(this ModelGroup self);
+
+    // --- FBIP Whole-Group Arrays & Surface Scatter ---
+    [[nodiscard]] ModelGroup arrayLinear(this ModelGroup self, std::uint32_t count, Point3d step, double stepScale = 1.0);
+    [[nodiscard]] ModelGroup arrayX(this ModelGroup self, std::uint32_t count, double stepMeters);
+    [[nodiscard]] ModelGroup arrayY(this ModelGroup self, std::uint32_t count, double stepMeters);
+    [[nodiscard]] ModelGroup arrayZ(this ModelGroup self, std::uint32_t count, double stepMeters);
+    [[nodiscard]] ModelGroup arrayGrid(this ModelGroup self, std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, Point3d stepMeters);
+    [[nodiscard]] ModelGroup arrayRadial(this ModelGroup self, std::uint32_t count, const Line3d& axis, double totalAngleDeg = 360.0);
+    [[nodiscard]] ModelGroup arrayAlongCurve(this ModelGroup self, std::span<const Point3d> curvePoints, std::uint32_t count, bool alignTangent = true);
+    [[nodiscard]] ModelGroup scatterOn(this ModelGroup self, const Mesh3d& target, std::uint32_t count, std::uint32_t seed = 0, double scaleMin = 1.0, double scaleMax = 1.0);
+
+    // --- FBIP Pure Geometry Typed Mapping ---
+    [[nodiscard]] ModelGroup mapMeshes(this ModelGroup self, std::function<Mesh3d(Mesh3d)> fn);
+    [[nodiscard]] ModelGroup mapBreps(this ModelGroup self, std::function<Brep3d(Brep3d)> fn);
+    [[nodiscard]] ModelGroup mapVolumes(this ModelGroup self, std::function<Volume3d(Volume3d)> fn);
+
+    // --- Queries, Flattening & Pure Geometry Baking ---
+    [[nodiscard]] bool isEmpty() const noexcept;
+    [[nodiscard]] std::size_t count() const noexcept;
+    [[nodiscard]] const std::vector<ModelGroupItem>& items() const noexcept;
+    [[nodiscard]] const ModelGroupItem& at(std::size_t index) const;
+    [[nodiscard]] Bounds3d bounds() const;
+    [[nodiscard]] Point3d center() const { return bounds().center(); }
+    [[nodiscard]] Point3d size() const { return bounds().size(); }
+
+    [[nodiscard]] std::vector<ModelGroupItem> flatten() const;
+    [[nodiscard]] Mesh3d toMergedMesh(bool manifoldUnion = false, double brepLinearTol = 0.01) const;
+    [[nodiscard]] Brep3d toBrepCompound() const;
+    [[nodiscard]] Volume3d toUnitedVolume(double voxelSize = 0.05) const;
+
+private:
+    struct Payload;
+    [[nodiscard]] const Payload& readData() const noexcept;
+    [[nodiscard]] Payload& mutableData();
+
+    std::shared_ptr<const Payload> data_{};
 };
 
 // ============================================================================

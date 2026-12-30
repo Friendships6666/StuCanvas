@@ -105,14 +105,14 @@ int sc_cgal_tetmesh_from_surface(const double* positions_xyz,
             CGAL::parameters::edge_size = effFacet,
             CGAL::parameters::facet_angle = 25.0,
             CGAL::parameters::facet_size = effFacet,
-            CGAL::parameters::facet_distance = effFacet * 0.1,
-            CGAL::parameters::cell_radius_edge_ratio = 3.0,
+            CGAL::parameters::facet_distance = effFacet * 0.02,
+            CGAL::parameters::cell_radius_edge_ratio = 2.0,
             CGAL::parameters::cell_size = effCell);
 
         C3t3 c3t3 = CGAL::make_mesh_3<C3t3>(
             domain, criteria,
-            CGAL::parameters::no_perturb(),
-            CGAL::parameters::no_exude());
+            CGAL::parameters::perturb(CGAL::parameters::time_limit = 3.0),
+            CGAL::parameters::exude(CGAL::parameters::time_limit = 3.0));
 
         const Tr& tr = c3t3.triangulation();
         std::unordered_map<Tr::Vertex_handle, std::uint32_t> vhToIdx;

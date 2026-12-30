@@ -2,6 +2,7 @@
 
 #include "modeling_kernels.h"
 
+#include <cstddef>
 #include <cstdint>
 
 extern "C" {
@@ -121,6 +122,22 @@ int sc_occt_slice_plane(std::uint32_t shape, double px, double py, double pz,
 int sc_occt_from_mesh(const double* positions_xyz, std::uint64_t vertex_count,
                       const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
                       double tolerance, std::uint32_t* out_shape);
+int sc_occt_make_planar_face(const double* outer_xyz, std::uint64_t outer_count,
+                             const double* holes_xyz, const std::uint32_t* hole_counts,
+                             std::uint64_t hole_num, std::uint32_t* out_shape);
+int sc_occt_make_nurbs_face(std::uint32_t u_count, std::uint32_t v_count,
+                            std::uint32_t u_degree, std::uint32_t v_degree,
+                            const double* control_pts_xyz, const double* weights,
+                            std::uint32_t* out_shape);
+int sc_occt_sew_shapes(const std::uint32_t* shapes, std::uint64_t count,
+                       double tolerance, std::uint8_t make_solid,
+                       std::uint32_t* out_shape);
+int sc_occt_from_brep_string(const char* brep_ascii, std::uint64_t byte_len,
+                             std::uint32_t* out_shape);
+
+int sc_occt_bevel_mesh_edges(std::uint32_t shape_id, const double* positions,
+                             const std::uint32_t* edge_pairs, std::size_t edge_count,
+                             double width, int segments, std::uint32_t* out_shape);
 
 int sc_occt_tessellate(std::uint32_t shape, double linear_tolerance,
                        double angular_tolerance, ScOcctMeshBuffer* out_mesh);

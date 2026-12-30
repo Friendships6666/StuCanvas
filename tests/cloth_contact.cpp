@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 import stucanvas;
 using namespace stucanvas::storm;
@@ -79,6 +80,21 @@ void fastFold() {
         .workerThreads = 1,
         .enableCache = false,
         .softBodyContact = {.backend = SoftBodyContact::JoltIPC, .minimumGapMeters = .001}};
+    auto limited = cfg;
+    limited.softBodyContact.maxIterations = 1;
+    PhysicsWorld3D underSolved(limited);
+    underSolved.addSoftBody(sheet);
+    const auto initial = underSolved.softBodyStates()[0].vertexPositions;
+    bool exhausted = false;
+    try { (void)underSolved.step(); }
+    catch (const std::runtime_error& error) {
+        exhausted = std::string_view(error.what()).find("Newton limit") != std::string_view::npos;
+    }
+    assert(exhausted && underSolved.stepCount() == 0);
+    assert(underSolved.softBodyStates()[0].vertexPositions == initial);
+    bool blocked = false;
+    try { (void)underSolved.step(); } catch (const std::runtime_error&) { blocked=true; }
+    assert(blocked);
     PhysicsWorld3D w(cfg);
     w.addSoftBody(sheet);
     w.step();
@@ -109,6 +125,46 @@ double flatSheet(int n) {
 }
 } // namespace
 int main() {
+    {
+        PhysicsWorld3D w({.gravityMps2={0,0,0},.workerThreads=1,.enableCache=false});
+        auto d = triangle(0,false);
+        d.linearDamping=0;
+        d.aerodynamics={.surfaceDensityKgPerM2=0.1,.airDensityKgPerM3=1,.normalDrag=2,.tangentialDrag=0.5};
+        auto broken=d;
+        broken.meshIndices={0,1,1};
+        bool rejected=false;
+        try { w.addSoftBody(broken); } catch (const std::invalid_argument&) { rejected=true; }
+        assert(rejected);
+        w.addSoftBody(d);
+        w.addForceField({.kind=ForceField3DKind::Airflow,.direction={3,0,4},.strength=5});
+        w.step(1,0.01);
+        const auto& p=w.softBodyStates()[0].vertexPositions;
+        // Independent normal and tangential implicit drag for a flat sheet.
+        assert(std::abs(p[0]+0.2-0.01*3*0.075/1.075)<2e-6);
+        assert(std::abs(p[2]-0.01*4*0.4/1.4)<2e-6);
+        std::cout << "Oblique airflow passed\n";
+    }
+    auto deflection=[](bool bending, double compliance) {
+        SoftBody3DDesc d;
+        d.meshPositions={0,0,0, 1,0,0, 1,1,0, 0,1,0};
+        d.meshIndices={0,1,2, 0,2,3};
+        d.vertexInvMasses=bending ? std::vector<double>{1,0,1,0} : std::vector<double>{0,1,1,0};
+        d.compliance=0;
+        d.shearCompliance=bending ? 0. : compliance;
+        d.bendCompliance=bending ? compliance : 0.;
+        PhysicsWorld3D w({.gravityMps2=bending ? std::array{0.,0.,-10.} : std::array{0.,10.,0.},
+                          .workerThreads=1,.enableCache=false});
+        w.addSoftBody(d);
+        w.step(8,0.01);
+        const auto states=w.softBodyStates();
+        const auto& v=states.front().vertexPositions;
+        return std::abs(v[bending ? 2 : 4]);
+    };
+    for (bool bend : {false,true}) {
+        const auto stiff=deflection(bend,0), soft=deflection(bend,0.01);
+        std::cout << (bend?"Bend":"Shear") << " deflection " << stiff << " / " << soft << "\n";
+        assert(soft>1e-3 && stiff<0.1*soft);
+    }
     fastFold();
     assert(std::abs(flatSheet(2) - flatSheet(10)) < 1e-6);
     const auto baseline = drop(SoftBodyContact::Jolt);

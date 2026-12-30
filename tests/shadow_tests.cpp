@@ -4,6 +4,7 @@
 #include <iostream>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 import stucanvas;
@@ -2482,6 +2483,481 @@ void testStormMechanicalMechanismsChronoAndJolt() {
     std::cout << "[PASS] Storm Mechanical Mechanisms (Chrono Crank-Slider/GearTrain/FourBar/U-Joint/LinearMotor + Jolt Pulley/RackAndPinion)\n";
 }
 
+void testVectorModelingFactoryAndShadowInlineMath() {
+    using namespace stucanvas::modeling;
+    using namespace stucanvas::art;
+    using namespace stucanvas::graphics;
+    using namespace stucanvas::shadow;
+    using namespace stucanvas::shadow::literals;
+
+    // 1. Test all 16 general-purpose Vector 2D/3D modeling & scientific visualization factories
+    const Vector grid = Vector::planeGrid({
+        .centerMeters = {0.0, 0.0, -1.0},
+        .halfWidthMeters = 7.5,
+        .halfHeightMeters = 4.0,
+        .minorStepMeters = 1.0,
+        .majorEvery = 2U,
+    });
+    const Vector ring = Vector::circle({
+        .centerMeters = {-4.8, 1.6, 0.0},
+        .radiusMeters = 0.95,
+        .innerRadiusMeters = 0.42,
+        .showOutline = true,
+        .spokeCount = 6U,
+        .spokeAngleDeg = 20.0,
+        .fillColor = {0.18F, 0.76F, 0.98F, 1.0F},
+    });
+    const Vector curvedArrow = Vector::arc({
+        .centerMeters = {-4.8, 1.6, 0.05},
+        .radiusMeters = 1.18,
+        .startAngleDeg = -25.0,
+        .endAngleDeg = 135.0,
+        .arrowEnd = true,
+        .color = {1.0F, 0.78F, 0.22F, 1.0F},
+    });
+    const Vector rrect = Vector::rect({
+        .centerMeters = {-2.2, 1.6, 0.0},
+        .widthMeters = 1.5,
+        .heightMeters = 0.9,
+        .angleDeg = 12.0,
+        .cornerRadiusMeters = 0.18,
+        .showOutline = true,
+        .fillColor = {0.95F, 0.36F, 0.58F, 1.0F},
+    });
+    const Vector hex = Vector::polygon({
+        .centerMeters = {-0.1, 1.6, 0.0},
+        .sides = 6U,
+        .radiusMeters = 0.72,
+        .fillColor = {0.25F, 0.88F, 0.56F, 1.0F},
+    });
+    const Vector dashed = Vector::line({
+        .startMeters = {-6.0, 0.15, 0.0},
+        .endMeters = {-2.5, 0.15, 0.0},
+        .dashed = true,
+        .arrowStart = true,
+        .arrowEnd = true,
+    });
+    const Vector coil = Vector::spring({
+        .startMeters = {-2.0, 0.15, 0.0},
+        .endMeters = {0.6, 0.15, 0.0},
+        .coils = 8U,
+        .radiusMeters = 0.22,
+    });
+    const Vector spiral = Vector::torsionSpring({
+        .centerMeters = {1.9, 1.6, 0.0},
+        .innerRadiusMeters = 0.12,
+        .outerRadiusMeters = 0.72,
+        .turns = 3.2,
+    });
+    const Vector dim = Vector::dimension({
+        .startMeters = {-2.0, 0.15, 0.0},
+        .endMeters = {0.6, 0.15, 0.0},
+        .offsetMeters = -0.45,
+    });
+    const Vector arrows = Vector::vectorArrows({
+        .arrows = {
+            {.startMeters = {1.2, 0.0, 0.0}, .endMeters = {2.4, 0.6, 0.0}},
+            {.startMeters = {1.2, 0.0, 0.0}, .endMeters = {2.2, -0.5, 0.0}, .color = std::array<float, 4>{1.0F, 0.5F, 0.2F, 1.0F}},
+        },
+        .flat2d = true,
+    });
+
+    // Scalar field for heatmap2d + contourPlot2d
+    constexpr std::uint32_t kRows = 12U, kCols = 16U;
+    std::vector<double> field(static_cast<std::size_t>(kRows) * kCols, 0.0);
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+        for (std::uint32_t c = 0; c < kCols; ++c) {
+            const double x = (static_cast<double>(c) / static_cast<double>(kCols - 1U)) * 2.0 - 1.0;
+            const double y = (static_cast<double>(r) / static_cast<double>(kRows - 1U)) * 2.0 - 1.0;
+            field[static_cast<std::size_t>(r) * kCols + c] = std::exp(-(x * x + y * y) * 2.2) + 0.35 * std::sin(x * 3.0) * std::cos(y * 3.0);
+        }
+    }
+    const Vector heat = Vector::heatmap2d({
+        .values = field, .rows = kRows, .cols = kCols,
+        .originMeters = {-6.2, -3.2, 0.0}, .widthMeters = 2.8, .heightMeters = 2.1,
+        .colormap = VectorColormap::Viridis, .showGridLines = true,
+    });
+    const Vector contours = Vector::contourPlot2d({
+        .values = field, .rows = kRows, .cols = kCols,
+        .originMeters = {-6.2, -3.2, 0.05}, .widthMeters = 2.8, .heightMeters = 2.1,
+        .levelCount = 6U, .colormap = VectorColormap::Turbo,
+    });
+    const Vector hist = Vector::histogram({
+        .samples = {1.1, 1.4, 1.6, 2.0, 2.1, 2.2, 2.5, 2.6, 2.7, 3.0, 3.1, 3.5, 4.0, 4.2},
+        .binCount = 6U, .originMeters = {-2.8, -3.2, 0.0}, .widthMeters = 2.5, .maxHeightMeters = 2.0,
+    });
+    const Vector boxp = Vector::boxPlot({
+        .groups = {{1.0, 1.5, 2.0, 2.4, 3.1}, {1.8, 2.2, 2.9, 3.5, 4.2}, {0.6, 1.2, 1.7, 2.1, 2.6}},
+        .originMeters = {0.2, -3.2, 0.0}, .widthMeters = 2.4, .heightMeters = 2.0,
+    });
+    std::vector<double> pAng, pRad;
+    for (int i = 0; i < 96; ++i) {
+        const double a = (static_cast<double>(i) / 96.0) * 6.283185307179586;
+        pAng.push_back(a);
+        pRad.push_back(0.55 + 0.45 * std::cos(3.0 * a));
+    }
+    const Vector polar = Vector::polarPlot({
+        .series = {{.anglesRad = pAng, .radii = pRad}},
+        .centerMeters = {4.3, 1.5, 0.0}, .maxRadiusMeters = 1.15,
+    });
+    const Vector radar = Vector::radarChart({
+        .series = {
+            {.values = {0.9, 0.75, 0.85, 0.65, 0.95}, .color = {0.20F, 0.82F, 1.0F, 1.0F}},
+            {.values = {0.6, 0.88, 0.55, 0.92, 0.70}, .color = {1.0F, 0.48F, 0.65F, 1.0F}},
+        },
+        .centerMeters = {4.5, -2.1, 0.0}, .radiusMeters = 1.15,
+    });
+
+    assert(!grid.empty() && !ring.empty() && !curvedArrow.empty() && !rrect.empty() && !hex.empty());
+    assert(!dashed.empty() && !coil.empty() && !spiral.empty() && !dim.empty() && !arrows.empty());
+    assert(!heat.empty() && !contours.empty() && !hist.empty() && !boxp.empty() && !polar.empty() && !radar.empty());
+
+    // 2. Test Shadow single-line Typst InlineMath + tight outline extraction + caching
+    const auto outlineDoc = compileTypstMathOutlines("I = sum_(i=1)^n m_i r_i^2", 30.0, Color(56, 189, 248, 255), true);
+    assert(outlineDoc.width > 10.0 && outlineDoc.height > 10.0);
+    const auto* outlineGrp = std::get_if<stucanvas::svgx::SvgXGroup>(&outlineDoc.root.payload);
+    assert(outlineGrp != nullptr && !outlineGrp->children.empty());
+    // Every extracted child MUST be a pure vector SvgXPath outline
+    for (const auto& child : outlineGrp->children) {
+        assert(std::holds_alternative<stucanvas::svgx::SvgXPath>(child.payload));
+    }
+    // Cached second call should return identical dimensions
+    const auto outlineCached = compileTypstMathOutlines("I = sum_(i=1)^n m_i r_i^2", 30.0, Color(56, 189, 248, 255), true);
+    assert(outlineCached.width == outlineDoc.width && outlineCached.height == outlineDoc.height);
+
+    // InlineMath inside a Shadow Row alongside native SkParagraph Text
+    const auto hudRow = Row(
+        Text("转动惯量 ").fontSize(26_px).fontWeight(FontWeight::Bold).color("#F8FAFC"),
+        InlineMath("I = sum_(i=1)^n m_i r_i^2").fontSize(28_px).color("#38BDF8"),
+        Text("   |   动能 ").fontSize(26_px).fontWeight(FontWeight::Bold).color("#F8FAFC"),
+        InlineMath("E_k = 1/2 I omega^2").fontSize(28_px).color("#FBBF24")
+    )
+    .align(Align::Center)
+    .gap(10_px)
+    .padding(16_px, 28_px)
+    .background("#0A1324E6")
+    .border(1_px, "#2A3E5E")
+    .radius(12_px)
+    .fontFamily("Noto Sans CJK SC");
+
+    const auto hudDoc = hudRow.toSvgXDocument({.widthPx = 1280.0, .heightPx = 120.0});
+    assert(hudDoc.width > 0.0 && hudDoc.height > 0.0);
+
+    // 3. Render combined Vector factory + Shadow InlineMath HUD showcase via GraphicsHub
+    GraphicsHub hub({.enableValidation = false});
+    const auto vecImg = hub.cmdDraw(DrawRequest{
+        .width = 1280U,
+        .height = 720U,
+        .items = {
+            {.geometry = grid}, {.geometry = ring}, {.geometry = curvedArrow},
+            {.geometry = rrect}, {.geometry = hex}, {.geometry = dashed},
+            {.geometry = coil}, {.geometry = spiral}, {.geometry = dim},
+            {.geometry = arrows}, {.geometry = heat}, {.geometry = contours},
+            {.geometry = hist}, {.geometry = boxp}, {.geometry = polar}, {.geometry = radar},
+        },
+        .camera = {
+            .projection = CameraProjection::Orthographic,
+            .eyePositionMeters = {0.0, 0.0, 10.0},
+            .targetPositionMeters = {0.0, 0.0, 0.0},
+            .upDirection = {0.0, 1.0, 0.0},
+            .orthoLeftMeters = -7.2,
+            .orthoRightMeters = 7.2,
+            .orthoBottomMeters = -4.05,
+            .orthoTopMeters = 4.05,
+            .orthographicViewHeightMeters = 8.1,
+        },
+        .clearColor = {0.032F, 0.048F, 0.082F, 1.0F},
+    });
+    auto fullHudDoc = Column(hudRow, Spacer()).width(1280_px).height(720_px).padding(16_px).toSvgXDocument({.widthPx = 1280.0, .heightPx = 720.0});
+    fullHudDoc.width = 1280.0;
+    fullHudDoc.height = 720.0;
+    const auto hudImg = hub.cmdDraw(DrawRequest{
+        .width = 1280U,
+        .height = 720U,
+        .items = {{.geometry = SvgX2d(std::move(fullHudDoc))}},
+        .clearColor = {0.0F, 0.0F, 0.0F, 0.0F},
+    });
+    const auto composite = hub.cmdBlendImages(vecImg, {{.image = hudImg, .opacity = 1.0F}}, 1280U, 720U);
+    hub.exportPng(composite, "output/vector_factory_and_inline_math.png");
+
+    std::cout << "[PASS] Vector 2D/3D Modeling & Viz Factory (16 builders) + Shadow InlineMath Typst Outlines ("
+              << outlineGrp->children.size() << " paths, "
+              << outlineDoc.width << "x" << outlineDoc.height << "px) -> output/vector_factory_and_inline_math.png\n";
+}
+
+void testStormCalculixAll8IndustrialCapabilities() {
+    using namespace stucanvas::storm;
+    if (!calculixBackendAvailable()) {
+        std::cout << "[SKIP] CalculiX 2.23 not installed\n";
+        return;
+    }
+
+    const std::string testCacheDir = (std::filesystem::temp_directory_path() / "stucanvas_fea8_cache").string();
+    clearPhysicsCache(testCacheDir);
+    const PhysicsCachePolicy policy{.enabled = true, .cacheDirectory = testCacheDir};
+
+    // 1. Buckling (*BUCKLE) on slender steel column
+    const auto buckle = FeaScene3D{}
+        .withHexBoxMesh(8U, 1U, 1U, {0.0, -0.02, -0.02}, {1.0, 0.02, 0.02}, true)
+        .withMaterialPreset(FeaMaterialPreset::SteelA36)
+        .withAnalysis(FeaAnalysisKind::Buckling)
+        .withModalCount(2U)
+        .withFixedBox({-0.01, -0.05, -0.05}, {0.01, 0.05, 0.05})
+        .withForceBox({0.99, -0.05, -0.05}, {1.01, 0.05, 0.05}, {-1000.0, 0.0, 0.0})
+        .withCache(policy)
+        .solve();
+    // Euler cantilever, effective length 2 m, square section with equal bending inertias.
+    const double eulerFactor = std::pow(std::acos(-1.0),2)*200e9*std::pow(0.04,4)/(12*4*1000);
+    assert(buckle.solvedElementKind==FeaElementKind::HexC3D20);
+    assert(buckle.bucklingLoadFactors.size()==2);
+    for (double factor : buckle.bucklingLoadFactors)
+        assert(std::abs(factor/eulerFactor-1)<0.03);
+    assert(std::abs(buckle.bucklingLoadFactors[1]/buckle.bucklingLoadFactors[0]-1)<1e-4);
+
+    // 2. Dynamic Transient (*DYNAMIC) + Steady-State Harmonic Sweep (*STEADY STATE DYNAMICS)
+    const auto dyn = FeaScene3D{}
+        .withHexBoxMesh(4U, 1U, 1U, {0.0, -0.03, -0.03}, {0.5, 0.03, 0.03}, false)
+        .withMaterialPreset(FeaMaterialPreset::Aluminum6061)
+        .withAnalysis(FeaAnalysisKind::DynamicTransient)
+        .withDynamicTime(0.004, 0.016)
+        .withRayleighDamping(2.0, 1e-5)
+        .withFixedBox({-0.01, -0.05, -0.05}, {0.01, 0.05, 0.05})
+        .withForceBox({0.49, -0.05, -0.05}, {0.51, 0.05, 0.05}, {0.0, -500.0, 0.0})
+        .withCache(policy)
+        .solve();
+    assert(dyn.dynamicFrames.size() >= 3U && dyn.maxDisplacementMeters > 1e-6);
+
+    const auto harm = FeaScene3D{}
+        .withHexBoxMesh(4U, 1U, 1U, {0.0, -0.03, -0.03}, {0.5, 0.03, 0.03}, false)
+        .withMaterialPreset(FeaMaterialPreset::Aluminum6061)
+        .withAnalysis(FeaAnalysisKind::SteadyStateDynamics)
+        .withModalCount(4U)
+        .withHarmonicSweep(20.0, 200.0, 5U)
+        .withFixedBox({-0.01, -0.05, -0.05}, {0.01, 0.05, 0.05})
+        .withForceBox({0.49, -0.05, -0.05}, {0.51, 0.05, 0.05}, {0.0, -100.0, 0.0})
+        .withCache(policy)
+        .solve();
+    assert(!harm.eigenFrequenciesHz.empty() && harm.maxDisplacementMeters > 0.0);
+
+    // 3. Heat Transfer (*HEAT TRANSFER + *FILM + *RADIATE) & Coupled Thermo-Mechanical (*COUPLED TEMPERATURE-DISPLACEMENT)
+    const auto heat = FeaScene3D{}
+        .withHexBoxMesh(4U, 2U, 2U, {0.0, 0.0, 0.0}, {0.2, 0.05, 0.05}, false)
+        .withMaterialPreset(FeaMaterialPreset::Aluminum6061)
+        .withAnalysis(FeaAnalysisKind::HeatTransfer)
+        .withTemperatureBox({-0.01, -0.01, -0.01}, {0.01, 0.06, 0.06}, 450.0)
+        .withConvectionFilmBox({0.19, -0.01, -0.01}, {0.21, 0.06, 0.06}, 80.0, 300.0)
+        .withRadiationBox({0.19, -0.01, -0.01}, {0.21, 0.06, 0.06}, 0.85, 300.0)
+        .withCache(policy)
+        .solve();
+    assert(!heat.temperaturesK.empty() && heat.maxTemperatureK > 445.0 && heat.minTemperatureK < 445.0);
+
+    const auto coupled = FeaScene3D{}
+        .withHexBoxMesh(4U, 2U, 2U, {0.0, 0.0, 0.0}, {0.2, 0.05, 0.05}, false)
+        .withMaterialPreset(FeaMaterialPreset::Aluminum6061)
+        .withAnalysis(FeaAnalysisKind::ThermalMechanical)
+        .withInitialTemperature(300.0)
+        .withFixedBox({-0.01, -0.01, -0.01}, {0.01, 0.06, 0.06})
+        .withTemperatureBox({-0.01, -0.01, -0.01}, {0.01, 0.06, 0.06}, 300.0)
+        .withTemperatureBox({0.19, -0.01, -0.01}, {0.21, 0.06, 0.06}, 420.0)
+        .withCache(policy)
+        .solve();
+    assert(coupled.maxTemperatureK > 415.0 && coupled.maxDisplacementMeters > 1e-5);
+
+    // 4. Multi-Part Assembly + *TIE + *CONTACT PAIR + Pre-Tension
+    const auto partA = TetMesh3D::boxGrid(2U, 2U, 2U, {0.0, 0.0, 0.0}, {0.1, 0.1, 0.1});
+    const auto partB = TetMesh3D::boxGrid(2U, 2U, 2U, {0.1, 0.0, 0.0}, {0.2, 0.1, 0.1});
+    const auto tieRes = FeaScene3D{}
+        .withQuadraticElements(false)
+        .addPart("base", partA, makeFeaMaterial(FeaMaterialPreset::SteelA36))
+        .addPart("cap", partB, makeFeaMaterial(FeaMaterialPreset::Aluminum6061))
+        .withTieContact("cap", "base", 0.02)
+        .withFixedBox({-0.01, -0.01, -0.01}, {0.01, 0.11, 0.11})
+        .withPretensionBox({0.08, -0.01, -0.01}, {0.12, 0.11, 0.11}, {1.0, 0.0, 0.0}, 2000.0)
+        .withForceBox({0.19, -0.01, -0.01}, {0.21, 0.11, 0.11}, {0.0, -3000.0, 0.0})
+        .withCache(policy)
+        .solve();
+    assert(tieRes.maxDisplacementMeters > 1e-7 && tieRes.maxVonMisesPa > 1e5);
+
+    const auto contactRes = FeaScene3D{}
+        .withQuadraticElements(false)
+        .addPart("lower", TetMesh3D::boxGrid(2U, 2U, 2U, {0.0, 0.0, 0.0}, {0.1, 0.05, 0.1}), makeFeaMaterial(FeaMaterialPreset::SteelA36))
+        .addPart("upper", TetMesh3D::boxGrid(2U, 2U, 2U, {0.0, 0.05, 0.0}, {0.1, 0.10, 0.1}), makeFeaMaterial(FeaMaterialPreset::Aluminum6061))
+        .withSurfaceContact("upper", "lower", 0.25, 1.0e10)
+        .withFixedBox({-0.01, -0.01, -0.01}, {0.11, 0.005, 0.11})
+        .withForceBox({-0.01, 0.095, -0.01}, {0.11, 0.11, 0.11}, {0.0, -5000.0, 0.0})
+        .withCache(policy)
+        .solve();
+    assert(contactRes.maxDisplacementMeters > 1e-8 && contactRes.maxVonMisesPa > 1e4);
+
+    // 5. Advanced Materials: Orthotropic Carbon Fiber Composite + Arruda-Boyce Hyperelastic + Norton Creep
+    const auto cfrp = FeaScene3D{}
+        .withHexBoxMesh(4U, 1U, 1U, {0.0, -0.02, -0.02}, {0.4, 0.02, 0.02}, true)
+        .withMaterialPreset(FeaMaterialPreset::CarbonFiberComposite)
+        .withFixedBox({-0.01, -0.05, -0.05}, {0.01, 0.05, 0.05})
+        .withForceBox({0.39, -0.05, -0.05}, {0.41, 0.05, 0.05}, {0.0, -1000.0, 0.0})
+        .withCache(policy)
+        .solve();
+    assert(cfrp.maxDisplacementMeters > 1e-6 && cfrp.maxVonMisesPa > 1e5);
+
+    auto arrudaMat = makeFeaMaterial(FeaMaterialPreset::SiliconeRubber);
+    arrudaMat.kind = FeaMaterialKind::HyperelasticArrudaBoyce;
+    arrudaMat.mooneyC10Pa = 0.6e6;
+    arrudaMat.arrudaLambdaM = 5.0;
+    const auto arrudaRes = FeaScene3D{}
+        .withHexBoxMesh(3U, 1U, 1U, {0.0, -0.03, -0.03}, {0.2, 0.03, 0.03}, false)
+        .withMaterial(arrudaMat)
+        .withFixedBox({-0.01, -0.05, -0.05}, {0.01, 0.05, 0.05})
+        .withForceBox({0.19, -0.05, -0.05}, {0.21, 0.05, 0.05}, {0.0, -40.0, 0.0})
+        .withCache(policy)
+        .solve();
+    assert(arrudaRes.maxDisplacementMeters > 1e-4);
+
+    auto creepMat = makeFeaMaterial(FeaMaterialPreset::SteelA36);
+    creepMat.kind = FeaMaterialKind::ViscoplasticCreep;
+    creepMat.creepA = 1.0e-26;
+    creepMat.creepN = 3.0;
+    const auto creepRes = FeaScene3D{}
+        .withHexBoxMesh(3U, 1U, 1U, {0.0, -0.02, -0.02}, {0.2, 0.02, 0.02}, false)
+        .withMaterial(creepMat)
+        .withFixedBox({-0.01, -0.05, -0.05}, {0.01, 0.05, 0.05})
+        .withForceBox({0.19, -0.05, -0.05}, {0.21, 0.05, 0.05}, {20000.0, 0.0, 0.0})
+        .withCache(policy)
+        .solve();
+    assert(creepRes.maxDisplacementMeters > 1e-7);
+
+    // 6. Industrial Element Types: S8R Thin Shell + B32 Timoshenko Beam + *RIGID BODY
+    const auto shellRes = FeaScene3D{}
+        .withShellGridMesh(4U, 4U, {0.0, 0.0}, {0.4, 0.4}, 0.0, 0.008)
+        .withMaterialPreset(FeaMaterialPreset::Aluminum6061)
+        .withFixedBox({-0.01, -0.01, -0.05}, {0.01, 0.41, 0.05})
+        .withPressureBox({0.0, 0.0, -0.05}, {0.4, 0.4, 0.05}, {0.0, 0.0, 1.0}, 15000.0)
+        .withCache(policy)
+        .solve();
+    assert(shellRes.maxDisplacementMeters > 1e-5);
+
+    const auto beamRes = FeaScene3D{}
+        .withBeamChain({{0.0, 0.0, 0.0}, {0.25, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.75, 0.0, 0.0}, {1.0, 0.0, 0.0}}, 0.04, 0.06)
+        .withMaterialPreset(FeaMaterialPreset::SteelA36)
+        .withFixedBox({-0.01, -0.05, -0.05}, {0.01, 0.05, 0.05})
+        .withForceBox({0.99, -0.05, -0.05}, {1.01, 0.05, 0.05}, {0.0, -800.0, 0.0})
+        .withCache(policy)
+        .solve();
+    assert(beamRes.maxDisplacementMeters > 1e-5);
+
+    // 7. Complex Loads & Constraints: Centrifugal (*DLOAD CENTRIF) + Symmetry Plane + *RIGID BODY + *EQUATION MPC
+    const auto centrifRes = FeaScene3D{}
+        .withHexBoxMesh(4U, 1U, 1U, {0.05, -0.02, -0.02}, {0.35, 0.02, 0.02}, true)
+        .withMaterialPreset(FeaMaterialPreset::TitaniumTi6Al4V)
+        .withFixedBox({0.04, -0.05, -0.05}, {0.06, 0.05, 0.05})
+        .withSymmetryPlane(2U, 0.0, 0.002)
+        .withCentrifugalLoad({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, 600.0)
+        .withRigidBodyBox({0.34, -0.05, -0.05}, {0.36, 0.05, 0.05}, {0.35, 0.0, 0.0}, {100.0, 0.0, 0.0})
+        .withCache(policy)
+        .solve();
+    assert(centrifRes.maxDisplacementMeters > 1e-6 && centrifRes.maxVonMisesPa > 1e5);
+
+    // 8. One-Way OpenFOAM -> CalculiX FSI
+    if (openFoamBackendAvailable()) {
+        const auto foam = OpenFoamScene2D{}
+            .withGrid(12U, 12U, 0.01)
+            .withBoundaryMode(FoamBoundaryMode::LidDrivenCavity)
+            .withLidVelocity(8.0)
+            .withCache(policy)
+            .simulate(6U);
+        const auto fsiRes = FeaScene3D{}
+            .withHexBoxMesh(4U, 2U, 1U, {0.0, 0.0, -0.02}, {0.2, 0.4, 0.02}, false)
+            .withMaterialPreset(FeaMaterialPreset::AbsPlastic)
+            .withFixedBox({-0.01, -0.01, -0.05}, {0.21, 0.01, 0.05})
+            .withFluidLoadFromOpenFoam(foam, {0.0, 0.2, -0.05}, {0.2, 0.41, 0.05}, 1.225, 20.0)
+            .withCache(policy)
+            .solve();
+        assert(fsiRes.maxDisplacementMeters > 1e-8);
+    }
+
+    clearPhysicsCache(testCacheDir);
+    std::cout << "[PASS] Storm CalculiX 2.23 Full Industrial FEA (All 8 Capabilities: Buckling="
+              << buckle.bucklingLoadFactors[0] << "x, Dynamic=" << dyn.dynamicFrames.size()
+              << " frames, Heat=" << heat.minTemperatureK << "-" << heat.maxTemperatureK
+              << "K, Contact/Tie, CFRP/Arruda/Creep, C3D20R/S8R/B32, Centrifugal, OpenFOAM-FSI)\n";
+}
+
+void testGraphicsMsaaAndEpochGc() {
+    using namespace stucanvas::modeling;
+    using namespace stucanvas::art;
+    using namespace stucanvas::graphics;
+    using namespace stucanvas::shadow;
+    using namespace stucanvas::shadow::literals;
+
+    GraphicsHub hub({.enableValidation = true});
+    const std::uint8_t maxMsaa = hub.maxSupportedMsaaSamples();
+    assert(maxMsaa >= 1U);
+    assert(hub.defaultMsaaSamples() == std::min<std::uint8_t>(8U, maxMsaa));
+
+    const auto triMesh = Mesh3d::box({.x = 1.0, .y = 1.0, .z = 1.0}, true).rotate({.x = 22.0, .y = 35.0});
+    const auto triArt = VectorArtNode{}.primary({0.25F, 0.78F, 0.98F, 1.0F}).shading(VectorShadingMode::Lit);
+    const auto vecObj = Vector::fromMesh(triMesh, triArt).toRenderObject();
+    const auto shadowDoc = Box(Text("MSAA 8x").fontSize(28_px).color("#F8FAFC"))
+        .padding(16_px).radius(12_px).background("#1E293B").toSvgX2d({.widthPx = 320.0, .heightPx = 180.0});
+
+    // Test user-adjustable MSAA across 8x, 4x, 2x, 1x for both Vector 3D and Skia SVGX
+    for (std::uint8_t s : std::array<std::uint8_t, 4>{8U, 4U, 2U, 1U}) {
+        hub.setDefaultMsaaSamples(s);
+        assert(hub.defaultMsaaSamples() == std::min<std::uint8_t>(s, maxMsaa));
+        const GpuImageHandle vImg = hub.cmdDraw({
+            .width = 320U,
+            .height = 180U,
+            .objects = {vecObj},
+            .camera = {.eyePositionMeters = {0.0, 0.8, 3.0}, .targetPositionMeters = {0.0, 0.0, 0.0}},
+            .clearColor = {0.04F, 0.06F, 0.12F, 1.0F},
+        });
+        const GpuImageHandle sImg = hub.cmdDraw({
+            .width = 320U,
+            .height = 180U,
+            .items = {{.geometry = shadowDoc}},
+            .msaaSamples = s,
+        });
+        const GpuImageHandle comp = hub.cmdBlendImages(vImg, {{.image = sImg, .opacity = 1.0F}}, 320U, 180U);
+        assert(static_cast<bool>(comp));
+        hub.submitAndReclaim();
+    }
+
+    // Verify Epoch-delayed GC pool reuse across 40 consecutive 8x MSAA frames (steady-state bounded pool, zero leak)
+    hub.setDefaultMsaaSamples(8U);
+    std::uint64_t totalAfter15 = 0ULL;
+    for (int f = 0; f < 40; ++f) {
+        const GpuImageHandle vImg = hub.cmdDraw({
+            .width = 320U,
+            .height = 180U,
+            .objects = {vecObj},
+            .camera = {.eyePositionMeters = {0.0, 0.8, 3.0}, .targetPositionMeters = {0.0, 0.0, 0.0}},
+            .clearColor = {0.04F, 0.06F, 0.12F, 1.0F},
+        });
+        const GpuImageHandle sImg = hub.cmdDraw({
+            .width = 320U,
+            .height = 180U,
+            .items = {{.geometry = shadowDoc}},
+        });
+        const auto frame = hub.cmdBlendImages(vImg, {{.image = sImg, .opacity = 1.0F}}, 320U, 180U);
+        hub.submitAndReclaim();
+        // Compare completed frames. graphics_pool_stress separately exercises the async queue.
+        const auto pixels = hub.readbackRgba(frame);
+        assert(pixels.size() == 320U * 180U * 4U);
+        if (f == 14) {
+            const VramStats mid = hub.vramStats();
+            totalAfter15 = mid.activeImages + mid.pooledImages;
+        }
+    }
+
+    const VramStats stats = hub.vramStats();
+    const std::uint64_t totalAfter40 = stats.activeImages + stats.pooledImages;
+    assert(stats.validationErrors == 0ULL);
+    // Each frame uses 6 GPU images (Vector 1x+MSAA+Depth, Skia 1x+MSAA, Blend 1x); allow 1 in-flight batch jitter
+    assert(totalAfter40 <= totalAfter15 + 8ULL);
+    std::cout << "[PASS] GraphicsHub Rasterizer MSAA (default=" << static_cast<int>(hub.defaultMsaaSamples())
+              << "x, max=" << static_cast<int>(maxMsaa) << "x, Vector+Skia->1x resolve, Epoch GC steady-state="
+              << totalAfter15 << "->" << totalAfter40 << " imgs, validationErrors=0)\n";
+}
+
 } // namespace
 
 int main() {
@@ -2513,6 +2989,9 @@ int main() {
     testStormCharacterSkeletonSkinHairIpc();
     testStormVehicleAndOpenFoamIndustrialSolvers();
     testStormMechanicalMechanismsChronoAndJolt();
+    testVectorModelingFactoryAndShadowInlineMath();
+    testStormCalculixAll8IndustrialCapabilities();
+    testGraphicsMsaaAndEpochGc();
     std::cout << "All Shadow tests passed!\n";
     return 0;
 }

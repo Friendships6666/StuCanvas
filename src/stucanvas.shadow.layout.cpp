@@ -1,5 +1,6 @@
 module;
 
+#include "detail_reflect_hash.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -7,10 +8,12 @@ module;
 #include <format>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 module stucanvas.shadow;
@@ -24,23 +27,26 @@ namespace {
 constexpr double kUnconstrained = 1e9;
 
 struct MeasureCacheKey {
-    const ElementData* elem{nullptr};
-    std::int64_t widthTenths{0};
-    std::int32_t fontSizeTenths{0};
+    std::uintptr_t elemPtr{0};
+    double wrapLimit{};
+    std::array<std::uint64_t, 2> styleAndContext{};
 
     bool operator==(const MeasureCacheKey&) const = default;
 };
 
-struct MeasureCacheKeyHash {
-    std::size_t operator()(const MeasureCacheKey& k) const noexcept {
-        std::size_t h = reinterpret_cast<std::uintptr_t>(k.elem);
-        h ^= static_cast<std::size_t>(k.widthTenths) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-        h ^= static_cast<std::size_t>(k.fontSizeTenths) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-        return h;
-    }
+struct LayoutKey {
+    std::uintptr_t element;
+    double originX, originY;
+    std::optional<double> definiteW, definiteH;
+    double availW, availH;
+    std::array<std::uint64_t, 2> inherited;
+    bool operator==(const LayoutKey&) const = default;
 };
 
-using MeasureCache = std::unordered_map<MeasureCacheKey, TextMeasureResult, MeasureCacheKeyHash>;
+struct MeasureCache {
+    std::unordered_map<MeasureCacheKey, TextMeasureResult, stucanvas::reflect::ReflectStdHash<MeasureCacheKey>> text;
+    std::unordered_map<LayoutKey, SolvedNode, stucanvas::reflect::ReflectStdHash<LayoutKey>> layouts;
+};
 
 double clampDimension(double value,
                       std::optional<double> minVal,
@@ -134,29 +140,162 @@ std::string formatHexRgbaForTypst(Color c) {
     return std::format("#{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a);
 }
 
+void collectOutlinePathsRecursive(const stucanvas::svgx::SvgXNode& node,
+                                  std::vector<stucanvas::svgx::SvgXNode>& outPaths,
+                                  double& minX,
+                                  double& minY,
+                                  double& maxX,
+                                  double& maxY,
+                                  bool& hasBounds) {
+    if (const auto* grp = std::get_if<stucanvas::svgx::SvgXGroup>(&node.payload)) {
+        for (const auto& child : grp->children) {
+            collectOutlinePathsRecursive(child, outPaths, minX, minY, maxX, maxY, hasBounds);
+        }
+        return;
+    }
+    if (const auto* path = std::get_if<stucanvas::svgx::SvgXPath>(&node.payload)) {
+        if (!path->visible || path->segments.empty()) {
+            return;
+        }
+        const auto& bb = (path->absStrokeBoundingBox.maxX > path->absStrokeBoundingBox.minX ||
+                          path->absStrokeBoundingBox.maxY > path->absStrokeBoundingBox.minY)
+                             ? path->absStrokeBoundingBox
+                             : path->absBoundingBox;
+        if (bb.maxX > bb.minX || bb.maxY > bb.minY) {
+            if (!hasBounds) {
+                minX = bb.minX; minY = bb.minY; maxX = bb.maxX; maxY = bb.maxY;
+                hasBounds = true;
+            } else {
+                minX = std::min(minX, bb.minX);
+                minY = std::min(minY, bb.minY);
+                maxX = std::max(maxX, bb.maxX);
+                maxY = std::max(maxY, bb.maxY);
+            }
+        }
+        outPaths.push_back(node);
+    }
+}
+
+stucanvas::svgx::SvgXDocument extractTightOutlinesFromSvgX(const stucanvas::svgx::SvgXDocument& raw) {
+    std::vector<stucanvas::svgx::SvgXNode> paths;
+    double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
+    bool hasBounds = false;
+    collectOutlinePathsRecursive(raw.root, paths, minX, minY, maxX, maxY, hasBounds);
+    if (!hasBounds || paths.empty()) {
+        return raw;
+    }
+
+    constexpr double kPad = 1.0;
+    const double shiftX = -minX + kPad;
+    const double shiftY = -minY + kPad;
+    const double tightW = std::max(1.0, (maxX - minX) + 2.0 * kPad);
+    const double tightH = std::max(1.0, (maxY - minY) + 2.0 * kPad);
+
+    stucanvas::svgx::SvgXGroup rootGrp{};
+    rootGrp.children.reserve(paths.size());
+    for (auto& n : paths) {
+        const auto m = n.absTransform;
+        auto applyAffine = [&](double& x, double& y) {
+            const double nx = m.sx * x + m.kx * y + m.tx + shiftX;
+            const double ny = m.ky * x + m.sy * y + m.ty + shiftY;
+            x = nx;
+            y = ny;
+        };
+        if (auto* p = std::get_if<stucanvas::svgx::SvgXPath>(&n.payload)) {
+            for (auto& seg : p->segments) {
+                switch (seg.verb) {
+                    case stucanvas::svgx::SvgXPathVerb::MoveTo:
+                    case stucanvas::svgx::SvgXPathVerb::LineTo:
+                        applyAffine(seg.x0, seg.y0);
+                        break;
+                    case stucanvas::svgx::SvgXPathVerb::QuadTo:
+                    case stucanvas::svgx::SvgXPathVerb::ConicTo:
+                        applyAffine(seg.x0, seg.y0);
+                        applyAffine(seg.x1, seg.y1);
+                        break;
+                    case stucanvas::svgx::SvgXPathVerb::CubicTo:
+                        applyAffine(seg.x0, seg.y0);
+                        applyAffine(seg.x1, seg.y1);
+                        applyAffine(seg.x2, seg.y2);
+                        break;
+                    case stucanvas::svgx::SvgXPathVerb::Close:
+                        break;
+                }
+            }
+            p->absBoundingBox.minX += shiftX;
+            p->absBoundingBox.maxX += shiftX;
+            p->absBoundingBox.minY += shiftY;
+            p->absBoundingBox.maxY += shiftY;
+            p->absStrokeBoundingBox.minX += shiftX;
+            p->absStrokeBoundingBox.maxX += shiftX;
+            p->absStrokeBoundingBox.minY += shiftY;
+            p->absStrokeBoundingBox.maxY += shiftY;
+            p->boundingBox = p->absBoundingBox;
+            p->strokeBoundingBox = p->absStrokeBoundingBox;
+        }
+        n.absTransform = {};
+        rootGrp.children.push_back(std::move(n));
+    }
+
+    stucanvas::svgx::SvgXDocument out{};
+    out.width = tightW;
+    out.height = tightH;
+    out.root.id = "shadow-typst-math-outlines";
+    out.root.payload = std::move(rootGrp);
+    return out;
+}
+
+std::shared_ptr<stucanvas::svgx::SvgXDocument> resolveTypstMath(std::string_view typstMathExpr,
+                                                                      double fontSizePx,
+                                                                      Color color,
+                                                                      bool inlineMode) {
+    // Compile on a fixed 1:1 pt-to-px canvas so Typst never stretches or clips the formula,
+    // then extractTightOutlinesFromSvgX crops tightly around the actual glyph outlines.
+    constexpr double kCanvasW = 2048.0;
+    constexpr double kCanvasH = 512.0;
+    const double typstSizePt = std::max(8.0, fontSizePx);
+    const std::string source = inlineMode
+        ? std::format(
+              "#set page(width: {:.0f}pt, height: {:.0f}pt, margin: 4pt, fill: none)\n"
+              "#set text(fill: rgb(\"{}\"), size: {:.2f}pt)\n"
+              "${}$\n",
+              kCanvasW,
+              kCanvasH,
+              formatHexRgbaForTypst(color),
+              typstSizePt,
+              typstMathExpr)
+        : std::format(
+              "#set page(width: {:.0f}pt, height: {:.0f}pt, margin: 4pt, fill: none)\n"
+              "#set text(fill: rgb(\"{}\"), size: {:.2f}pt)\n"
+              "$ {} $\n",
+              kCanvasW,
+              kCanvasH,
+              formatHexRgbaForTypst(color),
+              typstSizePt,
+              typstMathExpr);
+
+    const auto rawDoc = stucanvas::svgx::createSVGXFromTypstString({
+        .typstUtf8 = source,
+        .targetCanvasRect = {.maxX = kCanvasW, .maxY = kCanvasH},
+    });
+    return std::make_shared<stucanvas::svgx::SvgXDocument>(extractTightOutlinesFromSvgX(rawDoc));
+}
+
 std::shared_ptr<stucanvas::svgx::SvgXDocument> resolveTypstElement(const ElementData& elem,
                                                                    const ResolvedTextStyle& ts,
                                                                    double availW,
                                                                    double availH) {
-    std::string source;
     if (elem.kind == ElementKind::Math) {
-        const double ptSize = std::max(6.0, ts.fontSizePx * 0.75);
-        source = std::format(
-            "#set page(width: auto, height: auto, margin: 2pt, fill: none)\n"
-            "#set text(fill: rgb(\"{}\"), size: {:.2f}pt)\n"
-            "$ {} $\n",
-            formatHexRgbaForTypst(ts.color),
-            ptSize,
-            elem.typstSource);
-    } else {
-        source = elem.typstSource;
+        return resolveTypstMath(elem.typstSource, ts.fontSizePx, ts.color, elem.mathInline);
     }
 
+    const double maxX = (availW > 0.0 && availW < kUnconstrained * 0.5) ? availW : 0.0;
+    const double maxY = (availH > 0.0 && availH < kUnconstrained * 0.5) ? availH : 0.0;
     auto doc = stucanvas::svgx::createSVGXFromTypstString({
-        .typstUtf8 = source,
+        .typstUtf8 = elem.typstSource,
         .targetCanvasRect = {
-            .maxX = (availW > 0.0 && availW < kUnconstrained * 0.5) ? availW : 0.0,
-            .maxY = (availH > 0.0 && availH < kUnconstrained * 0.5) ? availH : 0.0,
+            .maxX = maxX,
+            .maxY = maxY,
         },
     });
     return std::make_shared<stucanvas::svgx::SvgXDocument>(std::move(doc));
@@ -240,7 +379,46 @@ void layoutAbsoluteChildren(const ElementData& elem,
     }
 }
 
+SolvedNode solveNode(const std::shared_ptr<const ElementData>& elem,
+                      double originX,
+                      double originY,
+                      std::optional<double> definiteW,
+                      std::optional<double> definiteH,
+                      double availW,
+                      double availH,
+                      const ResolvedTextStyle& parentTextStyle,
+                      const CompileConfig& config,
+                      MeasureCache& measureCache);
+
 SolvedNode layoutNode(const std::shared_ptr<const ElementData>& elem,
+                      double originX,
+                      double originY,
+                      std::optional<double> definiteW,
+                      std::optional<double> definiteH,
+                      double availW,
+                      double availH,
+                      const ResolvedTextStyle& parentTextStyle,
+                      const CompileConfig& config,
+                      MeasureCache& measureCache) {
+    // A solve owns its config and immutable element tree. Reuse exact subproblems
+    // reached through different flex probe paths, without merging different constraints.
+    auto solve = [&] {
+        return solveNode(elem, originX, originY, definiteW, definiteH, availW, availH,
+                         parentTextStyle, config, measureCache);
+    };
+    if (!elem || elem->children.empty()) return solve();
+    const LayoutKey key{reinterpret_cast<std::uintptr_t>(elem.get()), originX, originY,
+                        definiteW, definiteH, availW, availH, measureStyleKey(parentTextStyle, {
+                            .parentPx=availW, .fontSizePx=parentTextStyle.fontSizePx,
+                            .rootFontSizePx=config.rootFontSizePx, .viewportWidthPx=config.widthPx,
+                            .viewportHeightPx=config.heightPx})};
+    if (auto it=measureCache.layouts.find(key); it!=measureCache.layouts.end()) return it->second;
+    auto solved = solve();
+    measureCache.layouts.emplace(key, solved);
+    return solved;
+}
+
+SolvedNode solveNode(const std::shared_ptr<const ElementData>& elem,
                       double originX,
                       double originY,
                       std::optional<double> definiteW,
@@ -337,16 +515,16 @@ SolvedNode layoutNode(const std::shared_ptr<const ElementData>& elem,
                                      ? contentAvailW
                                      : kUnconstrained;
         const MeasureCacheKey cacheKey{
-            .elem = elem.get(),
-            .widthTenths = static_cast<std::int64_t>(std::llround(std::min(wrapLimit, kUnconstrained) * 10.0)),
-            .fontSizeTenths = static_cast<std::int32_t>(std::lround(out.textStyle.fontSizePx * 10.0)),
+            .elemPtr = reinterpret_cast<std::uintptr_t>(elem.get()),
+            .wrapLimit = wrapLimit,
+            .styleAndContext = measureStyleKey(out.textStyle, wCtx),
         };
         TextMeasureResult measured{};
-        if (auto it = measureCache.find(cacheKey); it != measureCache.end()) {
+        if (auto it = measureCache.text.find(cacheKey); it != measureCache.text.end()) {
             measured = it->second;
         } else {
             measured = measureParagraphNative(elem->spans, out.textStyle, wrapLimit, wCtx);
-            measureCache.emplace(cacheKey, measured);
+            measureCache.text.emplace(cacheKey, measured);
         }
         out.intrinsicWidthPx = measured.maxIntrinsicWidthPx;
         out.intrinsicHeightPx = measured.heightPx;
@@ -436,13 +614,14 @@ SolvedNode layoutNode(const std::shared_ptr<const ElementData>& elem,
     }
 
     if (elem->kind == ElementKind::Image) {
-        ImageProbeResult probed = !elem->imageBytes.empty()
-                                      ? probeImageBytes(elem->imageBytes, elem->imageKind)
-                                      : probeImageFile(elem->imagePath);
-        out.intrinsicWidthPx = probed.widthPx;
-        out.intrinsicHeightPx = probed.heightPx;
-        const double natW = probed.widthPx;
-        const double natH = probed.heightPx;
+        auto probed = std::make_shared<ImageProbeResult>(!elem->imageBytes.empty()
+                                                             ? probeImageBytes(elem->imageBytes, elem->imageKind)
+                                                             : probeImageFile(elem->imagePath));
+        out.resolvedImage = probed;
+        out.intrinsicWidthPx = probed->widthPx;
+        out.intrinsicHeightPx = probed->heightPx;
+        const double natW = probed->widthPx;
+        const double natH = probed->heightPx;
 
         if (!targetW.has_value() && !targetH.has_value()) {
             resolvedW = clampDimension(natW + chromeW, minW, maxW);
@@ -949,6 +1128,12 @@ SolvedNode layoutNode(const std::shared_ptr<const ElementData>& elem,
         double minMain{0.0};
         double maxMain{kUnconstrained};
         bool autoCross{true};
+        bool hasCachedProbe{false};
+        std::optional<double> probeDefW{};
+        std::optional<double> probeDefH{};
+        double probeAvailW{0.0};
+        double probeAvailH{0.0};
+        SolvedNode cachedProbe{};
     };
 
     std::vector<FlexItem> items;
@@ -987,18 +1172,25 @@ SolvedNode layoutNode(const std::shared_ptr<const ElementData>& elem,
             fi.baseMain = explicitMain.value_or(0.0);
             fi.hypCross = explicitCross.value_or(0.0);
         } else {
-            SolvedNode probe = layoutNode(ch,
-                                          0.0,
-                                          0.0,
-                                          isRow ? explicitMain : explicitCross,
-                                          isRow ? explicitCross : explicitMain,
-                                          childAvailW,
-                                          childAvailH,
-                                          out.textStyle,
-                                          config,
-                                          measureCache);
-            fi.baseMain = isRow ? probe.bounds.widthPx : probe.bounds.heightPx;
-            fi.hypCross = isRow ? probe.bounds.heightPx : probe.bounds.widthPx;
+            const std::optional<double> pDefW = isRow ? explicitMain : explicitCross;
+            const std::optional<double> pDefH = isRow ? explicitCross : explicitMain;
+            fi.cachedProbe = layoutNode(ch,
+                                        0.0,
+                                        0.0,
+                                        pDefW,
+                                        pDefH,
+                                        childAvailW,
+                                        childAvailH,
+                                        out.textStyle,
+                                        config,
+                                        measureCache);
+            fi.probeDefW = pDefW;
+            fi.probeDefH = pDefH;
+            fi.probeAvailW = childAvailW;
+            fi.probeAvailH = childAvailH;
+            fi.hasCachedProbe = true;
+            fi.baseMain = isRow ? fi.cachedProbe.bounds.widthPx : fi.cachedProbe.bounds.heightPx;
+            fi.hypCross = isRow ? fi.cachedProbe.bounds.heightPx : fi.cachedProbe.bounds.widthPx;
         }
         fi.baseMain = std::clamp(fi.baseMain, fi.minMain, fi.maxMain);
         fi.finalMain = fi.baseMain;
@@ -1079,19 +1271,27 @@ SolvedNode layoutNode(const std::shared_ptr<const ElementData>& elem,
             const double marginCross = isRow ? items[i].margin.vertical() : items[i].margin.horizontal();
             actualMain += items[i].finalMain + marginMain;
 
-            // If main width changed on a Row item (e.g. wrapped text), re-measure height
+            // If main width changed on a Row item (e.g. wrapped text), re-measure height and keep the updated probe
             if (isRow && std::abs(items[i].finalMain - items[i].baseMain) > 0.5 && items[i].elem->kind != ElementKind::Spacer) {
-                SolvedNode reProbe = layoutNode(items[i].elem,
-                                                0.0,
-                                                0.0,
-                                                items[i].finalMain,
-                                                items[i].autoCross ? std::nullopt : std::optional<double>(items[i].hypCross),
-                                                items[i].finalMain,
-                                                std::max(0.0, crossAvail - marginCross),
-                                                out.textStyle,
-                                                config,
-                                                measureCache);
-                items[i].hypCross = reProbe.bounds.heightPx;
+                const std::optional<double> rDefH =
+                    items[i].autoCross ? std::nullopt : std::optional<double>(items[i].hypCross);
+                const double rAvailH = std::max(0.0, crossAvail - marginCross);
+                items[i].cachedProbe = layoutNode(items[i].elem,
+                                                  0.0,
+                                                  0.0,
+                                                  items[i].finalMain,
+                                                  rDefH,
+                                                  items[i].finalMain,
+                                                  rAvailH,
+                                                  out.textStyle,
+                                                  config,
+                                                  measureCache);
+                items[i].probeDefW = items[i].finalMain;
+                items[i].probeDefH = rDefH;
+                items[i].probeAvailW = items[i].finalMain;
+                items[i].probeAvailH = rAvailH;
+                items[i].hasCachedProbe = true;
+                items[i].hypCross = items[i].cachedProbe.bounds.heightPx;
             }
             actualCross = std::max(actualCross, items[i].hypCross + marginCross);
         }
@@ -1166,7 +1366,7 @@ SolvedNode layoutNode(const std::shared_ptr<const ElementData>& elem,
         double mainCursor = mainStart;
         for (std::size_t offset = 0; offset < count; ++offset) {
             const std::size_t idx = isReverse ? (line.endIdx - 1 - offset) : (line.startIdx + offset);
-            const auto& fi = items[idx];
+            auto& fi = items[idx];
 
             const Align itemAlign = (fi.elem->style.alignSelf.has_value() && *fi.elem->style.alignSelf != Align::Auto)
                                         ? *fi.elem->style.alignSelf
@@ -1187,17 +1387,27 @@ SolvedNode layoutNode(const std::shared_ptr<const ElementData>& elem,
 
             const std::optional<double> childW = isRow ? std::optional<double>(fi.finalMain) : childCrossDef;
             const std::optional<double> childH = isRow ? childCrossDef : std::optional<double>(fi.finalMain);
+            const double finalAvailW = isRow ? fi.finalMain : availCrossForChild;
+            const double finalAvailH = isRow ? availCrossForChild : fi.finalMain;
 
-            SolvedNode childSolved = layoutNode(fi.elem,
-                                                0.0,
-                                                0.0,
-                                                childW,
-                                                childH,
-                                                isRow ? fi.finalMain : availCrossForChild,
-                                                isRow ? availCrossForChild : fi.finalMain,
-                                                out.textStyle,
-                                                config,
-                                                measureCache);
+            // Available space also sets the percentage basis for font, padding and border.
+            // Equal outer bounds alone do not imply equal content or line wrapping.
+            const bool canReuseProbe = fi.hasCachedProbe &&
+                fi.probeAvailW == finalAvailW && fi.probeAvailH == finalAvailH &&
+                fi.probeDefW == childW && fi.probeDefH == childH;
+
+            SolvedNode childSolved = canReuseProbe
+                ? std::move(fi.cachedProbe)
+                : layoutNode(fi.elem,
+                             0.0,
+                             0.0,
+                             childW,
+                             childH,
+                             finalAvailW,
+                             finalAvailH,
+                             out.textStyle,
+                             config,
+                             measureCache);
 
             const double childCrossSize = isRow ? childSolved.bounds.heightPx : childSolved.bounds.widthPx;
             double crossPos = crossCursor + marginCrossStart;
@@ -1252,3 +1462,15 @@ std::shared_ptr<ShadowLayoutData> solveShadowTree(const Element& root, const Com
 }
 
 } // namespace stucanvas::shadow::detail
+
+namespace stucanvas::shadow {
+
+stucanvas::svgx::SvgXDocument compileTypstMathOutlines(std::string_view typstMathExpr,
+                                                       double fontSizePx,
+                                                       Color color,
+                                                       bool inlineMode) {
+    const auto doc = detail::resolveTypstMath(typstMathExpr, fontSizePx, color, inlineMode);
+    return doc ? *doc : stucanvas::svgx::SvgXDocument{};
+}
+
+} // namespace stucanvas::shadow

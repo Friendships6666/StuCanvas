@@ -1,7 +1,7 @@
 #include "physics_vehicle.h"
 
 #include <Jolt/Jolt.h>
-#include <Jolt/Core/Factory.h>
+#include "physics_solvers.h"
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
@@ -14,7 +14,6 @@
 #include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
 #include <Jolt/Physics/Vehicle/VehicleConstraint.h>
 #include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
-#include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
 #include <cmath>
@@ -74,25 +73,46 @@ public:
     }
 };
 
-void ensureJoltVehicleReady() {
-    static std::mutex mtx;
-    std::lock_guard<std::mutex> lock(mtx);
-    if (JPH::Factory::sInstance == nullptr) {
-        JPH::RegisterDefaultAllocator();
-        JPH::Factory::sInstance = new JPH::Factory();
-        JPH::RegisterTypes();
-    }
-}
+
 
 } // namespace
 
 std::vector<ScVehicleFrame> scSimulateVehicle3D(const ScVehicleSimConfig &cfg,
                                                 std::uint32_t iterations,
                                                 std::uint32_t sampleEveryNSteps) {
-    ensureJoltVehicleReady();
+    for (double value : {cfg.timeStepSeconds, cfg.engineMaxRpm, cfg.chassisMassKg, cfg.wheelRadiusMeters,
+                         cfg.wheelWidthMeters, cfg.wheelBaseHalfMeters, cfg.trackWidthHalfMeters,
+                         cfg.chassisHalfExtentsMeters[0], cfg.chassisHalfExtentsMeters[1],
+                         cfg.chassisHalfExtentsMeters[2]}) {
+        if (!(static_cast<float>(value) > 0) || !std::isfinite(static_cast<float>(value)))
+            throw std::invalid_argument("VehicleScene3D: expected finite positive time step, RPM, mass and dimensions");
+    }
+    if (!std::isfinite(cfg.maxSteerAngleDeg) || cfg.maxSteerAngleDeg < 0.0 || cfg.maxSteerAngleDeg >= 89.0 ||
+        !std::isfinite(cfg.floorYMeters) ||
+        !std::isfinite(cfg.initialPositionMeters[0] + cfg.initialPositionMeters[1] + cfg.initialPositionMeters[2]) ||
+        !std::isfinite(cfg.gravityMps2[0] + cfg.gravityMps2[1] + cfg.gravityMps2[2])) {
+        throw std::invalid_argument("VehicleScene3D: invalid steer angle, floor, initial position or gravity");
+    }
+    for (const auto& ev : cfg.controls) {
+        if (!(std::abs(ev.forward) <= 1 && std::abs(ev.right) <= 1 &&
+              ev.brake >= 0 && ev.brake <= 1 && ev.handBrake >= 0 && ev.handBrake <= 1)) {
+            throw std::invalid_argument("VehicleScene3D: steering and throttle require [-1,1], brakes require [0,1]");
+        }
+    }
+    if (!(cfg.suspensionMinLengthMeters >= 0 && cfg.suspensionMaxLengthMeters >= cfg.suspensionMinLengthMeters &&
+          cfg.suspensionFrequencyHz > 0 && cfg.suspensionDamping >= 0 && cfg.engineMaxTorqueNm >= 0) ||
+        !std::isfinite(cfg.suspensionMaxLengthMeters + cfg.suspensionFrequencyHz + cfg.suspensionDamping + cfg.engineMaxTorqueNm))
+        throw std::invalid_argument("VehicleScene3D: invalid suspension or torque");
+    for (double v : {cfg.floorYMeters, cfg.initialPositionMeters[0], cfg.initialPositionMeters[1],
+                     cfg.initialPositionMeters[2], cfg.gravityMps2[0], cfg.gravityMps2[1], cfg.gravityMps2[2],
+                     cfg.suspensionMinLengthMeters, cfg.suspensionMaxLengthMeters, cfg.suspensionFrequencyHz,
+                     cfg.suspensionDamping, cfg.engineMaxTorqueNm})
+        if (!std::isfinite(static_cast<float>(v)) || (v != 0 && static_cast<float>(v) == 0))
+            throw std::invalid_argument("VehicleScene3D: parameter outside single-precision range");
+    ensureJoltInitialized();
     const std::uint32_t stride = std::max(1U, sampleEveryNSteps);
 
-    JPH::TempAllocatorImpl tempAlloc(8U * 1024U * 1024U);
+    JPH::TempAllocatorImplWithMallocFallback tempAlloc(8U * 1024U * 1024U);
     const unsigned int hwThreads = std::max(1U, std::min(4U, std::thread::hardware_concurrency()));
     JPH::JobSystemThreadPool jobSystem(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
                                        static_cast<int>(hwThreads > 1U ? hwThreads - 1U : 1U));
@@ -136,7 +156,7 @@ std::vector<ScVehicleFrame> scSimulateVehicle3D(const ScVehicleSimConfig &cfg,
         JPH::EMotionType::Dynamic,
         VehLayers::MOVING);
     carBodySettings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
-    carBodySettings.mMassPropertiesOverride.mMass = static_cast<float>(std::max(100.0, cfg.chassisMassKg));
+    carBodySettings.mMassPropertiesOverride.mMass = static_cast<float>(cfg.chassisMassKg);
     JPH::Body* carBody = bodyIface.CreateBody(carBodySettings);
     if (carBody == nullptr) {
         throw std::runtime_error("VehicleScene3D: failed to create Jolt chassis body");
@@ -175,8 +195,13 @@ std::vector<ScVehicleFrame> scSimulateVehicle3D(const ScVehicleSimConfig &cfg,
 
     auto* controllerSettings = new JPH::WheeledVehicleControllerSettings();
     controllerSettings->mEngine.mMaxTorque = static_cast<float>(cfg.engineMaxTorqueNm);
-    controllerSettings->mEngine.mMaxRPM = static_cast<float>(cfg.engineMaxRpm);
+    const float maxRpm = static_cast<float>(cfg.engineMaxRpm);
+    controllerSettings->mEngine.mMaxRPM = maxRpm;
+    controllerSettings->mEngine.mMinRPM = std::min(controllerSettings->mEngine.mMinRPM, maxRpm * 0.25f);
     controllerSettings->mTransmission.mMode = JPH::ETransmissionMode::Auto;
+    controllerSettings->mTransmission.mShiftUpRPM = std::min(controllerSettings->mTransmission.mShiftUpRPM, maxRpm * 0.85f);
+    controllerSettings->mTransmission.mShiftDownRPM =
+        std::min(controllerSettings->mTransmission.mShiftDownRPM, controllerSettings->mTransmission.mShiftUpRPM * 0.55f);
     controllerSettings->mDifferentials.resize(cfg.fourWheelDrive ? 2U : 1U);
     if (cfg.fourWheelDrive) {
         controllerSettings->mDifferentials[0].mLeftWheel = 0;
@@ -200,7 +225,7 @@ std::vector<ScVehicleFrame> scSimulateVehicle3D(const ScVehicleSimConfig &cfg,
     vehSettings.mAntiRollBars[1].mRightWheel = 3;
 
     JPH::Ref<JPH::VehicleConstraint> constraint = new JPH::VehicleConstraint(*carBody, vehSettings);
-    JPH::Ref<JPH::VehicleCollisionTester> tester = new JPH::VehicleCollisionTesterRay(VehLayers::MOVING);
+    JPH::Ref<JPH::VehicleCollisionTester> tester = new JPH::VehicleCollisionTesterCastCylinder(VehLayers::MOVING);
     constraint->SetVehicleCollisionTester(tester);
     physSys.AddConstraint(constraint);
     physSys.AddStepListener(constraint);
@@ -212,24 +237,40 @@ std::vector<ScVehicleFrame> scSimulateVehicle3D(const ScVehicleSimConfig &cfg,
     float curBrake = 0.0f;
     float curHandBrake = 0.0f;
 
-    const double dt = std::max(1e-4, cfg.timeStepSeconds);
+    const double dt = cfg.timeStepSeconds;
     std::vector<ScVehicleFrame> frames;
 
+    // Pre-sort control events by stepIndex for O(T + E log E) scheduling instead of O(T * E)
+    std::vector<const ScVehicleControlEvent*> sortedControls;
+    sortedControls.reserve(cfg.controls.size());
+    for (const auto& ev : cfg.controls) sortedControls.push_back(&ev);
+    std::stable_sort(sortedControls.begin(), sortedControls.end(),
+                     [](const ScVehicleControlEvent* a, const ScVehicleControlEvent* b) {
+                         return a->stepIndex < b->stepIndex;
+                     });
+    std::size_t ctrlCursor = 0U;
+
+    bool contactOverflow = false;
     for (std::uint32_t step = 0U; step < iterations; ++step) {
-        for (const auto& ev : cfg.controls) {
-            if (ev.stepIndex == step) {
-                curForward = static_cast<float>(std::clamp(ev.forward, -1.0, 1.0));
-                curRight = static_cast<float>(std::clamp(ev.right, -1.0, 1.0));
-                curBrake = static_cast<float>(std::clamp(ev.brake, 0.0, 1.0));
-                curHandBrake = static_cast<float>(std::clamp(ev.handBrake, 0.0, 1.0));
-            }
+        while (ctrlCursor < sortedControls.size() && sortedControls[ctrlCursor]->stepIndex < step) {
+            ++ctrlCursor;
+        }
+        while (ctrlCursor < sortedControls.size() && sortedControls[ctrlCursor]->stepIndex == step) {
+            const auto& ev = *sortedControls[ctrlCursor++];
+            curForward = static_cast<float>(ev.forward);
+            curRight = static_cast<float>(ev.right);
+            curBrake = static_cast<float>(ev.brake);
+            curHandBrake = static_cast<float>(ev.handBrake);
         }
         controller->SetDriverInput(curForward, curRight, curBrake, curHandBrake);
         if (std::abs(curForward) > 1e-4f || std::abs(curRight) > 1e-4f) {
             bodyIface.ActivateBody(carBody->GetID());
         }
 
-        physSys.Update(static_cast<float>(dt), 1, &tempAlloc, &jobSystem);
+        if (physSys.Update(static_cast<float>(dt), 1, &tempAlloc, &jobSystem) != JPH::EPhysicsUpdateError::None) {
+            contactOverflow = true;
+            break;
+        }
 
         const std::uint32_t stepNum = step + 1U;
         if ((stepNum % stride) == 0U || stepNum == iterations) {
@@ -238,11 +279,18 @@ std::vector<ScVehicleFrame> scSimulateVehicle3D(const ScVehicleSimConfig &cfg,
             frame.timeSeconds = static_cast<double>(stepNum) * dt;
 
             const JPH::RVec3 cp = bodyIface.GetPosition(carBody->GetID());
+            const JPH::RVec3 comPos = bodyIface.GetCenterOfMassPosition(carBody->GetID());
             const JPH::Quat cq = bodyIface.GetRotation(carBody->GetID());
-            const JPH::Vec3 cv = bodyIface.GetLinearVelocity(carBody->GetID());
+            const JPH::Vec3 cvCom = bodyIface.GetLinearVelocity(carBody->GetID());
+            const JPH::Vec3 cw = bodyIface.GetAngularVelocity(carBody->GetID());
+            // Exact rigid-body velocity at chassis origin cp: v(cp) = v(com) + omega x (cp - com)
+            const JPH::Vec3 rOffset(static_cast<float>(cp.GetX() - comPos.GetX()),
+                                    static_cast<float>(cp.GetY() - comPos.GetY()),
+                                    static_cast<float>(cp.GetZ() - comPos.GetZ()));
+            const JPH::Vec3 cvOrigin = cvCom + cw.Cross(rOffset);
             frame.chassisPositionMeters = {cp.GetX(), cp.GetY(), cp.GetZ()};
             frame.chassisRotationQuat = {cq.GetX(), cq.GetY(), cq.GetZ(), cq.GetW()};
-            frame.chassisVelocityMps = {cv.GetX(), cv.GetY(), cv.GetZ()};
+            frame.chassisVelocityMps = {cvOrigin.GetX(), cvOrigin.GetY(), cvOrigin.GetZ()};
             frame.engineRpm = static_cast<double>(controller->GetEngine().GetCurrentRPM());
             frame.currentGear = controller->GetTransmission().GetCurrentGear();
 
@@ -272,6 +320,7 @@ std::vector<ScVehicleFrame> scSimulateVehicle3D(const ScVehicleSimConfig &cfg,
     bodyIface.RemoveBody(groundId);
     bodyIface.DestroyBody(groundId);
 
+    if (contactOverflow) throw std::runtime_error("VehicleScene3D: Jolt contact capacity exhausted");
     return frames;
 }
 

@@ -754,6 +754,17 @@ int main() {
             assert(renderPhoto(0.4f, 100.0f, 0.3f, 0.7f) == glareOnly);
             assert(renderPhoto(0.4f, 0.42f, 0.3f, 0.42f) != bloomOnly);
 
+            // The request releases each temporary shape before creating the next one.
+            // OCCT may recycle its slot; a stale tessellation would draw the same box twice.
+            auto renderBrep = [&](double side) {
+                DrawRequest request = photo;
+                request.items = {{.geometry = Brep3d::box({side, side, side}, true).withMaterial(emitter)}};
+                return svgHub.readbackRgba(svgHub.cmdDraw(request));
+            };
+            const auto smallBox = renderBrep(0.35);
+            const auto largeBox = renderBrep(1.75);
+            assert(smallBox != largeBox);
+
             // 3. CustomShaderArtNode (Slang runtime compilation + memory/disk SPIR-V cache)
             const auto customId = artStore.addCustomShaderArt(CustomShaderArtNode{
                 .slangSource = R"SLANG(

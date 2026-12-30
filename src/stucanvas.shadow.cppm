@@ -1141,7 +1141,15 @@ template <typename... Children>
                                  stucanvas::svgx::SvgXImageKind kind = stucanvas::svgx::SvgXImageKind::Png);
 [[nodiscard]] Element Canvas(CanvasDrawFn drawFn);
 [[nodiscard]] Element Math(std::string_view typstMathExpr);
+[[nodiscard]] Element InlineMath(std::string_view typstMathExpr);
 [[nodiscard]] Element TypstBlock(std::string_view typstSource);
+
+// Compile a Typst math formula and extract its flattened tight-bounded vector outlines (SvgXPath-only).
+[[nodiscard]] stucanvas::svgx::SvgXDocument compileTypstMathOutlines(
+    std::string_view typstMathExpr,
+    double fontSizePx = 24.0,
+    Color color = Color(255, 255, 255, 255),
+    bool inlineMode = true);
 
 // =========================================================================
 // Artistic & Data-Visualization Components (Decoupled Factory Library)

@@ -6,10 +6,11 @@ if(CMAKE_VERSION VERSION_LESS 4.0
    OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"
    OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"
    OR NOT CMAKE_GENERATOR MATCHES "^Ninja"
-   OR NOT (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU"))
+   OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+   OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16.0)
     set(stucanvas_FOUND FALSE)
     set(stucanvas_NOT_FOUND_MESSAGE
-        "The StuCanvas Linux SDK requires Linux x86-64, CMake 4.0+, Ninja, and Clang or GCC (C++23 modules).")
+        "The StuCanvas Linux NVIDIA SDK requires Linux x86-64, CMake 4.0+, Ninja, and GCC 16.0+ (ISO C++26 modules + -freflection).")
     return()
 endif()
 
@@ -67,7 +68,9 @@ include(CMakeFindDependencyMacro)
 find_dependency(TBB 2023.2.0 EXACT CONFIG COMPONENTS tbb)
 find_dependency(OpenCASCADE 7.9.3 EXACT CONFIG COMPONENTS FoundationClasses ModelingData ModelingAlgorithms)
 find_dependency(CGAL 6.2.1 EXACT CONFIG)
+find_dependency(Verdict 1.4 CONFIG)
 find_dependency(manifold 3.4.1 EXACT CONFIG)
+find_dependency(CUDAToolkit)
 find_dependency(SDL3 CONFIG)
 find_dependency(cpptrace CONFIG)
 find_dependency(Boost)
@@ -110,17 +113,19 @@ set_target_properties(stucanvas_core_imp PROPERTIES
 target_include_directories(stucanvas_core_imp INTERFACE
     "${_sc_prefix}/include" "${_sc_prefix}/include/imgui" "${_sc_xxhash_include}")
 target_link_libraries(stucanvas_core_imp INTERFACE
-    ${_sc_archives} TBB::tbb cpptrace::cpptrace CGAL::CGAL manifold::manifold OpenVDB::openvdb
+    ${_sc_archives} TBB::tbb cpptrace::cpptrace CGAL::CGAL Verdict::verdict manifold::manifold OpenVDB::openvdb
     ${OpenCASCADE_FoundationClasses_LIBRARIES} ${OpenCASCADE_ModelingData_LIBRARIES}
     ${OpenCASCADE_ModelingAlgorithms_LIBRARIES} TKDESTEP TKXSBase
+    CUDA::cudart_static CUDA::cuda_driver
     Boost::headers SDL3::SDL3 Threads::Threads ${_sc_system_libs} ${CMAKE_DL_LIBS} m)
 add_library(stucanvas::core ALIAS stucanvas_core_imp)
 
 add_library(stucanvas_cxx_modules STATIC)
-target_compile_features(stucanvas_cxx_modules PUBLIC cxx_std_23)
+target_compile_features(stucanvas_cxx_modules PUBLIC cxx_std_26)
+target_compile_options(stucanvas_cxx_modules INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-freflection>)
 set_target_properties(stucanvas_cxx_modules PROPERTIES CXX_SCAN_FOR_MODULES ON CXX_EXTENSIONS OFF)
 target_sources(stucanvas_cxx_modules PUBLIC FILE_SET CXX_MODULES
     BASE_DIRS "${_sc_modules}" FILES ${_sc_interfaces})
 target_link_libraries(stucanvas_cxx_modules PUBLIC stucanvas::core)
-target_link_options(stucanvas_cxx_modules INTERFACE "-fuse-ld=${_sc_mold}")
+target_link_options(stucanvas_cxx_modules INTERFACE "-fuse-ld=mold")
 add_library(stucanvas::stucanvas ALIAS stucanvas_cxx_modules)

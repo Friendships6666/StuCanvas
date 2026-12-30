@@ -29,6 +29,7 @@ struct GraphicsHubConfig {
     std::string vortexOptixIrPath{};
     std::string cacheDirectory{};
     std::uint32_t maxFramesInFlight{8}; // TBB bounded producer-consumer pipeline depth
+    std::uint8_t msaaSamples{8}; // Default 8x MSAA for all rasterizers (auto-clamped to GPU max: 1/2/4/8)
 };
 
 struct VramStats {
@@ -980,7 +981,7 @@ struct VectorSceneConfig {
     float ambientIntensityScale{1.0f};
     std::vector<VectorLight> lights{};
     std::array<float, 4> clearColor{0.03f, 0.05f, 0.10f, 1.0f};
-    std::uint8_t msaaSamples{1};
+    std::uint8_t msaaSamples{0}; // 0 -> inherit GraphicsHub default MSAA (8x)
     std::vector<VectorSceneItem> items{};
 };
 
@@ -1018,7 +1019,7 @@ struct DrawItem {
     DrawGeometryVariant geometry{};
     Mat4dColMajor modelMatrixColMajor{Mat4dColMajor::identity()};
     Mat4dColMajor perspectiveMatrixColMajor{Mat4dColMajor::identity()};
-    std::uint8_t msaaSamples{1};
+    std::uint8_t msaaSamples{0}; // 0 -> inherit DrawRequest / GraphicsHub default MSAA (8x)
     RenderPayloadFormat formatHint{RenderPayloadFormat::Auto};
     bool castShadows{true};
     bool receiveShadows{true};
@@ -1049,6 +1050,7 @@ struct DrawRequest {
     float ambientIntensityScale{1.0f};
     std::vector<VectorLight> vectorLights{};
     std::array<float, 4> clearColor{0.03f, 0.05f, 0.10f, 1.0f};
+    std::uint8_t msaaSamples{0}; // 0 -> inherit GraphicsHub default MSAA (8x); 1/2/4/8 to override per draw
 
     // Convenience overrides applied onto sceneSettings during lowering.
     // 0 / nullopt -> keep the value from sceneSettings.
@@ -1089,6 +1091,12 @@ public:
     // Submit all queued GPU work to the bounded TBB pipeline and reclaim completed GPU resources.
     void submitAndReclaim();
 
+    // Rasterizer MSAA settings (default 8x, user-adjustable 1/2/4/8, auto-clamped to GPU max)
+    [[nodiscard]] std::uint8_t defaultMsaaSamples() const noexcept;
+    void setDefaultMsaaSamples(std::uint8_t samples) noexcept;
+    [[nodiscard]] std::uint8_t maxSupportedMsaaSamples() const noexcept;
+    [[nodiscard]] VramStats vramStats() const;
+
     [[nodiscard]] PresentWindowHandle createPresentWindow(const PresentWindowConfig& config);
     [[nodiscard]] bool presentWindowAlive(PresentWindowHandle window) const noexcept;
     [[nodiscard]] std::vector<WindowEvent> pollWindowEvents();
@@ -1127,7 +1135,6 @@ private:
     [[nodiscard]] bool hardwareVideoEncodeActive() const noexcept;
     [[nodiscard]] std::string_view deviceName() const noexcept;
     [[nodiscard]] std::string_view shaderCacheDir() const noexcept;
-    [[nodiscard]] VramStats vramStats() const;
 
     [[nodiscard]] GpuImageHandle draw(const DrawRequest& request);
     [[nodiscard]] std::size_t pendingTaskCount() const noexcept;
@@ -1151,17 +1158,18 @@ private:
     [[nodiscard]] GpuImageHandle drawImGui(PresentWindowHandle window,
                                            std::uint32_t width,
                                            std::uint32_t height,
-                                           std::function<void()> uiCallback);
+                                           std::function<void()> uiCallback,
+                                           std::uint8_t msaaSamples = 0);
     [[nodiscard]] GpuImageHandle renderSvgX(std::uint32_t width,
                                             std::uint32_t height,
                                             const stucanvas::svgx::SvgXDocument& doc,
-                                            std::uint8_t msaaSamples = 1,
+                                            std::uint8_t msaaSamples = 0,
                                             const Mat4dColMajor& perspectiveMatrixColMajor = Mat4dColMajor::identity());
     [[nodiscard]] GpuImageHandle drawSvgX(std::uint32_t width,
                                           std::uint32_t height,
                                           const stucanvas::svgx::SvgXDocument& doc,
                                           const Mat4dColMajor& perspectiveMatrixColMajor = Mat4dColMajor::identity(),
-                                          std::uint8_t msaaSamples = 1);
+                                          std::uint8_t msaaSamples = 0);
     [[nodiscard]] GpuImageHandle renderScene3D(std::uint32_t width,
                                                std::uint32_t height,
                                                const Scene3DConfig& scene);

@@ -54,8 +54,19 @@ exports/
 !/DEPENDENCIES.md
 !/CYCLES_NODE_AUDIT.md
 
-# Python API discovery
+# Python API discovery & SQLite WAL sidecars
 __pycache__/
 .ruff_cache/
+.venv-semantic/
+*.db-shm
+*.db-wal
+spooles.out
+
+# Local video preview renders & downloaded textures
+video1/assets/
+video1/earth_orbit/
+video1/earth_real/
+video1/earth_stars/
+video1/*.png
 
 /third_party/physics_deps/

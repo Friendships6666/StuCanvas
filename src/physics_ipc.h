@@ -12,6 +12,7 @@ class ClothContact {
                  const std::vector<std::uint32_t> &triangles, const std::vector<double> &inverseMass);
     ~ClothContact();
     void project(const std::vector<double> &before, std::vector<double> &predicted, double dt);
+    void verifyStep(const std::vector<double>& before, const std::vector<double>& actual) const;
 
   private:
     struct Data;

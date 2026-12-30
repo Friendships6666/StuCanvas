@@ -601,7 +601,7 @@ impl WorldPool {
         main_name: &str,
         source_text: &str,
         page_index: i32,
-    ) -> Result<String, String> {
+    ) -> Result<(String, bool), String> {
         let key = WorldKey {
             root: root.clone(),
             main_name: main_name.to_owned(),
@@ -630,7 +630,13 @@ impl WorldPool {
 
         let world = self.worlds.get_mut(&key).expect("world just inserted");
         world.update_main_source(source_text);
-        compile_world_to_svg(world, page_index)
+        // Discover dependencies from actual World accesses, including nested
+        // imports and aliased read/image calls. Never reuse old file stamps
+        // across compiles (an in-place rewrite can preserve length and mtime).
+        world.slots.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        let svg = compile_world_to_svg(world, page_index)?;
+        let standalone = world.slots.get_mut().unwrap_or_else(|e| e.into_inner()).is_empty();
+        Ok((svg, standalone))
     }
 }
 
@@ -665,11 +671,11 @@ pub fn compile_str_incremental_to_svg(
         }
     }
 
-    let svg = {
+    let (svg, standalone) = {
         let mut pool = world_pool().lock().unwrap_or_else(|e| e.into_inner());
         pool.compile_incremental(root, "main.typ", source_text, page_index)?
     };
-    {
+    if standalone {
         let mut cache = svg_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(cache_key, source_text, &svg);
     }
@@ -709,12 +715,12 @@ pub fn compile_file_incremental_to_svg(
         }
     }
 
-    let svg = {
+    let (svg, standalone) = {
         let mut pool = world_pool().lock().unwrap_or_else(|e| e.into_inner());
         pool.compile_incremental(root, &file_name, &text, page_index)
             .map_err(FileCompileError::Compile)?
     };
-    {
+    if standalone {
         let mut cache = svg_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(cache_key, &text, &svg);
     }

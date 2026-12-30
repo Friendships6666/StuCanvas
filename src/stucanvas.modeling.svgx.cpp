@@ -1065,7 +1065,9 @@ SvgXFlattenedContours extractSvgXContours(const SvgXDocument& doc,
         std::uint8_t effectiveFillRule = (cp.styleTemplate.fill.rule == SvgXFillRule::EvenOdd) ? 1U : 0U;
         if (expandStrokes) {
             const auto& fill = cp.styleTemplate.fill;
-            const bool hasFill = fill.present && fill.paint.kind != SvgXPaintKind::None && fill.opacity > 0.0;
+            const bool hasFill = fill.present && fill.paint.kind != SvgXPaintKind::None &&
+                fill.opacity>0 && fill.paint.opacity>0 &&
+                (fill.paint.kind!=SvgXPaintKind::Color || fill.paint.color.a!=0);
             if (!hasFill) {
                 const auto& stroke = cp.styleTemplate.stroke;
                 if (!stroke.present || stroke.paint.kind == SvgXPaintKind::None || !(stroke.opacity > 0.0)) continue;
@@ -1128,32 +1130,60 @@ SvgXFlattenedContours extractSvgXContours(const SvgXDocument& doc,
             }
         }
         std::uint32_t ringsForPath = 0U;
-        SkPathMeasure measure(targetPath, strokeExpanded);
-        do {
-            const SkScalar len = measure.getLength();
-            const bool isClosed = measure.isClosed();
-            std::vector<std::array<double, 2>> ring;
-            if (len <= 1e-6f) continue;
-            const std::size_t steps = std::clamp<std::size_t>(sub * 2U, 4U, 512U);
-            ring.reserve(steps);
-            for (std::size_t i = 0; i < steps; ++i) {
-                const double u = isClosed ? (static_cast<double>(i) / static_cast<double>(steps))
-                                          : (static_cast<double>(i) / static_cast<double>(steps - 1U));
-                SkPoint pt{};
-                if (measure.getPosTan(static_cast<SkScalar>(u) * len, &pt, nullptr)) {
-                    const double rx = static_cast<double>(pt.x());
-                    const double ry = static_cast<double>(pt.y());
-                    const double wx = norm.inverse.sx * rx + norm.inverse.kx * ry + norm.inverse.tx;
-                    const double wy = norm.inverse.ky * rx + norm.inverse.sy * ry + norm.inverse.ty;
-                    ring.push_back({wx, wy});
-                }
-            }
-            if (ring.size() >= 2U) {
+        // Whole-contour resampling cuts across corners and can skip an
+        // entire notch. Preserve every original join and sample curves only.
+        std::vector<std::array<double,2>> ring;
+        const auto append=[&](std::array<double,2> p) {
+            if (ring.empty() || ring.back()!=p) ring.push_back(p);
+        };
+        const auto finish=[&](bool closed) {
+            if (closed && ring.size()>1 && ring.front()==ring.back()) ring.pop_back();
+            if (ring.size()>=2) {
                 out.contours.push_back(std::move(ring));
-                out.closed.push_back(isClosed);
+                out.closed.push_back(closed);
                 ++ringsForPath;
             }
-        } while (measure.nextContour());
+            ring.clear();
+        };
+        const auto& segments=cp.styleTemplate.segments;
+        if (!strokeExpanded && std::all_of(segments.begin(),segments.end(),[](const auto& seg) {
+                return seg.verb==SvgXPathVerb::MoveTo || seg.verb==SvgXPathVerb::LineTo ||
+                       seg.verb==SvgXPathVerb::Close;
+            })) {
+            // Keep polygon coordinates in double precision, even for small
+            // parts in a drawing with a very large world-space extent.
+            const auto world=concatTransform(norm.inverse,cp.pathTransform);
+            for (const auto& seg:segments) {
+                if (seg.verb==SvgXPathVerb::Close) { finish(true); continue; }
+                if (seg.verb==SvgXPathVerb::MoveTo) finish(false);
+                append(applyTransformF64(world,seg.x0,seg.y0));
+            }
+            finish(false);
+        } else {
+            SkPath::Iter iter(targetPath,false);
+            SkPoint pts[4]{};
+            const auto addPoint=[&](SkPoint p){ append(applyTransformF64(norm.inverse,p.x(),p.y())); };
+            const auto steps=std::min<std::size_t>(sub,256);
+            for (auto verb=iter.next(pts);verb!=SkPath::kDone_Verb;verb=iter.next(pts)) {
+                if (verb==SkPath::kMove_Verb) { finish(strokeExpanded); addPoint(pts[0]); continue; }
+                if (verb==SkPath::kClose_Verb) { finish(true); continue; }
+                if (verb==SkPath::kLine_Verb) { addPoint(pts[1]); continue; }
+                SkPathBuilder curve;
+                curve.moveTo(pts[0]);
+                if (verb==SkPath::kQuad_Verb) curve.quadTo(pts[1],pts[2]);
+                else if (verb==SkPath::kConic_Verb) curve.conicTo(pts[1],pts[2],iter.conicWeight());
+                else curve.cubicTo(pts[1],pts[2],pts[3]);
+                SkPathMeasure measure(curve.detach(),false);
+                const auto length=measure.getLength();
+                for (std::size_t k=1;k<steps;++k) {
+                    SkPoint pt{};
+                    if (measure.getPosTan(length*static_cast<SkScalar>(k)/static_cast<SkScalar>(steps),
+                                          &pt,nullptr)) addPoint(pt);
+                }
+                addPoint(pts[verb==SkPath::kCubic_Verb ? 3 : 2]);
+            }
+            finish(strokeExpanded);
+        }
         if (ringsForPath > 0U) {
             out.pathRingCounts.push_back(ringsForPath);
             out.pathFillRules.push_back(effectiveFillRule);

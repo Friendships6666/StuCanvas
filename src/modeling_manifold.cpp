@@ -65,7 +65,7 @@ int exportMesh(const MeshGL64& source, ScMeshBuffer* out) {
     return 0;
 }
 
-MeshGL64 meshFrom(const double* positions, std::uint64_t vertexCount,
+Manifold solidFrom(const double* positions, std::uint64_t vertexCount,
                   const std::uint32_t* indices, std::uint64_t triangleCount) {
     if ((vertexCount && !positions) || (triangleCount && !indices))
         throw std::invalid_argument("null mesh input");
@@ -85,7 +85,12 @@ MeshGL64 meshFrom(const double* positions, std::uint64_t vertexCount,
         if (indices[i] >= vertexCount) throw std::out_of_range("mesh index out of range");
         mesh.triVerts.push_back(indices[i]);
     }
-    return mesh;
+    Manifold solid(mesh);
+    // Retry only a topological failure. MeshGL handles duplicate seam vertices
+    // without welding already valid solids or accepting a failed repair.
+    if (solid.Status()==Manifold::Error::NotManifold && mesh.Merge())
+        return Manifold(mesh);
+    return solid;
 }
 
 OpType operation(std::uint8_t value) {
@@ -111,8 +116,8 @@ extern "C" int sc_manifold_fast_boolean_mesh3(
     if (!out) return 1;
     *out = ScMeshBuffer{};
     try {
-        const Manifold a(meshFrom(aPositions, aVertexCount, aIndices, aTriangleCount));
-        const Manifold b(meshFrom(bPositions, bVertexCount, bIndices, bTriangleCount));
+        const Manifold a(solidFrom(aPositions, aVertexCount, aIndices, aTriangleCount));
+        const Manifold b(solidFrom(bPositions, bVertexCount, bIndices, bTriangleCount));
         if (a.Status() != Manifold::Error::NoError || b.Status() != Manifold::Error::NoError) return 2;
         return exportManifold(a.Boolean(b, operation(op)), out);
     } catch (...) {
@@ -233,7 +238,7 @@ extern "C" int sc_manifold_revolve_circle(double centerX, double centerY, double
                                            ScMeshBuffer* out) {
     if (!out || !std::isfinite(centerX) || !std::isfinite(centerY) ||
         !std::isfinite(radius) || !std::isfinite(degrees) ||
-        radius <= 0.0 || segments < 0 || degrees <= 0.0) return 1;
+        radius <= 0.0 || segments < 0 || degrees <= 0.0 || degrees > 360.0) return 1;
     *out = ScMeshBuffer{};
     try {
         const auto section = CrossSection::Circle(radius, segments).Translate(vec2(centerX, centerY));
@@ -248,8 +253,12 @@ extern "C" int sc_manifold_revolve_polygon(const double* xy, std::uint64_t count
     try {
         manifold::SimplePolygon polygon;
         polygon.reserve(count);
-        for (std::uint64_t i = 0; i < count; ++i)
-            polygon.emplace_back(xy[2 * i], xy[2 * i + 1]);
+        for (std::uint64_t i = 0; i < count; ++i) {
+            const double x = xy[2 * i];
+            const double y = xy[2 * i + 1];
+            if (!std::isfinite(x) || !std::isfinite(y)) return 1;
+            polygon.emplace_back(x, y);
+        }
         const CrossSection section({polygon});
         return exportManifold(Manifold::Revolve(section.ToPolygons(), segments, degrees), out);
     } catch (...) { clear(out); return 2; }
@@ -260,7 +269,7 @@ extern "C" int sc_manifold_revolve_rectangle(double minX, double minY, double ma
                                                ScMeshBuffer* out) {
     if (!out || !std::isfinite(minX) || !std::isfinite(minY) ||
         !std::isfinite(maxX) || !std::isfinite(maxY) || !std::isfinite(degrees) ||
-        maxX <= minX || maxY <= minY || segments < 0 || degrees <= 0.0) {
+        maxX <= minX || maxY <= minY || segments < 0 || degrees <= 0.0 || degrees > 360.0) {
         return 1;
     }
     *out = ScMeshBuffer{};
@@ -397,7 +406,7 @@ extern "C" int sc_manifold_trim_mesh3(
     }
     *out = ScMeshBuffer{};
     try {
-        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
+        const Manifold m(solidFrom(positions, vertexCount, indices, triangleCount));
         if (m.Status() != Manifold::Error::NoError) return 2;
         return exportManifold(m.TrimByPlane(manifold::vec3(nx, ny, nz), originOffset), out);
     } catch (...) { clear(out); return 3; }
@@ -414,11 +423,15 @@ extern "C" int sc_manifold_hull_mesh3(
             std::vector<manifold::vec3> pts;
             pts.reserve(static_cast<std::size_t>(vertexCount));
             for (std::uint64_t i = 0; i < vertexCount; ++i) {
-                pts.emplace_back(positions[i * 3 + 0], positions[i * 3 + 1], positions[i * 3 + 2]);
+                const double x = positions[i * 3 + 0];
+                const double y = positions[i * 3 + 1];
+                const double z = positions[i * 3 + 2];
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return 1;
+                pts.emplace_back(x, y, z);
             }
             return exportManifold(Manifold::Hull(pts), out);
         }
-        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
+        const Manifold m(solidFrom(positions, vertexCount, indices, triangleCount));
         if (m.Status() != Manifold::Error::NoError) return 2;
         return exportManifold(m.Hull(), out);
     } catch (...) { clear(out); return 3; }
@@ -431,7 +444,7 @@ extern "C" int sc_manifold_refine_mesh3(
     if (!out || !std::isfinite(maxEdgeLength) || maxEdgeLength <= 0.0) return 1;
     *out = ScMeshBuffer{};
     try {
-        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
+        const Manifold m(solidFrom(positions, vertexCount, indices, triangleCount));
         if (m.Status() != Manifold::Error::NoError) return 2;
         return exportManifold(m.RefineToLength(maxEdgeLength), out);
     } catch (...) { clear(out); return 3; }
@@ -449,7 +462,7 @@ extern "C" int sc_manifold_smooth_refine_mesh3(
     }
     *out = ScMeshBuffer{};
     try {
-        const Manifold m(meshFrom(positions, vertexCount, indices, triangleCount));
+        const Manifold m(solidFrom(positions, vertexCount, indices, triangleCount));
         if (m.Status() != Manifold::Error::NoError) return 2;
         if (subdivisions == 1) return exportManifold(m, out);
         return exportManifold(m.SmoothOut(minSharpAngleDeg, minSmoothness).Refine(subdivisions), out);
@@ -470,7 +483,7 @@ extern "C" int sc_manifold_extrude_polygon2(
             if (!std::isfinite(x) || !std::isfinite(y)) return 1;
             poly.emplace_back(x, y);
         }
-        const CrossSection cs({poly});
+        const CrossSection cs(poly,CrossSection::FillRule::NonZero);
         Manifold m = Manifold::Extrude(cs.ToPolygons(), height);
         if (centered != 0) m = m.Translate(manifold::vec3(0.0, 0.0, -0.5 * height));
         return exportManifold(m, out);
@@ -734,7 +747,10 @@ CrossSection buildUnionCrossSectionFromSvgXPaths(
     const std::uint32_t* path_ring_counts,
     const std::uint8_t* path_fill_rules,
     std::uint32_t path_count) {
-    CrossSection accum;
+    // Apply each path's fill rule before union. Repeated binary union rebuilds
+    // every previous contour for each additional path.
+    std::vector<CrossSection> sections;
+    sections.reserve(path_count);
     std::size_t ptCursor = 0;
     std::size_t ringCursor = 0;
     for (std::uint32_t p = 0; p < path_count; ++p) {
@@ -756,9 +772,11 @@ CrossSection buildUnionCrossSectionFromSvgXPaths(
         const auto rule = (path_fill_rules != nullptr && path_fill_rules[p] != 0U)
                               ? CrossSection::FillRule::EvenOdd
                               : CrossSection::FillRule::NonZero;
-        accum += CrossSection(elemPolys, rule);
+        sections.emplace_back(elemPolys,rule);
     }
-    return accum;
+    if (sections.empty()) return {};
+    if (sections.size()==1) return std::move(sections.front());
+    return CrossSection::BatchBoolean(sections,OpType::Add);
 }
 } // namespace
 
@@ -816,7 +834,7 @@ extern "C" int sc_manifold_extrude_svgx_paths2(
         const CrossSection cs = buildUnionCrossSectionFromSvgXPaths(
             xy_points, ring_counts, path_ring_counts, path_fill_rules, path_count);
         const Polygons normalized = cs.ToPolygons();
-        if (normalized.empty()) return 1;
+        if (normalized.empty()) return 0;
         Manifold m = Manifold::Extrude(normalized, height, static_cast<int>(std::max<std::uint32_t>(1U, divisions)));
         if (centered != 0) m = m.Translate(manifold::vec3(0.0, 0.0, -0.5 * height));
         return exportManifold(m, out_mesh);

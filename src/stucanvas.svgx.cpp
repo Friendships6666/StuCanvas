@@ -636,95 +636,6 @@ SvgXDocument fitSvgXToTargetRect(SvgXDocument doc, const SvgXRect& targetCanvasR
     return doc;
 }
 
-bool typstSourceMayDependOnExternalFiles(std::string_view src) noexcept {
-    return src.find("import") != std::string_view::npos ||
-           src.find("include") != std::string_view::npos ||
-           src.find("image") != std::string_view::npos ||
-           src.find("read(") != std::string_view::npos ||
-           src.find("csv(") != std::string_view::npos ||
-           src.find("json(") != std::string_view::npos ||
-           src.find("yaml(") != std::string_view::npos ||
-           src.find("toml(") != std::string_view::npos ||
-           src.find("xml(") != std::string_view::npos;
-}
-
-class TypstSvgXCache {
-public:
-    static TypstSvgXCache& instance() {
-        static TypstSvgXCache cache;
-        return cache;
-    }
-
-    bool tryGet(const std::string& key, SvgXDocument& out) {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto it = map_.find(key);
-        if (it == map_.end()) {
-            return false;
-        }
-        // Touch LRU order
-        auto ordIt = std::find(order_.begin(), order_.end(), key);
-        if (ordIt != order_.end()) {
-            order_.erase(ordIt);
-        }
-        order_.push_back(key);
-        out = it->second;
-        return true;
-    }
-
-    void put(std::string key, const SvgXDocument& doc) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (auto it = map_.find(key); it != map_.end()) {
-            it->second = doc;
-            auto ordIt = std::find(order_.begin(), order_.end(), key);
-            if (ordIt != order_.end()) {
-                order_.erase(ordIt);
-            }
-            order_.push_back(std::move(key));
-            return;
-        }
-        while (map_.size() >= kMaxEntries && !order_.empty()) {
-            map_.erase(order_.front());
-            order_.pop_front();
-        }
-        order_.push_back(key);
-        map_.emplace(std::move(key), doc);
-    }
-
-private:
-    static constexpr std::size_t kMaxEntries = 64;
-    std::mutex mu_;
-    std::deque<std::string> order_;
-    std::unordered_map<std::string, SvgXDocument> map_;
-};
-
-std::string makeTypstStrCacheKey(std::string_view typstUtf8, std::string_view rootDir, int pageIndex) {
-    std::string key;
-    key.reserve(typstUtf8.size() + rootDir.size() + 32);
-    key.append("S|");
-    key.append(std::to_string(pageIndex));
-    key.push_back('|');
-    key.append(rootDir);
-    key.push_back('|');
-    key.append(typstUtf8);
-    return key;
-}
-
-SvgXDocument getOrCompileTypstStringDoc(std::string_view typstUtf8,
-                                        std::string_view rootDir,
-                                        int pageIndex) {
-    if (!typstSourceMayDependOnExternalFiles(typstUtf8)) {
-        const std::string key = makeTypstStrCacheKey(typstUtf8, rootDir, pageIndex);
-        SvgXDocument cached;
-        if (TypstSvgXCache::instance().tryGet(key, cached)) {
-            return cached;
-        }
-        SvgXDocument doc = parseSvgX(compileTypstStrImpl(typstUtf8, rootDir, pageIndex));
-        TypstSvgXCache::instance().put(key, doc);
-        return doc;
-    }
-    return parseSvgX(compileTypstStrImpl(typstUtf8, rootDir, pageIndex));
-}
-
 } // namespace
 
 SvgXDocument createSVGXFromTypst(const SvgXFromTypstDesc& desc) {
@@ -744,7 +655,7 @@ SvgXDocument createSVGXFromTypst(const SvgXFromTypstDesc& desc) {
 
 SvgXDocument createSVGXFromTypstString(const SvgXFromTypstStringDesc& desc) {
     return fitSvgXToTargetRect(
-        getOrCompileTypstStringDoc(desc.typstUtf8, desc.rootDir, desc.pageIndex), desc.targetCanvasRect);
+        parseSvgX(compileTypstStrImpl(desc.typstUtf8, desc.rootDir, desc.pageIndex)), desc.targetCanvasRect);
 }
 
 SvgXDocument createSVGXFromTypstFile(const SvgXFromTypstFileDesc& desc) {

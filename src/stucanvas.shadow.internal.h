@@ -131,7 +131,12 @@ struct StyleData {
     std::optional<ImageFit> imageFit{};
 };
 
+namespace detail {
+[[nodiscard]] std::uint64_t nextShadowElementInstanceId() noexcept;
+} // namespace detail
+
 struct ElementData {
+    std::uint64_t uniqueInstanceId{detail::nextShadowElementInstanceId()};
     ElementKind kind{ElementKind::Container};
     std::string id{};
     std::string key{};
@@ -157,6 +162,7 @@ struct ElementData {
 
     // Math / Typst payload
     std::string typstSource{};
+    bool mathInline{false};
 
     // Stateless Element-level Animation State (evaluated purely at compile time)
     struct WriteAnimState {
@@ -216,6 +222,10 @@ struct ResolvedLengthContext {
     double viewportHeightPx{720.0};
 };
 
+namespace detail {
+struct ImageProbeResult;
+}
+
 struct SolvedNode {
     std::shared_ptr<const ElementData> element{};
     LayoutRect bounds{};
@@ -227,6 +237,7 @@ struct SolvedNode {
     double borderWidthPx{0.0};
     ResolvedTextStyle textStyle{};
     std::shared_ptr<stucanvas::svgx::SvgXDocument> resolvedSvg{};
+    std::shared_ptr<detail::ImageProbeResult> resolvedImage{};
     double intrinsicWidthPx{0.0};
     double intrinsicHeightPx{0.0};
     std::vector<SolvedNode> children{};
@@ -243,6 +254,7 @@ struct ShadowLayoutData {
 
 namespace detail {
 
+[[nodiscard]] std::array<std::uint64_t, 2> measureStyleKey(const ResolvedTextStyle&, const ResolvedLengthContext&);
 [[nodiscard]] double evalLengthPx(const Length& len, const ResolvedLengthContext& ctx) noexcept;
 [[nodiscard]] std::optional<double> evalOptionalLengthPx(const std::optional<Length>& len,
                                                          const ResolvedLengthContext& ctx) noexcept;
@@ -283,6 +295,7 @@ struct ImageProbeResult {
 [[nodiscard]] ImageProbeResult probeImageFile(std::string_view filePath);
 [[nodiscard]] ImageProbeResult probeImageBytes(const std::vector<std::uint8_t>& bytes,
                                                stucanvas::svgx::SvgXImageKind kind);
+void clearGlyphCache() noexcept;
 
 // Layout solver (stucanvas.shadow.layout.cpp)
 [[nodiscard]] std::shared_ptr<ShadowLayoutData> solveShadowTree(const Element& root,

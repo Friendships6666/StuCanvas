@@ -1,5 +1,7 @@
 module;
 
+#include "detail_reflect_hash.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -56,20 +58,14 @@ struct GlyphCacheKey {
     std::uint32_t scaleXBits{0};
     std::uint32_t skewXBits{0};
     std::uint16_t glyphId{0};
+    bool embolden{};
+    bool linearMetrics{};
+    std::uint8_t hinting{};
 
     bool operator==(const GlyphCacheKey&) const = default;
 };
 
-struct GlyphCacheKeyHash {
-    std::size_t operator()(const GlyphCacheKey& k) const noexcept {
-        std::size_t h = static_cast<std::size_t>(k.typefaceId) * 0x9E3779B1U;
-        h ^= static_cast<std::size_t>(k.sizeBits) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-        h ^= static_cast<std::size_t>(k.scaleXBits) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-        h ^= static_cast<std::size_t>(k.skewXBits) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-        h ^= static_cast<std::size_t>(k.glyphId) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-        return h;
-    }
-};
+using GlyphCacheKeyHash = stucanvas::reflect::ReflectStdHash<GlyphCacheKey>;
 
 std::uint32_t floatBits(float v) noexcept {
     std::uint32_t bits = 0;
@@ -173,6 +169,9 @@ std::shared_ptr<const std::vector<SvgXPathSegment>> getCachedGlyphSegments(const
         .scaleXBits = floatBits(font.getScaleX()),
         .skewXBits = floatBits(font.getSkewX()),
         .glyphId = glyphId,
+        .embolden = font.isEmbolden(),
+        .linearMetrics = font.isLinearMetrics(),
+        .hinting = static_cast<std::uint8_t>(font.getHinting()),
     };
 
     {
@@ -190,6 +189,10 @@ std::shared_ptr<const std::vector<SvgXPathSegment>> getCachedGlyphSegments(const
 
     {
         std::lock_guard<std::mutex> lock(engine.cacheMutex);
+        constexpr std::size_t kMaxCachedGlyphs = 16384U;
+        if (engine.glyphCache.size() >= kMaxCachedGlyphs) {
+            engine.glyphCache.clear();
+        }
         auto [it, inserted] = engine.glyphCache.emplace(key, segs);
         return it->second;
     }
@@ -658,6 +661,15 @@ ImageProbeResult probeImageFile(std::string_view filePath) {
         return out;
     }
     return probeImageBytes(bytes, inferImageKind(filePath));
+}
+
+void clearGlyphCache() noexcept {
+    auto& engine = fontEngine();
+    std::unordered_map<GlyphCacheKey, std::shared_ptr<const std::vector<SvgXPathSegment>>, GlyphCacheKeyHash> dropped;
+    {
+        std::lock_guard<std::mutex> lock(engine.cacheMutex);
+        dropped.swap(engine.glyphCache);
+    }
 }
 
 } // namespace stucanvas::shadow::detail

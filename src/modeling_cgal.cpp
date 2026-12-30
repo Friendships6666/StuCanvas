@@ -111,11 +111,22 @@ MeshT makeMesh(const MeshInput& input) {
     return mesh;
 }
 
+// Flat shading and UV seams can split one shell into disconnected faces.
+// Restore only matching, oppositely directed borders before topology operations.
+// Index-addressed queries must keep the original vertex numbering.
+template <class MeshT>
+void stitchSeams(MeshT& mesh) {
+    if (!CGAL::is_closed(mesh)) {
+        PMP::stitch_borders(mesh);
+        mesh.collect_garbage();
+    }
+}
+
 template <class MeshT>
 int exportMesh(const MeshT& mesh, ScMeshBuffer* out) {
     if (out == nullptr) return 1;
-    const auto vertexCount = static_cast<std::uint64_t>(num_vertices(mesh));
-    const auto triangleCount = static_cast<std::uint64_t>(num_faces(mesh));
+    const auto vertexCount = static_cast<std::uint64_t>(mesh.number_of_vertices());
+    const auto triangleCount = static_cast<std::uint64_t>(mesh.number_of_faces());
     if (vertexCount > std::numeric_limits<std::uint32_t>::max()) return 2;
 
     ScMeshBuffer result{};
@@ -196,6 +207,10 @@ extern "C" int sc_cgal_epeck_boolean_mesh3(
     try {
         Mesh a = makeMesh<Mesh>(copyInput(aPositions, aVertexCount, aIndices, aTriangleCount));
         Mesh b = makeMesh<Mesh>(copyInput(bPositions, bVertexCount, bIndices, bTriangleCount));
+        stitchSeams(a);
+        stitchSeams(b);
+        if (!CGAL::is_closed(a) || !CGAL::is_closed(b) ||
+            PMP::does_self_intersect(a) || PMP::does_self_intersect(b)) return 2;
         Mesh result;
         bool success = false;
         if (operation == 0) {
@@ -241,6 +256,7 @@ extern "C" int sc_cgal_remesh_mesh3(
     *outMesh = ScMeshBuffer{};
     try {
         EpickMesh mesh = makeMesh<EpickMesh>(copyInput(positions, vertexCount, indices, triangleCount));
+        stitchSeams(mesh);
         if (!CGAL::is_valid_polygon_mesh(mesh)) return 2;
         PMP::isotropic_remeshing(faces(mesh), targetEdgeLength, mesh,
                                  CGAL::parameters::number_of_iterations(iterations));
@@ -263,6 +279,7 @@ extern "C" int sc_cgal_smooth_mesh3(
     *outMesh = ScMeshBuffer{};
     try {
         EpickMesh mesh = makeMesh<EpickMesh>(copyInput(positions, vertexCount, indices, triangleCount));
+        stitchSeams(mesh);
         if (!CGAL::is_valid_polygon_mesh(mesh)) return 2;
         const std::uint32_t scaledIters = static_cast<std::uint32_t>(
             std::max<double>(1.0, std::round(static_cast<double>(iterations) * std::clamp(timeStep, 0.05, 10.0))));
@@ -321,6 +338,7 @@ extern "C" int sc_cgal_simplify_mesh3(
     *outMesh = ScMeshBuffer{};
     try {
         EpickMesh mesh = makeMesh<EpickMesh>(copyInput(positions, vertexCount, indices, triangleCount));
+        stitchSeams(mesh);
         if (!CGAL::is_valid_polygon_mesh(mesh)) return 2;
         CGAL::Surface_mesh_simplification::Edge_count_ratio_stop_predicate<EpickMesh> stop(targetEdgeRatio);
         CGAL::Surface_mesh_simplification::edge_collapse(mesh, stop);
@@ -341,6 +359,7 @@ extern "C" int sc_cgal_fill_holes_mesh3(
     *outMesh = ScMeshBuffer{};
     try {
         EpickMesh mesh = makeMesh<EpickMesh>(copyInput(positions, vertexCount, indices, triangleCount));
+        stitchSeams(mesh);
         if (!CGAL::is_valid_polygon_mesh(mesh)) return 2;
         for (const auto h : halfedges(mesh)) {
             if (is_border(h, mesh)) {
@@ -366,6 +385,7 @@ extern "C" int sc_cgal_keep_largest_mesh3(
     *outMesh = ScMeshBuffer{};
     try {
         EpickMesh mesh = makeMesh<EpickMesh>(copyInput(positions, vertexCount, indices, triangleCount));
+        stitchSeams(mesh);
         if (!CGAL::is_valid_polygon_mesh(mesh)) return 2;
         PMP::keep_largest_connected_components(mesh, 1);
         mesh.collect_garbage();
@@ -383,7 +403,8 @@ extern "C" int sc_cgal_measure_mesh3(
     double* outVolume, double* outSurfaceArea) {
     if (outVolume == nullptr || outSurfaceArea == nullptr) return 1;
     try {
-        const EpickMesh mesh = makeMesh<EpickMesh>(copyInput(positions, vertexCount, indices, triangleCount));
+        EpickMesh mesh = makeMesh<EpickMesh>(copyInput(positions, vertexCount, indices, triangleCount));
+        stitchSeams(mesh);
         if (!CGAL::is_valid_polygon_mesh(mesh)) return 2;
         *outSurfaceArea = PMP::area(mesh);
         *outVolume = CGAL::is_closed(mesh) ? PMP::volume(mesh) : 0.0;
@@ -443,14 +464,14 @@ extern "C" int sc_cgal_subdivide_loop_mesh3(
     const double* positions, std::uint64_t vertexCount,
     const std::uint32_t* indices, std::uint64_t triangleCount,
     std::uint32_t iterations, ScMeshBuffer* outMesh) {
-    if (outMesh == nullptr) return 1;
+    if (outMesh == nullptr || iterations == 0U || iterations > 4U) return 1;
     *outMesh = ScMeshBuffer{};
     try {
         EpickMesh mesh = makeMesh<EpickMesh>(copyInput(positions, vertexCount, indices, triangleCount));
+        stitchSeams(mesh);
         if (!CGAL::is_valid_polygon_mesh(mesh)) return 2;
-        const unsigned int steps = std::clamp(iterations, 1U, 4U);
         CGAL::Subdivision_method_3::Loop_subdivision(
-            mesh, CGAL::parameters::number_of_iterations(steps));
+            mesh, CGAL::parameters::number_of_iterations(static_cast<unsigned int>(iterations)));
         mesh.collect_garbage();
         return exportMesh(mesh, outMesh);
     } catch (...) {
@@ -484,33 +505,46 @@ struct MorphOperand {
 bool buildMorphOperand(const double* pos, std::uint64_t vCnt,
                        const std::uint32_t* idx, std::uint64_t tCnt,
                        MorphOperand& op) {
-    op.triangles.reserve(static_cast<std::size_t>(tCnt));
-    for (std::uint64_t ti = 0; ti < tCnt; ++ti) {
-        const std::uint32_t i0 = idx[ti * 3U + 0];
-        const std::uint32_t i1 = idx[ti * 3U + 1];
-        const std::uint32_t i2 = idx[ti * 3U + 2];
-        if (i0 >= vCnt || i1 >= vCnt || i2 >= vCnt) continue;
-        const EpickPoint p0(pos[i0 * 3U + 0], pos[i0 * 3U + 1], pos[i0 * 3U + 2]);
-        const EpickPoint p1(pos[i1 * 3U + 0], pos[i1 * 3U + 1], pos[i1 * 3U + 2]);
-        const EpickPoint p2(pos[i2 * 3U + 0], pos[i2 * 3U + 1], pos[i2 * 3U + 2]);
-        const EpickTriangle tri(p0, p1, p2);
-        if (!tri.is_degenerate()) {
-            op.triangles.push_back(tri);
+    bool builtManifold = false;
+    try {
+        op.mesh = makeMesh<EpickMesh>(copyInput(pos, vCnt, idx, tCnt));
+        stitchSeams(op.mesh);
+        builtManifold = CGAL::is_valid_polygon_mesh(op.mesh) && CGAL::is_closed(op.mesh);
+    } catch (const std::invalid_argument&) {
+        builtManifold = false;
+    }
+    if (builtManifold) {
+        // Degenerate primitives violate the AABB distance query preconditions.
+        for (auto f:op.mesh.faces()) {
+            const auto h=op.mesh.halfedge(f);
+            if (CGAL::collinear(op.mesh.point(op.mesh.source(h)),op.mesh.point(op.mesh.target(h)),
+                                op.mesh.point(op.mesh.target(op.mesh.next(h))))) return false;
         }
-    }
-    if (op.triangles.empty()) {
-        return false;
-    }
-
-    op.mesh = makeMesh<EpickMesh>(copyInput(pos, vCnt, idx, tCnt));
-    if (CGAL::is_valid_polygon_mesh(op.mesh) && CGAL::is_closed(op.mesh)) {
         op.isClosedManifold = true;
         op.faceTree = std::make_unique<FaceTree>(faces(op.mesh).first, faces(op.mesh).second, op.mesh);
         op.faceTree->accelerate_distance_queries();
         op.sideTest = std::make_unique<CGAL::Side_of_triangle_mesh<EpickMesh, CGAL::Epick>>(*op.faceTree);
         op.bbox = op.faceTree->bbox();
     } else {
-        op.isClosedManifold = false;
+        op.mesh.clear();
+        op.triangles.reserve(static_cast<std::size_t>(tCnt));
+        for (std::uint64_t ti = 0; ti < tCnt; ++ti) {
+            const std::uint32_t i0 = idx[ti * 3U + 0];
+            const std::uint32_t i1 = idx[ti * 3U + 1];
+            const std::uint32_t i2 = idx[ti * 3U + 2];
+            if (i0 >= vCnt || i1 >= vCnt || i2 >= vCnt) continue;
+            const EpickPoint p0(pos[i0 * 3U + 0], pos[i0 * 3U + 1], pos[i0 * 3U + 2]);
+            const EpickPoint p1(pos[i1 * 3U + 0], pos[i1 * 3U + 1], pos[i1 * 3U + 2]);
+            const EpickPoint p2(pos[i2 * 3U + 0], pos[i2 * 3U + 1], pos[i2 * 3U + 2]);
+            const EpickTriangle tri(p0, p1, p2);
+            if (!tri.is_degenerate()) {
+                op.triangles.push_back(tri);
+            }
+        }
+        if (op.triangles.empty()) {
+            return false;
+        }
+
         op.triTree = std::make_unique<TriTree>(op.triangles.begin(), op.triangles.end());
         op.triTree->accelerate_distance_queries();
         op.bbox = op.triTree->bbox();
@@ -565,22 +599,36 @@ extern "C" int sc_cgal_morph_mesh3(
             return 2;
         }
 
-        const auto& bbA = opA.bbox;
-        const auto& bbB = opB.bbox;
-        const double minX = std::min(bbA.xmin(), bbB.xmin());
-        const double minY = std::min(bbA.ymin(), bbB.ymin());
-        const double minZ = std::min(bbA.zmin(), bbB.zmin());
-        const double maxX = std::max(bbA.xmax(), bbB.xmax());
-        const double maxY = std::max(bbA.ymax(), bbB.ymax());
-        const double maxZ = std::max(bbA.zmax(), bbB.zmax());
-        const double maxExtent = std::max({maxX - minX, maxY - minY, maxZ - minZ, 1e-4});
-        const double edgeLen = (voxelEdgeLength > 0.0) ? voxelEdgeLength : (maxExtent / 42.0);
-        const double openShellHalfThick = std::max(edgeLen * 1.35, maxExtent * 0.015);
-        const double pad = edgeLen * 2.5 + openShellHalfThick;
-
+        const auto extent=[](const CGAL::Bbox_3& b) {
+            return std::max({b.xmax()-b.xmin(),b.ymax()-b.ymin(),b.zmax()-b.zmin()});
+        };
+        // Sample resolution and open-surface thickness depend on object size,
+        // never on the empty distance between the operands.
+        const double maxExtent=std::max({extent(opA.bbox),extent(opB.bbox),1e-4});
+        const double edgeLen=voxelEdgeLength>0 ? voxelEdgeLength : maxExtent/42.0;
+        const double openShellHalfThick=std::max(edgeLen*1.35,maxExtent*0.015);
+        auto support=[&](const MorphOperand& op) {
+            const auto& b=op.bbox;
+            const double r=op.isClosedManifold ? 0 : openShellHalfThick;
+            return CGAL::Bbox_3(b.xmin()-r,b.ymin()-r,b.zmin()-r,b.xmax()+r,b.ymax()+r,b.zmax()+r);
+        };
+        const auto a=support(opA), b=support(opB);
+        // The SDF is non-positive outside each support. Within either box
+        // the other field is at most -gap. Bound the possible positive term
+        // by the inradius of the box before allocating the level-set grid.
+        const double gap=std::max({0.,a.xmin()-b.xmax(),b.xmin()-a.xmax(),
+            a.ymin()-b.ymax(),b.ymin()-a.ymax(),a.zmin()-b.zmax(),b.zmin()-a.zmax()});
+        const auto inradius=[](const CGAL::Bbox_3& box) {
+            return 0.5*std::min({box.xmax()-box.xmin(),box.ymax()-box.ymin(),box.zmax()-box.zmin()});
+        };
+        const bool useA=(1-alpha)*inradius(a)>alpha*gap;
+        const bool useB=alpha*inradius(b)>(1-alpha)*gap;
+        if (!useA && !useB) return 0;
+        const auto domain=useA && useB ? a+b : (useA ? a : b);
+        const double pad=edgeLen*2.5;
         manifold::Box bounds(
-            manifold::vec3(minX - pad, minY - pad, minZ - pad),
-            manifold::vec3(maxX + pad, maxY + pad, maxZ + pad));
+            manifold::vec3(domain.xmin()-pad,domain.ymin()-pad,domain.zmin()-pad),
+            manifold::vec3(domain.xmax()+pad,domain.ymax()+pad,domain.zmax()+pad));
 
         auto evalSignedDist = [openShellHalfThick](const MorphOperand& op, const EpickPoint& q) -> double {
             if (op.isClosedManifold) {
@@ -602,9 +650,8 @@ extern "C" int sc_cgal_morph_mesh3(
             },
             bounds, edgeLen, 0.0, -1.0, true);
 
-        if (morphed.Status() != manifold::Manifold::Error::NoError || morphed.NumTri() == 0) {
-            return 3;
-        }
+        if (morphed.Status() != manifold::Manifold::Error::NoError) return 3;
+        if (morphed.IsEmpty()) return 0;
         const manifold::MeshGL64 mgl = morphed.GetMeshGL64();
         const std::size_t vCount = mgl.NumVert();
         const std::size_t tCount = mgl.NumTri();
@@ -645,7 +692,11 @@ extern "C" int sc_cgal_offset_mesh3(
         const double maxExtent = std::max({bb.xmax() - bb.xmin(), bb.ymax() - bb.ymin(), bb.zmax() - bb.zmin(), 1e-4});
         const double edgeLen = (voxelEdgeLength > 0.0) ? voxelEdgeLength : (maxExtent / 42.0);
         const double openShellHalfThick = std::max(edgeLen * 1.35, maxExtent * 0.015);
-        const double pad = std::abs(offset) + edgeLen * 2.5 + openShellHalfThick;
+        const double radius=op.isClosedManifold
+            ? 0.5*std::min({bb.xmax()-bb.xmin(),bb.ymax()-bb.ymin(),bb.zmax()-bb.zmin()})
+            : openShellHalfThick;
+        if (offset<=-radius) return 0;
+        const double pad=std::max(0.,offset)+edgeLen*2.5+(op.isClosedManifold ? 0 : openShellHalfThick);
 
         manifold::Box bounds(
             manifold::vec3(bb.xmin() - pad, bb.ymin() - pad, bb.zmin() - pad),
@@ -665,9 +716,8 @@ extern "C" int sc_cgal_offset_mesh3(
             },
             bounds, edgeLen, 0.0, -1.0, true);
 
-        if (res.Status() != manifold::Manifold::Error::NoError || res.NumTri() == 0) {
-            return 3;
-        }
+        if (res.Status() != manifold::Manifold::Error::NoError) return 3;
+        if (res.IsEmpty()) return 0;
         const manifold::MeshGL64 mgl = res.GetMeshGL64();
         const std::size_t vCount = mgl.NumVert();
         const std::size_t tCount = mgl.NumTri();
@@ -707,7 +757,30 @@ extern "C" int sc_cgal_shell_mesh3(
         const auto bb = op.isClosedManifold ? op.faceTree->bbox() : op.triTree->bbox();
         const double maxExtent = std::max({bb.xmax() - bb.xmin(), bb.ymax() - bb.ymin(), bb.zmax() - bb.zmin(), 1e-4});
         const double edgeLen = (voxelEdgeLength > 0.0) ? voxelEdgeLength : (maxExtent / 44.0);
-        const double pad = thickness + edgeLen * 2.5;
+        // For a solid, extract only the eroded core. Sampling both surfaces
+        // in one field can miss the whole wall when thickness < voxel size.
+        // Keep the original outer boundary and subtract the core afterwards.
+        manifold::Manifold outer;
+        if (op.isClosedManifold) {
+            if (PMP::does_self_intersect(op.mesh)) return 2;
+            PMP::orient_to_bound_a_volume(op.mesh);
+            if (thickness>=0.5*std::min({bb.xmax()-bb.xmin(),bb.ymax()-bb.ymin(),bb.zmax()-bb.zmin()}))
+                return exportMesh(op.mesh,outMesh);
+            manifold::MeshGL64 gl;
+            gl.numProp=3;
+            gl.vertProperties.reserve(3*op.mesh.number_of_vertices());
+            gl.triVerts.reserve(3*op.mesh.number_of_faces());
+            for (auto v:op.mesh.vertices()) {
+                const auto& p=op.mesh.point(v);
+                gl.vertProperties.insert(gl.vertProperties.end(),{p.x(),p.y(),p.z()});
+            }
+            for (auto f:op.mesh.faces())
+                for (auto v:CGAL::vertices_around_face(op.mesh.halfedge(f),op.mesh))
+                    gl.triVerts.push_back(v.idx());
+            outer=manifold::Manifold(gl);
+            if (outer.Status()!=manifold::Manifold::Error::NoError) return 2;
+        }
+        const double pad=(op.isClosedManifold ? 0 : thickness*0.5)+edgeLen*2.5;
 
         manifold::Box bounds(
             manifold::vec3(bb.xmin() - pad, bb.ymin() - pad, bb.zmin() - pad),
@@ -720,14 +793,18 @@ extern "C" int sc_cgal_shell_mesh3(
                     const double d = std::sqrt(std::max(0.0, op.faceTree->squared_distance(q)));
                     const auto side = (*op.sideTest)(q);
                     const double s = (side == CGAL::ON_BOUNDED_SIDE || side == CGAL::ON_BOUNDARY) ? d : -d;
-                    // Shell: inside original (s >= 0) AND outside shrunk core (s <= thickness)
-                    return std::min(s, thickness - s);
+                    return s-thickness;
                 }
                 const double d = std::sqrt(std::max(0.0, op.triTree->squared_distance(q)));
                 return (0.5 * thickness) - d;
             },
             bounds, edgeLen, 0.0, -1.0, true);
 
+        if (res.Status()!=manifold::Manifold::Error::NoError) return 3;
+        if (op.isClosedManifold) {
+            if (res.IsEmpty()) return exportMesh(op.mesh,outMesh);
+            res=outer-res;
+        }
         if (res.Status() != manifold::Manifold::Error::NoError || res.NumTri() == 0) {
             return 3;
         }
@@ -826,17 +903,10 @@ extern "C" int sc_cgal_platonic_mesh3(
                 EpickPoint(cx - s, cy + s, cz - s),
                 EpickPoint(cx + s, cy - s, cz - s), sm);
         } else if (kind == 1) {
-            // Hexahedron (Cube)
+            // Hexahedron (Cube) via CGAL::Bbox_3 overload (guarantees exact CGAL vertex ordering)
             const double s = r / std::sqrt(3.0);
             CGAL::make_hexahedron(
-                EpickPoint(cx - s, cy - s, cz - s),
-                EpickPoint(cx + s, cy - s, cz - s),
-                EpickPoint(cx + s, cy + s, cz - s),
-                EpickPoint(cx - s, cy + s, cz - s),
-                EpickPoint(cx - s, cy - s, cz + s),
-                EpickPoint(cx + s, cy - s, cz + s),
-                EpickPoint(cx + s, cy + s, cz + s),
-                EpickPoint(cx - s, cy + s, cz + s), sm);
+                CGAL::Bbox_3(cx - s, cy - s, cz - s, cx + s, cy + s, cz + s), sm);
         } else if (kind == 2) {
             // Octahedron via CGAL::make_regular_prism? No, clean 6-vertex octahedron via Surface_mesh
             const auto v0 = sm.add_vertex(EpickPoint(cx + r, cy, cz));
@@ -886,28 +956,11 @@ extern "C" int sc_cgal_platonic_mesh3(
             return 2;
         }
         CGAL::Polygon_mesh_processing::triangulate_faces(sm);
-        const std::size_t vCount = sm.number_of_vertices();
-        const std::size_t tCount = sm.number_of_faces();
-        outMesh->positions_xyz = new double[vCount * 3U];
-        outMesh->triangle_indices = new std::uint32_t[tCount * 3U];
-        std::vector<std::uint32_t> remap(vCount, 0U);
-        std::uint32_t nextIdx = 0;
-        for (const auto vh : sm.vertices()) {
-            const auto& p = sm.point(vh);
-            outMesh->positions_xyz[nextIdx * 3U + 0] = p.x();
-            outMesh->positions_xyz[nextIdx * 3U + 1] = p.y();
-            outMesh->positions_xyz[nextIdx * 3U + 2] = p.z();
-            remap[vh.idx()] = nextIdx++;
+        if (CGAL::is_closed(sm)) {
+            CGAL::Polygon_mesh_processing::orient_to_bound_a_volume(sm);
         }
-        std::size_t ti = 0;
-        for (const auto fh : sm.faces()) {
-            for (const auto vh : CGAL::vertices_around_face(sm.halfedge(fh), sm)) {
-                outMesh->triangle_indices[ti++] = remap[vh.idx()];
-            }
-        }
-        outMesh->vertex_count = static_cast<std::uint64_t>(vCount);
-        outMesh->triangle_count = static_cast<std::uint64_t>(tCount);
-        return 0;
+        sm.collect_garbage();
+        return exportMesh(sm, outMesh);
     } catch (...) {
         clearOutput(outMesh);
         return 3;
@@ -959,7 +1012,9 @@ extern "C" int sc_cgal_alpha_wrap_mesh3(
     double relative_alpha, double relative_offset,
     ScMeshBuffer* out_mesh) {
     clearOutput(out_mesh);
-    if (out_mesh == nullptr || vertex_count == 0 || triangle_count == 0) return 1;
+    if (out_mesh == nullptr || vertex_count == 0 || triangle_count == 0 ||
+        !std::isfinite(relative_alpha) || !std::isfinite(relative_offset) ||
+        !(relative_alpha > 0.0) || !(relative_offset > 0.0)) return 1;
     try {
         const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
         std::vector<EpickPoint> pts;
@@ -1056,12 +1111,16 @@ extern "C" int sc_cgal_clip_plane_mesh3(
     std::uint8_t close_clip,
     ScMeshBuffer* out_mesh) {
     clearOutput(out_mesh);
-    if (out_mesh == nullptr || vertex_count == 0 || triangle_count == 0) return 1;
+    if (out_mesh == nullptr || vertex_count == 0 || triangle_count == 0 ||
+        !std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz) ||
+        !std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) return 1;
     const double nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
     if (!(nlen > 1e-12)) return 1;
     try {
         const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
         Mesh sm = makeMesh<Mesh>(input);
+        stitchSeams(sm);
+        if (PMP::does_self_intersect(sm)) return 2;
         const Kernel::Plane_3 plane(
             Point(ox, oy, oz),
             Kernel::Vector_3(nx / nlen, ny / nlen, nz / nlen));
@@ -1069,7 +1128,8 @@ extern "C" int sc_cgal_clip_plane_mesh3(
             sm, plane,
             CGAL::parameters::clip_volume(close_clip != 0U)
                 .use_compact_clipper(true));
-        if (!ok || sm.is_empty()) return 3;
+        if (!ok) return 3;
+        if (sm.number_of_faces()==0) return 0;
         sm.collect_garbage();
         if (!CGAL::is_triangle_mesh(sm)) PMP::triangulate_faces(sm);
         if (close_clip != 0U && CGAL::is_closed(sm)) {
@@ -1097,16 +1157,41 @@ extern "C" int sc_cgal_clip_mesh_by_mesh3(
         const auto inB = copyInput(b_positions_xyz, b_vertex_count, b_triangle_indices, b_triangle_count);
         Mesh smA = makeMesh<Mesh>(inA);
         Mesh smB = makeMesh<Mesh>(inB);
+        stitchSeams(smA);
+        stitchSeams(smB);
+        if (!CGAL::is_closed(smB) || PMP::does_self_intersect(smA) ||
+            PMP::does_self_intersect(smB)) return 2;
         const bool ok = PMP::clip(
             smA, smB,
             CGAL::parameters::clip_volume(close_clip != 0U));
-        if (!ok || smA.is_empty()) return 3;
+        if (!ok) return 3;
+        if (smA.number_of_faces()==0) return 0;
         smA.collect_garbage();
         if (!CGAL::is_triangle_mesh(smA)) PMP::triangulate_faces(smA);
         if (close_clip != 0U && CGAL::is_closed(smA)) {
             PMP::orient_to_bound_a_volume(smA);
         }
         return exportMesh(smA, out_mesh);
+    } catch (...) {
+        clearOutput(out_mesh);
+        return 3;
+    }
+}
+
+extern "C" int sc_cgal_orient_outward_mesh3(
+    const double* positions_xyz, std::uint64_t vertex_count,
+    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
+    ScMeshBuffer* out_mesh) {
+    clearOutput(out_mesh);
+    if (out_mesh == nullptr || vertex_count == 0 || triangle_count == 0) return 1;
+    try {
+        const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
+        EpickMesh sm = makeCleanEpickMesh(input);
+        stitchSeams(sm);
+        if (!CGAL::is_valid_polygon_mesh(sm) || !CGAL::is_closed(sm)) return 2;
+        PMP::orient_to_bound_a_volume(sm);
+        sm.collect_garbage();
+        return exportMesh(sm, out_mesh);
     } catch (...) {
         clearOutput(out_mesh);
         return 3;
@@ -1123,6 +1208,7 @@ extern "C" int sc_cgal_tangential_relax_mesh3(
     try {
         const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
         EpickMesh sm = makeCleanEpickMesh(input);
+        stitchSeams(sm);
         PMP::tangential_relaxation(
             sm, CGAL::parameters::number_of_iterations(std::max<std::uint32_t>(1U, iterations)));
         return exportMesh(sm, out_mesh);
@@ -1157,10 +1243,12 @@ extern "C" int sc_cgal_signed_distance_mesh3(
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
     double px, double py, double pz,
     std::uint8_t* out_inside, double* out_signed_distance) {
-    if (vertex_count == 0 || triangle_count == 0) return 1;
+    if (vertex_count == 0 || triangle_count == 0 ||
+        !std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) return 1;
     try {
         const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
         EpickMesh sm = makeCleanEpickMesh(input);
+        stitchSeams(sm);
         using Primitive = CGAL::AABB_face_graph_triangle_primitive<EpickMesh>;
         using Traits = CGAL::AABB_traits_3<EpickKernel, Primitive>;
         using Tree = CGAL::AABB_tree<Traits>;
@@ -1208,7 +1296,8 @@ extern "C" int sc_cgal_geodesic_distances_mesh3(
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
     double sx, double sy, double sz,
     float* out_distances) {
-    if (out_distances == nullptr || vertex_count == 0 || triangle_count == 0) return 1;
+    if (out_distances == nullptr || vertex_count == 0 || triangle_count == 0 ||
+        !std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) return 1;
     try {
         const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
         EpickMesh sm = makeMesh<EpickMesh>(input);
@@ -1286,6 +1375,7 @@ extern "C" int sc_cgal_split_components_mesh3(
     try {
         const auto input = copyInput(positions_xyz, vertex_count, triangle_indices, triangle_count);
         EpickMesh sm = makeCleanEpickMesh(input);
+        stitchSeams(sm);
         std::vector<EpickMesh> parts;
         PMP::split_connected_components(sm, parts);
         if (parts.empty()) return 0;

@@ -1,5 +1,6 @@
 module;
 
+#include "detail_reflect_hash.h"
 #include "utils/pinned_vector.hpp"
 #include <boost/unordered/unordered_flat_map.hpp>
 
@@ -37,10 +38,7 @@ std::uint8_t floatToByte(float v) noexcept {
 }
 
 bool texturesEqual(const TextureAsset& a, const TextureAsset& b) noexcept {
-    return a.width == b.width && a.height == b.height && a.format == b.format &&
-           a.wrapU == b.wrapU && a.wrapV == b.wrapV &&
-           a.minFilter == b.minFilter && a.magFilter == b.magFilter &&
-           a.rgbaBytes == b.rgbaBytes && a.floatPixels == b.floatPixels;
+    return stucanvas::reflect::equalExcluding<"id", "contentHash">(a, b);
 }
 
 template <typename T>
@@ -151,26 +149,10 @@ ArtStore& ArtStore::operator=(ArtStore&& other) noexcept {
 namespace {
 
 std::uint64_t computeTextureContentHash(const TextureAsset& tex) noexcept {
-    auto fnv1a = [](const void* data, std::size_t bytes, std::uint64_t seed) noexcept {
-        const auto* p = static_cast<const std::uint8_t*>(data);
-        std::uint64_t h = seed;
-        for (std::size_t i = 0; i < bytes; ++i) {
-            h ^= p[i];
-            h *= 1099511628211ULL;
-        }
-        return h;
-    };
-    const std::uint8_t fmt = static_cast<std::uint8_t>(tex.format);
-    std::uint64_t h = 14695981039346656037ULL;
-    h = fnv1a(&tex.width, sizeof(tex.width), h);
-    h = fnv1a(&tex.height, sizeof(tex.height), h);
-    h = fnv1a(&fmt, sizeof(fmt), h);
-    if (!tex.floatPixels.empty()) {
-        h = fnv1a(tex.floatPixels.data(), tex.floatPixels.size() * sizeof(float), h);
-    } else {
-        h = fnv1a(tex.rgbaBytes.data(), tex.rgbaBytes.size(), h);
-    }
-    return h != 0 ? h : 1ULL;
+    stucanvas::reflect::ReflectHasher h;
+    h.addExcluding<"id", "contentHash">(tex);
+    const std::uint64_t digest = h.finish64();
+    return digest != 0ULL ? digest : 1ULL;
 }
 
 } // namespace

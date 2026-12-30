@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Discover the checked-out StuCanvas C++23 API. JSON on stdout, no build required."""
+"""Discover the checked-out StuCanvas C++26 API via compiler-reflected api/api.json. JSON on stdout, no build required."""
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
+import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
-from functools import lru_cache
 from pathlib import Path
 from textwrap import indent
 
-from scripts.ai_symbols import declarations
-
 ROOT = Path(__file__).resolve().parent
-CPPM_FILES = sorted(ROOT.glob("src/*.cppm"))
 RECIPES = []
 
 
@@ -1064,6 +1064,49 @@ return panel.toSvgX2d({.widthPx = 1280.0, .heightPx = 420.0}).document().nodeCou
 )
 
 recipe(
+    "raw_geometry_construction",
+    "modeling",
+    "modeling+raw",
+    "mesh+volume+brep+svgx",
+    "裸构造（Raw Construction）：手写裸几何数据直接构造 Mesh3d / Volume3d / Brep3d / SvgX2d 并无缝接入 FBIP 链式变换",
+    "raw|fromRaw|裸构造|手写几何|mesh|volume|brep|svgx|nurbs|voxel|polygon|segments|fbip|RawMesh3dDesc|RawVolume3dDesc|RawBrep3dDesc|RawSvgX2dDesc",
+    "RawMesh3dDesc RawVolume3dDesc RawVolumeVoxel RawBrep3dDesc RawBrepFaceDesc RawSvgX2dDesc RawSvgXPathDesc Mesh3d::fromRaw Volume3d::fromRaw Brep3d::fromRaw SvgX2d::fromRaw",
+    "modeling svgx",
+    """auto mesh = Mesh3d::fromRaw({
+    .positions = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}},
+    .polygons = {{0, 1, 2, 3}},
+    .uvs = {0.f, 0.f, 1.f, 0.f, 1.f, 1.f, 0.f, 1.f},
+}).translate({0.0, 0.0, 0.5});
+
+auto vol = Volume3d::fromRaw({
+    .width = 8, .height = 8, .depth = 8,
+    .boundsMin = {-1.0, -1.0, -1.0},
+    .boundsMax = {1.0, 1.0, 1.0},
+    .sparseVoxels = {{3, 3, 3, 1.0f, 800.0f, 0.6f}, {4, 4, 4, 0.8f}},
+}).smooth(1, 1);
+
+auto brep = Brep3d::fromRaw({
+    .vertices = {{0,0,0}, {1,0,0}, {0,1,0}, {0,0,1}},
+    .faces = {{0, 2, 1}, {0, 1, 3}, {1, 2, 3}, {2, 0, 3}},
+    .makeSolid = true,
+}).scale(1.5);
+
+auto svg = SvgX2d::fromRaw({
+    .width = 200.0, .height = 200.0,
+    .paths = {{
+        .id = "tri",
+        .points = {{20.0, 180.0}, {100.0, 20.0}, {180.0, 180.0}},
+        .closed = true,
+        .fillColor = SvgXColor{56, 189, 248, 255},
+        .strokeColor = SvgXColor{255, 255, 255, 255},
+        .strokeWidth = 3.0,
+    }},
+}).translate({10.0, 10.0});
+return (mesh.empty() || vol.empty() || brep.empty() || svg.document().nodeCount() == 0) ? 1 : 0;""",
+    "All four core modeling types (Mesh3d, Volume3d, Brep3d, SvgX2d) support designated-initializer fromRaw(...) construction with full FBIP chaining.",
+)
+
+recipe(
     "shadow_graph_theory",
     "2d",
     "shadow+graph",
@@ -1246,18 +1289,233 @@ return crank.empty() || gears.empty() || fourBar.empty() || pulley.empty();""",
     "100% native Project Chrono 10.0.0 (RTLD_LOCAL plugin) and Jolt Physics constraints; zero hand-written constraint solvers.",
 )
 
+recipe(
+    "vector_modeling_viz_factory_and_shadow_inline_math",
+    "render",
+    "vector+charts+primitives+math",
+    "vector+shadow+typst",
+    "Vector 通用 2D/3D 建模与科学可视化工厂（圆/弧/弹簧/标注/热力图/等值线/直方图/箱线图/极坐标/雷达图）+ Shadow 单行 Typst 轮廓公式",
+    "vector|circle|arc|rect|polygon|line|spring|torsionSpring|dimension|planeGrid|vectorArrows|heatmap2d|contourPlot2d|histogram|boxPlot|polarPlot|radarChart|InlineMath|compileTypstMathOutlines|建模工厂|弹簧|尺寸标注|等值线|直方图|极坐标|雷达图|单行公式|数学轮廓",
+    "Vector::circle Vector::arc Vector::rect Vector::polygon Vector::line Vector::spring Vector::torsionSpring Vector::dimension Vector::planeGrid Vector::vectorArrows Vector::heatmap2d Vector::contourPlot2d Vector::histogram Vector::boxPlot Vector::polarPlot Vector::radarChart InlineMath compileTypstMathOutlines",
+    "modeling shadow",
+    """auto wheel = Vector::circle({.radiusMeters = 0.8, .innerRadiusMeters = 0.25, .spokeCount = 6U});
+auto arcArrow = Vector::arc({.radiusMeters = 1.0, .startAngleDeg = 10.0, .endAngleDeg = 140.0, .arrowEnd = true});
+auto coil = Vector::spring({.startMeters = {-1.5, 0.0, 0.0}, .endMeters = {1.5, 0.0, 0.0}, .coils = 8U});
+auto hist = Vector::histogram({.samples = {1.0, 1.5, 2.0, 2.2, 2.5, 3.0, 3.8}, .binCount = 5U});
+auto formulaOutlines = stucanvas::shadow::compileTypstMathOutlines("I = sum_(i=1)^n m_i r_i^2", 28.0);
+auto hud = stucanvas::shadow::Row(
+    stucanvas::shadow::Text("Formula: "),
+    stucanvas::shadow::InlineMath("E_k = 1/2 I omega^2")
+).toSvgXDocument();
+return wheel.empty() || arcArrow.empty() || coil.empty() || hist.empty() || formulaOutlines.width <= 0.0 || hud.width <= 0.0;""",
+    "Zero scene-specific boilerplate: all Vector primitives work in any 3D plane (default XY), and Shadow InlineMath extracts tight-bounded Typst vector outlines with process-local caching.",
+)
+
+recipe(
+    "storm_calculix_full_industrial_fea",
+    "storm",
+    "fea+buckling+dynamic+thermal+contact+shell+beam+fsi",
+    "calculix+openfoam",
+    "Storm CalculiX 2.23 全套工业有限元（屈曲/瞬态动力学/简谐扫频/热传导与热力耦合/多体接触与预紧力/超弹性与碳纤维各向异性/六面体与壳梁单元/离心力气压与OpenFOAM流固耦合）",
+    "storm|fea|calculix|buckle|buckling|dynamic|transient|harmonic|steady state|heat transfer|thermal|film|radiate|contact|tie|pretension|arruda boyce|orthotropic|carbon fiber|creep|hex|c3d20r|shell|s8r|beam|b32|rigid body|centrifugal|pressure|symmetry|mpc|fsi|openfoam|屈曲|瞬态动力学|扫频|热传导|热力耦合|接触|预紧力|碳纤维|各向异性|蠕变|六面体|壳单元|梁单元|离心力|气压|流固耦合",
+    "FeaScene3D::withHexBoxMesh FeaScene3D::withShellGridMesh FeaScene3D::withBeamChain FeaScene3D::addPart FeaScene3D::withDynamicTime FeaScene3D::withHarmonicSweep FeaScene3D::withCentrifugalLoad FeaScene3D::withPressureBox FeaScene3D::withSymmetryPlane FeaScene3D::withRigidBodyBox FeaScene3D::withMpcEquation FeaScene3D::withTemperatureBox FeaScene3D::withConvectionFilmBox FeaScene3D::withRadiationBox FeaScene3D::withTieContact FeaScene3D::withSurfaceContact FeaScene3D::withPretensionBox FeaScene3D::withFluidLoadFromOpenFoam FeaAnalysisKind FeaMaterialKind",
+    "storm",
+    """auto hexRes = FeaScene3D{}
+    .withHexBoxMesh(4, 2, 2, {0.0, -0.05, -0.05}, {1.0, 0.05, 0.05}, true)
+    .withMaterialPreset(FeaMaterialPreset::CarbonFiberComposite)
+    .withFixedBox({-0.01, -0.1, -0.1}, {0.01, 0.1, 0.1})
+    .withPressureBox({0.0, 0.04, -0.1}, {1.0, 0.06, 0.1}, {0.0, 1.0, 0.0}, 50000.0)
+    .solve();
+auto buckle = FeaScene3D{}
+    .withBoxMesh(6, 2, 2, {0.0, -0.02, -0.02}, {1.0, 0.02, 0.02})
+    .withMaterialPreset(FeaMaterialPreset::SteelA36)
+    .withAnalysis(FeaAnalysisKind::Buckling)
+    .withFixedBox({-0.01, -0.05, -0.05}, {0.01, 0.05, 0.05})
+    .withForceBox({0.99, -0.05, -0.05}, {1.01, 0.05, 0.05}, {-1000.0, 0.0, 0.0})
+    .solve();
+auto thermal = FeaScene3D{}
+    .withHexBoxMesh(4, 2, 2, {0.0, 0.0, 0.0}, {0.2, 0.05, 0.05}, false)
+    .withMaterialPreset(FeaMaterialPreset::Aluminum6061)
+    .withAnalysis(FeaAnalysisKind::HeatTransfer)
+    .withTemperatureBox({-0.01, -0.01, -0.01}, {0.01, 0.06, 0.06}, 400.0)
+    .withConvectionFilmBox({0.19, -0.01, -0.01}, {0.21, 0.06, 0.06}, 50.0, 300.0)
+    .solve();
+return hexRes.empty() || buckle.bucklingLoadFactors.empty() || thermal.temperaturesK.empty();""",
+    "100% native CalculiX 2.23 industrial solver (C3D10/C3D20R/S8R/B32, buckling, dynamic, harmonic, thermal/coupled, contact/tie, orthotropic/Arruda-Boyce/creep, centrifugal/pressure/MPC, OpenFOAM FSI).",
+)
+
 # Keep bookmarks valid without advertising render backends missing from Scene3DBackend.
 LEGACY = {"render_filament_pbr": "render_vortex", "render_cycles_pathtrace": "render_vortex"}
 
+_INDEX_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
 
-@lru_cache(maxsize=1)
+
+def _api_json_path() -> Path:
+    return ROOT / "api" / "api.json"
+
+
+def load_api_index() -> dict:
+    """Load the C++26 reflection-generated api/api.json (cached by path + mtime/size)."""
+    path = _api_json_path()
+    if not path.is_file():
+        return {
+            "schema_version": 1,
+            "generator": "missing",
+            "stats": {},
+            "diff": {},
+            "types": [],
+            "enums": [],
+            "aliases": [],
+            "functions": [],
+            "type_conversions": [],
+        }
+    st = path.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    key = str(path)
+    cached = _INDEX_CACHE.get(key)
+    if cached and cached[0] == sig:
+        return cached[1]
+    data = json.loads(path.read_text(encoding="utf-8"))
+    _INDEX_CACHE[key] = (sig, data)
+    return data
+
+
 def symbols():
-    return [item for path in CPPM_FILES for item in declarations(path, ROOT)]
+    """Return normalized symbol records directly from the C++26 compiler-reflected api/api.json."""
+    data = load_api_index()
+    out = []
+
+    methods_by_owner: dict[str, list[dict]] = {}
+    for fn in data.get("functions", []):
+        src = fn.get("source", {})
+        rec = {
+            "type": "function",
+            "id": fn.get("id", ""),
+            "name": fn["name"],
+            "qualified": fn["qualified"],
+            "namespace": fn.get("namespace", ""),
+            "owner": fn.get("owner", ""),
+            "kind": fn.get("kind", "function"),
+            "signature": fn["signature"],
+            "fbip": bool(fn.get("fbip", False)),
+            "static": bool(fn.get("static", False)),
+            "const": bool(fn.get("const", False)),
+            "chainable": bool(fn.get("chainable", False)),
+            "return_type": fn.get("return_type", ""),
+            "parameters": fn.get("parameters", []),
+            "required_arguments": fn.get("required_arguments", 0),
+            "file": src.get("file", ""),
+            "line": src.get("line", 0),
+        }
+        if "receiver" in fn:
+            rec["receiver"] = fn["receiver"]
+        if "doc" in fn:
+            rec["doc"] = fn["doc"]
+        out.append(rec)
+        if fn.get("owner_qualified"):
+            methods_by_owner.setdefault(fn["owner_qualified"], []).append(rec)
+
+    for t in data.get("types", []):
+        src = t.get("source", {})
+        field_sigs = []
+        for fld in t.get("fields", []):
+            fsrc = fld.get("source", {})
+            fsig = fld.get("signature", f"{fld['type']} {fld['name']};")
+            field_sigs.append(fsig)
+            out.append({
+                "type": "field",
+                "name": fld["name"],
+                "qualified": fld["qualified"],
+                "field_type": fld["type"],
+                "signature": fsig,
+                "file": fsrc.get("file", ""),
+                "line": fsrc.get("line", 0),
+            })
+        trec = {
+            "type": "struct",
+            "name": t["name"],
+            "qualified": t["qualified"],
+            "namespace": t.get("namespace", ""),
+            "fields": field_sigs,
+            "methods": methods_by_owner.get(t["qualified"], []),
+            "file": src.get("file", ""),
+            "line": src.get("line", 0),
+        }
+        if "bases" in t:
+            trec["bases"] = t["bases"]
+        if "doc" in t:
+            trec["doc"] = t["doc"]
+        out.append(trec)
+
+    for en in data.get("enums", []):
+        src = en.get("source", {})
+        erec = {
+            "type": "enum",
+            "name": en["name"],
+            "qualified": en["qualified"],
+            "namespace": en.get("namespace", ""),
+            "underlying_type": en.get("underlying_type", ""),
+            "values": en.get("values", []),
+            "file": src.get("file", ""),
+            "line": src.get("line", 0),
+        }
+        if "doc" in en:
+            erec["doc"] = en["doc"]
+        out.append(erec)
+
+    for al in data.get("aliases", []):
+        src = al.get("source", {})
+        out.append({
+            "type": "alias",
+            "name": al["name"],
+            "qualified": al["qualified"],
+            "namespace": al.get("namespace", ""),
+            "target_type": al.get("target_type", ""),
+            "signature": al.get("signature", ""),
+            "file": src.get("file", ""),
+            "line": src.get("line", 0),
+        })
+
+    for tm in data.get("templates", []):
+        src = tm.get("source", {})
+        trec = {
+            "type": tm.get("kind", "template"),
+            "name": tm["name"],
+            "qualified": tm["qualified"],
+            "namespace": tm.get("namespace", ""),
+            "owner": tm.get("owner", ""),
+            "signature": tm.get("signature", ""),
+            "file": src.get("file", ""),
+            "line": src.get("line", 0),
+        }
+        if "doc" in tm:
+            trec["doc"] = tm["doc"]
+        out.append(trec)
+
+    for v in data.get("variables", []):
+        src = v.get("source", {})
+        out.append({
+            "type": "variable",
+            "name": v["name"],
+            "qualified": v["qualified"],
+            "namespace": v.get("namespace", ""),
+            "owner": v.get("owner", ""),
+            "value_type": v.get("type", ""),
+            "signature": v.get("signature", ""),
+            "file": src.get("file", ""),
+            "line": src.get("line", 0),
+        })
+
+    return out
 
 
 def lookup(query):
+    return _lookup(query, symbols())
+
+
+def _lookup(query, snapshot):
     suffix = "::" + query.strip().lstrip(":").replace(".", "::").casefold()
-    hits = [s for s in symbols() if ("::" + s["qualified"].casefold()).endswith(suffix)]
+    hits = [s for s in snapshot if ("::" + s["qualified"].casefold()).endswith(suffix)]
     # A type and its constructors share a name. Type lookup should show one summary.
     types = [s for s in hits if s["type"] not in ("function", "field")]
     return types or hits
@@ -1323,42 +1581,133 @@ def score_recipe(r, tokens):
     return score
 
 
-def find(query, domain="", kind="", backend="", limit=5):
+def score_symbol_doc(s, tokens):
+    doc = s.get("doc")
+    if not doc:
+        return 0
+    aliases = [a.casefold() for a in doc.get("aliases", [])]
+    desc = (doc.get("description", "") + " " + doc.get("usage", "")).casefold()
+    score = 0
+    for word in tokens:
+        if word in aliases:
+            score += 16
+        elif any(word in a or (len(a) >= 2 and a in word) for a in aliases):
+            score += 10
+        elif word in desc:
+            score += 6
+    return score
+
+
+def find_conversion_paths(from_type: str, to_type: str, max_hops: int = 3, limit: int = 5):
+    """Find shortest type conversion chains via BFS over compiler-reflected type_conversions."""
+    data = load_api_index()
+    edges = data.get("type_conversions", [])
+    adj: dict[str, list[dict]] = {}
+    canonical: dict[str, str] = {}
+    for e in edges:
+        adj.setdefault(e["from"], []).append(e)
+        canonical[e["from"].casefold()] = e["from"]
+        canonical[e["to"].casefold()] = e["to"]
+
+    src = canonical.get(from_type.strip().split("::")[-1].casefold())
+    dst = canonical.get(to_type.strip().split("::")[-1].casefold())
+    if not src or not dst:
+        return {
+            "from": from_type,
+            "to": to_type,
+            "match": None,
+            "reason": "Unknown source or target type in reflected conversion graph.",
+        }
+    if src == dst:
+        return {"from": src, "to": dst, "match_count": 1, "paths": [[{"note": "identity"}]]}
+
+    paths: list[list[dict]] = []
+    queue: deque[tuple[str, list[dict], set[str]]] = deque([(src, [], {src})])
+    while queue and len(paths) < limit:
+        node, trail, visited = queue.popleft()
+        if len(trail) >= max_hops:
+            continue
+        for edge in adj.get(node, []):
+            nxt = edge["to"]
+            if nxt == dst:
+                paths.append(trail + [edge])
+                if len(paths) >= limit:
+                    break
+            elif nxt not in visited and len(trail) + 1 < max_hops:
+                queue.append((nxt, trail + [edge], visited | {nxt}))
+
+    if not paths:
+        return {
+            "from": src,
+            "to": dst,
+            "match": None,
+            "reason": f"No conversion path found within {max_hops} hops.",
+        }
+    return {"from": src, "to": dst, "match_count": len(paths), "paths": paths}
+
+
+def find(query="", domain="", kind="", backend="", from_type="", to_type="", limit=5):
+    if from_type and to_type:
+        return find_conversion_paths(from_type, to_type, limit=limit)
+
     tokens = terms(query)
-    if not tokens:
+    if not tokens and not from_type:
         return {"match": None, "reason": "empty query"}
+
     filters = {"domain": domain.casefold(), "kind": kind.casefold(), "backend": backend.casefold()}
     ranked = []
-    for r in RECIPES:
-        if all(val in r[k].casefold() for k, val in filters.items()):
-            score = score_recipe(r, tokens)
-            if score:
-                ranked.append(
-                    {
-                        **summary(r),
-                        "score": score,
-                        "entry_apis": r["entry_apis"],
-                        "next_cmd": "python3 ai_api.py show " + r["id"],
-                    }
-                )
-    ranked.sort(key=lambda r: (-r["score"], r["id"]))
+    if tokens and not from_type:
+        for r in RECIPES:
+            if all(val in r[k].casefold() for k, val in filters.items()):
+                score = score_recipe(r, tokens)
+                if score:
+                    ranked.append(
+                        {
+                            **summary(r),
+                            "score": score,
+                            "entry_apis": r["entry_apis"],
+                            "next_cmd": "python3 ai_api.py show " + r["id"],
+                        }
+                    )
+        ranked.sort(key=lambda r: (-r["score"], r["id"]))
+
     exact = []
+    doc_hits = []
     others = []
-    # Backends and kinds are recipe metadata. Do not infer them from C++ names.
     if not backend and not kind:
         ns = {"geometry": "modeling", "backend": "timeline"}.get(filters["domain"], filters["domain"])
+        from_cf = from_type.strip().split("::")[-1].casefold()
         for s in symbols():
+            if from_cf:
+                owner_cf = s.get("owner", "").casefold()
+                if owner_cf != from_cf:
+                    continue
             if ns and ns not in s["qualified"].split("::")[1]:
                 continue
             key = s["qualified"].casefold()
-            if ("::" + key).endswith("::" + query.strip().casefold().replace(".", "::")):
+            if tokens and ("::" + key).endswith("::" + query.strip().casefold().replace(".", "::")):
                 exact.append(compact(s))
-            elif all(t in key for t in tokens):
-                others.append(compact(s))
-    if not any("::" in t or "." in t for t in tokens) and ranked:
-        hits = ranked + exact + others
+            else:
+                dscore = score_symbol_doc(s, tokens) if tokens else 0
+                if dscore > 0:
+                    doc_hits.append((dscore, compact(s)))
+                elif not tokens or all(t in key for t in tokens):
+                    others.append(compact(s))
+
+    doc_hits.sort(key=lambda x: (-x[0], x[1]["qualified"]))
+    doc_ranked = [item for _, item in doc_hits]
+
+    if from_type:
+        hits = exact + doc_ranked + others
+    elif not any("::" in t or "." in t for t in tokens):
+        # Merge recipe matches and documented API alias matches by relevance score
+        combined = [(r["score"], 0, r["id"], r) for r in ranked] + [
+            (sc, 1, item["qualified"], item) for sc, item in doc_hits
+        ]
+        combined.sort(key=lambda x: (-x[0], x[1], x[2]))
+        hits = [item for _, _, _, item in combined] + exact + others
     else:
-        hits = exact + ranked + others
+        hits = exact + doc_ranked + ranked + others
     if hits:
         return {"match_count": len(hits), "matches": hits[:limit]}
     return {
@@ -1368,51 +1717,155 @@ def find(query, domain="", kind="", backend="", limit=5):
     }
 
 
+def _semantic_python() -> str:
+    env_py = os.environ.get("STUCANVAS_SEMANTIC_PYTHON", "").strip()
+    if env_py:
+        return env_py
+    venv_py = ROOT / ".venv-semantic" / "bin" / "python"
+    if venv_py.exists():
+        return str(venv_py)
+    return sys.executable
+
+
+def semantic_search(
+    query: str = "",
+    build: bool = False,
+    limit: int = 8,
+    from_type: str = "",
+    kind: str = "",
+    fbip_only: bool = False,
+    min_score: float = 0.0,
+    all_overloads: bool = False,
+    device: str = "cuda",
+    model: str = "",
+):
+    script = ROOT / "scripts" / "ai_semantic.py"
+    cmd = [_semantic_python(), "-B", str(script), "--root", str(ROOT), "--device", device]
+    if model:
+        cmd.extend(["--model", model])
+    if build:
+        cmd.append("--build")
+    else:
+        if not query.strip():
+            return {"match": None, "reason": "empty query"}
+        cmd.extend(["--query", query, "--limit", str(limit)])
+        if from_type:
+            cmd.extend(["--from", from_type])
+        if kind:
+            cmd.extend(["--kind", kind])
+        if fbip_only:
+            cmd.append("--fbip")
+        if min_score > 0.0:
+            cmd.extend(["--min-score", str(min_score)])
+        if all_overloads:
+            cmd.append("--all-overloads")
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        return {"ok": False, "error": err or f"ai_semantic.py exited with code {proc.returncode}"}
+    return json.loads(proc.stdout)
+
+
 def spec():
+    data = load_api_index()
     return {
-        "language": "C++23",
+        "language": "C++26",
+        "reflection_generator": data.get("generator", "stucanvas_api_reflect"),
         "entry": "import stucanvas;",
         "commands": [
-            'find "圆角"',
+            'find "mesh reduction"',
+            'find "simplify" --from Mesh3d',
+            "find --from PointCloud3d --to Volume3d",
+            'semantic "hollow out a CAD solid with wall thickness" --limit 8',
+            'find "simulate cloth blowing in the wind" --semantic --limit 8',
+            "semantic --build",
             "show render_vortex --cpp",
             "api Mesh3d --fbip",
+            "api Mesh3d::simplify",
             "struct DrawRequest",
-            "api Mesh3d::rotate",
-            "api SvgX2d",
             "list",
             "check",
+            "check --undocumented",
+            "check --stale",
+            "diff",
         ],
         "rules": [
-            "Use stucanvas::modeling for Mesh3d, Brep3d, Volume3d, SvgX2d and Vector.",
+            "C++26 compiler reflection (api/api.generated.json -> api/api.json) is the sole source of truth for API declarations.",
+            "Rebuild index after C++ module changes: cmake --build build-gcc-dev --target stucanvas_api_index",
+            "Use stucanvas::modeling for Mesh3d, Brep3d, Volume3d, PointCloud3d, SvgX2d and Vector.",
             "FBIP: capture the return value. Lvalues branch by copy. Chain temporaries; never pass the explicit this parameter.",
             "Use designated initializers in field order. Check enum values and units with api before writing calls.",
-            "Mesh3d/Brep3d/SvgX2d: bounds(), center(), size(), placeAt(target), inspect(). SVG bounds sample curves.",
             "Use ArtStore + DrawRequest.items + GraphicsHub::cmdDraw. Keep the store alive. Export with exportPng.",
-            "A missing search result is not proof of absence. Inspect exported declarations; do not invent APIs.",
         ],
-        "modules": {p.stem: p.name for p in CPPM_FILES},
+        "stats": data.get("stats", {}),
+        "modules": {p.stem: p.name for p in sorted(ROOT.glob("src/*.cppm"))},
         "recipes": [r["id"] for r in RECIPES],
     }
 
 
-def check():
-    missing = {r["id"]: [e for e in r["entry_apis"] if not lookup(e)] for r in RECIPES}
+def check(undocumented: bool = False, stale: bool = False):
+    data = load_api_index()
+    snapshot = symbols()
+    if undocumented:
+        missing_docs = sorted({
+            f"{f['owner']}::{f['name']}"
+            for f in data.get("functions", [])
+            if f.get("fbip") and "doc" not in f
+        })
+        return {
+            "ok": True,
+            "undocumented_fbip_count": len(missing_docs),
+            "undocumented_fbip": missing_docs,
+        }
+    if stale:
+        stale_list = data.get("diff", {}).get("stale_descriptions", [])
+        return {
+            "ok": len(stale_list) == 0,
+            "stale_count": len(stale_list),
+            "stale_descriptions": stale_list,
+        }
+    missing = {r["id"]: [e for e in r["entry_apis"] if not _lookup(e, snapshot)] for r in RECIPES}
     missing = {k: v for k, v in missing.items() if v}
-    return {"ok": not missing, "recipes": len(RECIPES), "declarations": len(symbols()), "missing": missing}
+    stale_list = data.get("diff", {}).get("stale_descriptions", [])
+    stored_hashes = data.get("source_hashes", {})
+    outdated_modules = []
+    if stored_hashes:
+        current_hashes = {
+            str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(ROOT.glob("src/*.cppm"))
+        }
+        for mod in sorted(set(stored_hashes) | set(current_hashes)):
+            if stored_hashes.get(mod) != current_hashes.get(mod):
+                outdated_modules.append(mod)
+    return {
+        "ok": (not missing) and (not stale_list) and (not outdated_modules),
+        "recipes": len(RECIPES),
+        "declarations": len(snapshot),
+        "stats": data.get("stats", {}),
+        "missing": missing,
+        "stale_descriptions": stale_list,
+        "outdated_modules": outdated_modules,
+    }
+
+
+def diff():
+    data = load_api_index()
+    return {
+        "generator": data.get("generator", ""),
+        "stats": data.get("stats", {}),
+        "diff": data.get("diff", {}),
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for action in ("list", "spec", "check"):
-        sub.add_parser(
-            action,
-            help={
-                "spec": "Compact agent instructions",
-                "list": "List recipes",
-                "check": "Check recipe entry points",
-            }[action],
-        )
+    sub.add_parser("spec", help="Compact agent instructions")
+    sub.add_parser("list", help="List recipes")
+    sub.add_parser("diff", help="Show API additions, removals, and signature changes from last reflection build")
+    chk = sub.add_parser("check", help="Check recipe entry points, undocumented FBIP APIs, or stale descriptions")
+    chk.add_argument("--undocumented", action="store_true", help="List FBIP methods missing human descriptions")
+    chk.add_argument("--stale", action="store_true", help="List stale entries in api/api.descriptions.json")
     for action in ("show", "struct", "api"):
         cmd = sub.add_parser(action, help="Recipe ID or exported type, enum, alias or overloaded function")
         cmd.add_argument("name")
@@ -1420,22 +1873,67 @@ def main():
             cmd.add_argument("--cpp", action="store_true", help="Print only the C++ source for a recipe")
         if action == "api":
             cmd.add_argument("--fbip", action="store_true", help="Show only value-returning chain methods")
-    search = sub.add_parser("find", help="Search English or Chinese recipes and public symbols")
-    search.add_argument("query")
+    search = sub.add_parser("find", help="Search English/Chinese recipes, reflected APIs, or type conversion paths")
+    search.add_argument("query", nargs="?", default="")
     for flag in ("domain", "kind", "backend"):
         search.add_argument("--" + flag, default="")
+    search.add_argument("--from", dest="from_type", default="", help="Filter by receiver/input type or conversion source")
+    search.add_argument("--to", dest="to_type", default="", help="Target type for automatic conversion path search")
+    search.add_argument("--semantic", action="store_true", help="Run GPU semantic vector similarity search via api/api.semantic.db")
+    search.add_argument("--fbip", action="store_true", help="With --semantic, restrict candidates to FBIP methods")
+    search.add_argument("--device", default="cuda", help="With --semantic, compute device (cuda, auto, cpu)")
     search.add_argument("--limit", type=int, default=5)
+    sem = sub.add_parser("semantic", help="GPU-accelerated semantic vector database build and multi-candidate matching")
+    sem.add_argument("query", nargs="?", default="", help="Natural language query (English or Chinese)")
+    sem.add_argument("--build", action="store_true", help="Build or rebuild api/api.semantic.db on GPU")
+    sem.add_argument("--from", dest="from_type", default="", help="Filter candidates by owner/receiver type")
+    sem.add_argument("--kind", default="", help="Filter candidates by kind (function, type, enum, template, recipe)")
+    sem.add_argument("--fbip", action="store_true", help="Restrict candidates to FBIP chainable methods")
+    sem.add_argument("--limit", type=int, default=8, help="Number of ranked candidates to return")
+    sem.add_argument("--min-score", type=float, default=0.0, help="Minimum cosine similarity threshold")
+    sem.add_argument("--all-overloads", action="store_true", help="Do not collapse duplicate overload names")
+    sem.add_argument("--device", default="cuda", help="Compute device: cuda (default), auto, or cpu")
+    sem.add_argument("--model", default="", help="Optional SentenceTransformer model override")
     args = parser.parse_args()
     if args.cmd == "find":
         if args.limit < 1:
             parser.error("--limit must be positive")
-        out = find(args.query, args.domain, args.kind, args.backend, args.limit)
+        if args.semantic:
+            out = semantic_search(
+                query=args.query,
+                limit=args.limit,
+                from_type=args.from_type,
+                kind=args.kind,
+                fbip_only=args.fbip,
+                device=args.device,
+            )
+        else:
+            out = find(args.query, args.domain, args.kind, args.backend, args.from_type, args.to_type, args.limit)
+    elif args.cmd == "semantic":
+        if not args.build and args.limit < 1:
+            parser.error("--limit must be positive")
+        if not args.build and not args.query.strip():
+            parser.error("semantic requires a query string or --build")
+        out = semantic_search(
+            query=args.query,
+            build=args.build,
+            limit=args.limit,
+            from_type=args.from_type,
+            kind=args.kind,
+            fbip_only=args.fbip,
+            min_score=args.min_score,
+            all_overloads=args.all_overloads,
+            device=args.device,
+            model=args.model,
+        )
     elif args.cmd == "list":
         out = {"count": len(RECIPES), "recipes": list(map(summary, RECIPES))}
     elif args.cmd == "spec":
         out = spec()
     elif args.cmd == "check":
-        out = check()
+        out = check(undocumented=args.undocumented, stale=args.stale)
+    elif args.cmd == "diff":
+        out = diff()
     elif args.cmd == "show":
         out = show(args.name)
         if args.cpp:

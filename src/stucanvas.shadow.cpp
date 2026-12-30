@@ -1,6 +1,8 @@
 module;
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <format>
@@ -20,6 +22,15 @@ module stucanvas.shadow;
 #include "stucanvas.shadow.internal.h"
 
 namespace stucanvas::shadow {
+
+namespace detail {
+
+std::uint64_t nextShadowElementInstanceId() noexcept {
+    static std::atomic<std::uint64_t> counter{1U};
+    return counter.fetch_add(1U, std::memory_order_relaxed);
+}
+
+} // namespace detail
 
 namespace {
 
@@ -740,6 +751,7 @@ void Element::ensureUnique() {
         data_ = std::make_shared<ElementData>();
     } else if (data_.use_count() > 1) {
         data_ = std::make_shared<ElementData>(*data_);
+        data_->uniqueInstanceId = detail::nextShadowElementInstanceId();
     }
 }
 
@@ -1896,6 +1908,16 @@ Element Math(std::string_view typstMathExpr) {
     auto d = std::make_shared<ElementData>();
     d->kind = ElementKind::Math;
     d->typstSource = std::string(typstMathExpr);
+    d->mathInline = false;
+    d->style.imageFit = ImageFit::Contain;
+    return Element(std::move(d));
+}
+
+Element InlineMath(std::string_view typstMathExpr) {
+    auto d = std::make_shared<ElementData>();
+    d->kind = ElementKind::Math;
+    d->typstSource = std::string(typstMathExpr);
+    d->mathInline = true;
     d->style.imageFit = ImageFit::Contain;
     return Element(std::move(d));
 }

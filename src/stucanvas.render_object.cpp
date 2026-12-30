@@ -17,19 +17,19 @@ namespace {
 std::atomic<std::uint32_t> gNextRenderObjectGeometryId{700000U};
 
 Mat4d makeTranslation(Point3d d) noexcept {
-    Mat4d m = Mat4d::identity();
-    m.m[3] = d.x;
-    m.m[7] = d.y;
-    m.m[11] = d.z;
-    return m;
+    Mat4d matRowMajor = Mat4d::identity();
+    matRowMajor.rows[3] = d.x;
+    matRowMajor.rows[7] = d.y;
+    matRowMajor.rows[11] = d.z;
+    return matRowMajor;
 }
 
 Mat4d makeScale(Point3d s) noexcept {
-    Mat4d m = Mat4d::identity();
-    m.m[0] = s.x;
-    m.m[5] = s.y;
-    m.m[10] = s.z;
-    return m;
+    Mat4d matRowMajor = Mat4d::identity();
+    matRowMajor.rows[0] = s.x;
+    matRowMajor.rows[5] = s.y;
+    matRowMajor.rows[10] = s.z;
+    return matRowMajor;
 }
 
 Mat4d makeEulerDeg(Point3d eulerDeg) noexcept {
@@ -40,17 +40,17 @@ Mat4d makeEulerDeg(Point3d eulerDeg) noexcept {
     const double cx = std::cos(rx), sx = std::sin(rx);
     const double cy = std::cos(ry), sy = std::sin(ry);
     const double cz = std::cos(rz), sz = std::sin(rz);
-    Mat4d r = Mat4d::identity();
-    r.m[0] = cy * cz;
-    r.m[1] = sx * sy * cz - cx * sz;
-    r.m[2] = cx * sy * cz + sx * sz;
-    r.m[4] = cy * sz;
-    r.m[5] = sx * sy * sz + cx * cz;
-    r.m[6] = cx * sy * sz - sx * cz;
-    r.m[8] = -sy;
-    r.m[9] = sx * cy;
-    r.m[10] = cx * cy;
-    return r;
+    Mat4d rotRowMajor = Mat4d::identity();
+    rotRowMajor.rows[0] = cy * cz;
+    rotRowMajor.rows[1] = sx * sy * cz - cx * sz;
+    rotRowMajor.rows[2] = cx * sy * cz + sx * sz;
+    rotRowMajor.rows[4] = cy * sz;
+    rotRowMajor.rows[5] = sx * sy * sz + cx * cz;
+    rotRowMajor.rows[6] = cx * sy * sz - sx * cz;
+    rotRowMajor.rows[8] = -sy;
+    rotRowMajor.rows[9] = sx * cy;
+    rotRowMajor.rows[10] = cx * cy;
+    return rotRowMajor;
 }
 
 std::optional<stucanvas::art::ArtPayload> extractInlineArt(const ArtBinding& b) {
@@ -132,11 +132,11 @@ RenderObject RenderObject::from(Vector vector) {
 
 RenderObject RenderObject::make(GeometryResource resource,
                                 stucanvas::art::ArtPayload art,
-                                Mat4d modelMatrix) {
+                                Mat4d modelMatrixRowMajor) {
     RenderObject obj{};
     obj.resource_ = std::move(resource);
     obj.art_ = std::move(art);
-    obj.modelMatrix_ = modelMatrix;
+    obj.modelMatrixRowMajor_ = modelMatrixRowMajor;
     return obj;
 }
 
@@ -183,7 +183,7 @@ RenderObject RenderObject::bindArt(this RenderObject self, stucanvas::art::ArtSt
 }
 
 RenderObject RenderObject::translate(this RenderObject self, Point3d delta) {
-    self.modelMatrix_ = makeTranslation(delta) * self.modelMatrix_;
+    self.modelMatrixRowMajor_ = makeTranslation(delta) * self.modelMatrixRowMajor_;
     return self;
 }
 
@@ -192,17 +192,17 @@ RenderObject RenderObject::scale(this RenderObject self, double uniform) {
 }
 
 RenderObject RenderObject::scale(this RenderObject self, Point3d factors) {
-    self.modelMatrix_ = makeScale(factors) * self.modelMatrix_;
+    self.modelMatrixRowMajor_ = makeScale(factors) * self.modelMatrixRowMajor_;
     return self;
 }
 
 RenderObject RenderObject::rotate(this RenderObject self, Point3d eulerDeg) {
-    self.modelMatrix_ = makeEulerDeg(eulerDeg) * self.modelMatrix_;
+    self.modelMatrixRowMajor_ = makeEulerDeg(eulerDeg) * self.modelMatrixRowMajor_;
     return self;
 }
 
-RenderObject RenderObject::transform(this RenderObject self, const Mat4d& m) {
-    self.modelMatrix_ = m * self.modelMatrix_;
+RenderObject RenderObject::transform(this RenderObject self, const Mat4d& matrixRowMajor) {
+    self.modelMatrixRowMajor_ = matrixRowMajor * self.modelMatrixRowMajor_;
     return self;
 }
 
@@ -213,14 +213,14 @@ RenderObject RenderObject::animateTransform(this RenderObject self,
                                             Point3d scaleFactor) {
     const double t = std::clamp(progress, 0.0, 1.0);
     const double s = t * t * (3.0 - 2.0 * t);
-    const Mat4d m = makeTranslation({deltaPos.x * s, deltaPos.y * s, deltaPos.z * s})
+    const Mat4d deltaRowMajor = makeTranslation({deltaPos.x * s, deltaPos.y * s, deltaPos.z * s})
                   * makeEulerDeg({deltaEulerDeg.x * s, deltaEulerDeg.y * s, deltaEulerDeg.z * s})
                   * makeScale({
                         1.0 + (scaleFactor.x - 1.0) * s,
                         1.0 + (scaleFactor.y - 1.0) * s,
                         1.0 + (scaleFactor.z - 1.0) * s,
                     });
-    self.modelMatrix_ = m * self.modelMatrix_;
+    self.modelMatrixRowMajor_ = deltaRowMajor * self.modelMatrixRowMajor_;
     return self;
 }
 

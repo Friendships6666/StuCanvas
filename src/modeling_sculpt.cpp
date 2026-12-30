@@ -1,4 +1,5 @@
 #include "modeling_sculpt.h"
+#include "modeling_cgal.h"
 
 #include <CGAL/AABB_face_graph_triangle_primitive.h>
 #include <CGAL/AABB_traits_3.h>
@@ -7,8 +8,14 @@
 #include <CGAL/Polygon_mesh_processing/compute_normal.h>
 #include <CGAL/Polygon_mesh_processing/orientation.h>
 #include <CGAL/Polygon_mesh_processing/repair.h>
+#include <CGAL/Polygon_mesh_processing/stitch_borders.h>
 #include <CGAL/Polygon_mesh_processing/triangulate_faces.h>
 #include <CGAL/Side_of_triangle_mesh.h>
+#include <CGAL/Fuzzy_sphere.h>
+#include <CGAL/Kd_tree.h>
+#include <CGAL/Search_traits_3.h>
+#include <CGAL/Search_traits_adapter.h>
+#include <CGAL/Polygon_mesh_processing/repair_polygon_soup.h>
 #include <CGAL/Surface_mesh.h>
 #include <CGAL/subdivision_method_3.h>
 
@@ -80,7 +87,7 @@ bool validateInput(const double* pos, std::uint64_t vCount,
 
 bool buildCgalMesh(const double* pos, std::uint64_t vCount,
                    const std::uint32_t* idx, std::uint64_t tCount,
-                   CgalMesh& sm) {
+                   CgalMesh& sm, bool stitch=true) {
     if (!validateInput(pos, vCount, idx, tCount)) return false;
     sm.clear();
     std::vector<CgalMesh::Vertex_index> verts(vCount);
@@ -91,15 +98,19 @@ bool buildCgalMesh(const double* pos, std::uint64_t vCount,
         const auto a = idx[t * 3 + 0];
         const auto b = idx[t * 3 + 1];
         const auto c = idx[t * 3 + 2];
-        if (a == b || b == c || c == a) continue;
-        sm.add_face(verts[a], verts[b], verts[c]);
+        if (a == b || b == c || c == a) return false;
+        if (sm.add_face(verts[a], verts[b], verts[c]) == CgalMesh::null_face()) return false;
+    }
+    if (stitch && !CGAL::is_closed(sm)) {
+        PMP::stitch_borders(sm);
+        sm.collect_garbage();
     }
     return sm.number_of_faces() > 0;
 }
 
 int exportCgalMesh(CgalMesh& sm, ScMeshBuffer* out) {
     if (sm.number_of_faces() == 0) return 2;
-    PMP::triangulate_faces(sm);
+    if (!CGAL::is_triangle_mesh(sm) && !PMP::triangulate_faces(sm)) return 2;
     std::vector<double> pos;
     std::vector<std::uint32_t> idx;
     pos.reserve(sm.number_of_vertices() * 3);
@@ -122,11 +133,8 @@ int exportCgalMesh(CgalMesh& sm, ScMeshBuffer* out) {
             if (k < 3) tri[static_cast<std::size_t>(k)] = vmap[v];
             ++k;
         }
-        if (k == 3) {
-            idx.push_back(tri[0]);
-            idx.push_back(tri[1]);
-            idx.push_back(tri[2]);
-        }
+        if (k != 3) return 2;
+        idx.insert(idx.end(),tri.begin(),tri.end());
     }
     return allocOutMesh(pos, idx, out);
 }
@@ -277,6 +285,26 @@ extern "C" {
 // Category A: CGAL Subdivision & Artistic Topology
 // ============================================================================
 
+int sc_art_triangulate_face3(const double* xyz, const std::uint32_t* face,
+                             std::size_t count, std::uint32_t* triangles) {
+    // Process each polygon independently so UV seams and the original
+    // vertex numbering survive the triangulation.
+    CgalMesh sm;
+    std::vector<CgalMesh::Vertex_index> ring;
+    ring.reserve(count);
+    for (std::size_t i=0;i<count;++i) {
+        const auto* point=xyz+3ULL*face[i];
+        ring.push_back(sm.add_vertex(Point3(point[0],point[1],point[2])));
+    }
+    if (sm.add_face(ring)==CgalMesh::null_face() || !PMP::triangulate_faces(sm) ||
+        !CGAL::is_triangle_mesh(sm) || sm.number_of_faces()!=count-2 || sm.number_of_vertices()!=count)
+        return 1;
+    for (auto f:sm.faces())
+        for (auto v:CGAL::vertices_around_face(sm.halfedge(f),sm))
+            *triangles++=face[v.idx()];
+    return 0;
+}
+
 int sc_art_subdivide_catmull_clark_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
@@ -337,6 +365,7 @@ int sc_art_dual_mesh3(
     std::vector<std::uint32_t> idx;
     for (auto v : sm.vertices()) {
         std::vector<std::uint32_t> ring;
+        if (sm.is_isolated(v)) continue;
         for (auto h : CGAL::halfedges_around_target(v, sm)) {
             if (!sm.is_border(h)) {
                 auto f = sm.face(h);
@@ -346,22 +375,12 @@ int sc_art_dual_mesh3(
             }
         }
         if (ring.size() >= 3) {
-            // Fan-triangulate the dual polygon around a centroid vertex
-            double cx = 0.0, cy = 0.0, cz = 0.0;
-            for (const auto dv : ring) {
-                cx += pos[dv * 3 + 0];
-                cy += pos[dv * 3 + 1];
-                cz += pos[dv * 3 + 2];
-            }
-            const auto centerIdx = static_cast<std::uint32_t>(pos.size() / 3);
-            pos.push_back(cx / static_cast<double>(ring.size()));
-            pos.push_back(cy / static_cast<double>(ring.size()));
-            pos.push_back(cz / static_cast<double>(ring.size()));
-            for (std::size_t k = 0; k < ring.size(); ++k) {
-                idx.push_back(centerIdx);
-                idx.push_back(ring[(k + 1) % ring.size()]);
-                idx.push_back(ring[k]);
-            }
+            // halfedges_around_target visits the dual ring clockwise.
+            std::reverse(ring.begin(),ring.end());
+            const auto start=idx.size();
+            idx.resize(start+3*(ring.size()-2));
+            if (sc_art_triangulate_face3(pos.data(),ring.data(),ring.size(),idx.data()+start))
+                return 2;
         }
     }
     return allocOutMesh(pos, idx, out_mesh);
@@ -556,7 +575,8 @@ int sc_art_spherify_mesh3(
     double radius_meters, double factor,
     double cx, double cy, double cz, ScMeshBuffer* out_mesh) {
     if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) ||
-        !(radius_meters > 0.0) || !std::isfinite(factor)) return 1;
+        !(radius_meters > 0.0) || !std::isfinite(factor) ||
+        !std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) return 1;
     std::vector<double> pos(positions_xyz, positions_xyz + vertex_count * 3);
     std::vector<std::uint32_t> idx(triangle_indices, triangle_indices + triangle_count * 3);
     const double f = std::clamp(factor, 0.0, 1.0);
@@ -820,30 +840,17 @@ int sc_art_wireframe_mesh3(
             const std::uint32_t sn = (s + 1) % segs;
             const std::uint32_t a0 = base + s * 2, b0 = base + s * 2 + 1;
             const std::uint32_t a1 = base + sn * 2, b1 = base + sn * 2 + 1;
-            idx.push_back(a0); idx.push_back(b0); idx.push_back(b1);
-            idx.push_back(a0); idx.push_back(b1); idx.push_back(a1);
+            // (u, v, d) is right-handed so outward normal is v x d = (b1 - a0) x (b0 - a0)
+            idx.push_back(a0); idx.push_back(b1); idx.push_back(b0);
+            idx.push_back(a0); idx.push_back(a1); idx.push_back(b1);
         }
     }
     return allocOutMesh(pos, idx, out_mesh);
 }
 
 // ============================================================================
-// Category D: Bevel, Extrude Faces, Inset Faces, Shrinkwrap, Fair, Voxel Remesh, Flip
+// Category D: Extrude Faces, Inset Faces, Shrinkwrap, Fair, Voxel Remesh, Flip
 // ============================================================================
-
-int sc_art_bevel_edges_mesh3(
-    const double* positions_xyz, std::uint64_t vertex_count,
-    const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
-    double width_meters, double angle_threshold_radians, ScMeshBuffer* out_mesh,
-    const std::uint8_t* face_mask) {
-    if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) ||
-        !(width_meters > 0.0) || !std::isfinite(angle_threshold_radians)) return 1;
-    // Chamfer via dual-step: inset faces + connect beveled rims
-    (void)angle_threshold_radians;
-    return sc_art_inset_faces_mesh3(
-        positions_xyz, vertex_count, triangle_indices, triangle_count,
-        std::clamp(width_meters * 0.25, 0.02, 0.45), -width_meters * 0.5, out_mesh, face_mask);
-}
 
 int sc_art_extrude_faces_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
@@ -854,6 +861,74 @@ int sc_art_extrude_faces_mesh3(
         !std::isfinite(distance_meters) || !(scale_factor > 0.0)) return 1;
     std::vector<double> pos(positions_xyz, positions_xyz + vertex_count * 3);
     std::vector<std::uint32_t> idx;
+    if (scale_factor==1.0) {
+        // Extrude a selected region as one patch. An edge between two
+        // selected triangles is interior and must never get a side wall.
+        idx.assign(triangle_indices,triangle_indices+3*triangle_count);
+        if (distance_meters==0) return allocOutMesh(pos,idx,out_mesh);
+        // Stitch the entire shell before selecting the patch. Stitching only
+        // the selected triangles leaves their boundary detached from the body.
+        {
+            CgalMesh shell;
+            if (!buildCgalMesh(positions_xyz,vertex_count,triangle_indices,triangle_count,shell))
+                return 2;
+            if (shell.number_of_vertices()!=vertex_count) {
+                vertex_count=shell.number_of_vertices();
+                pos.resize(3*vertex_count);
+                for (auto v:shell.vertices()) {
+                    const auto& p=shell.point(v);
+                    pos[3ULL*v.idx()]=p.x();
+                    pos[3ULL*v.idx()+1]=p.y();
+                    pos[3ULL*v.idx()+2]=p.z();
+                }
+                // Border stitching removes vertices and edges but no faces.
+                for (auto f:shell.faces()) {
+                    std::size_t k=3ULL*f.idx();
+                    for (auto v:CGAL::vertices_around_face(shell.halfedge(f),shell))
+                        idx[k++]=v.idx();
+                }
+                triangle_indices=idx.data();
+            }
+        }
+        CgalMesh patch;
+        using Vertex=CgalMesh::Vertex_index;
+        for (std::size_t i=0;i<vertex_count;++i)
+            patch.add_vertex(Point3(pos[i*3],pos[i*3+1],pos[i*3+2]));
+        for (std::size_t t=0;t<triangle_count;++t) {
+            if (face_mask && !face_mask[t]) continue;
+            const auto* tri=triangle_indices+3*t;
+            if (patch.add_face(Vertex(tri[0]),Vertex(tri[1]),Vertex(tri[2]))==CgalMesh::null_face())
+                return 2;
+        }
+        if (!patch.number_of_faces()) return allocOutMesh(pos,idx,out_mesh);
+        std::vector<std::uint32_t> top(vertex_count);
+        for (const auto v:patch.vertices()) {
+            if (patch.is_isolated(v)) continue;
+            const auto n=PMP::compute_vertex_normal(v,patch);
+            if (n==CGAL::NULL_VECTOR) return 2;
+            const auto p=patch.point(v)+distance_meters*n;
+            auto& dest=top[v.idx()];
+            if (patch.is_border(v)) {
+                if (pos.size()/3>=std::numeric_limits<std::uint32_t>::max()) return 2;
+                dest=static_cast<std::uint32_t>(pos.size()/3);
+                pos.insert(pos.end(),{p.x(),p.y(),p.z()});
+            } else {
+                dest=v.idx();
+                pos[3ULL*dest]=p.x(); pos[3ULL*dest+1]=p.y(); pos[3ULL*dest+2]=p.z();
+            }
+        }
+        for (std::size_t t=0;t<triangle_count;++t) {
+            if (face_mask && !face_mask[t]) continue;
+            for (int c=0;c<3;++c) idx[3*t+c]=top[triangle_indices[3*t+c]];
+        }
+        for (auto h:patch.halfedges()) {
+            if (!patch.is_border(h)) continue;
+            const auto a=patch.target(h).idx(), b=patch.source(h).idx();
+            idx.insert(idx.end(),{a,b,top[b],a,top[b],top[a]});
+        }
+        return allocOutMesh(pos,idx,out_mesh);
+    }
+    // Per-face insets have distinct, scaled top rings.
     pos.reserve((vertex_count + triangle_count * 3) * 3);
     idx.reserve(triangle_count * 21);
     for (std::uint64_t t = 0; t < triangle_count; ++t) {
@@ -949,7 +1024,8 @@ int sc_art_fair_mesh3(
     ScMeshBuffer* out_mesh) {
     CgalMesh sm;
     if (!buildCgalMesh(positions_xyz, vertex_count, triangle_indices, triangle_count, sm) ||
-        !(region_radius_meters > 0.0)) return 1;
+        !std::isfinite(region_radius_meters) || !(region_radius_meters > 0.0) ||
+        !std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) return 1;
     std::vector<CgalMesh::Vertex_index> region;
     const double r2 = region_radius_meters * region_radius_meters;
     for (auto v : sm.vertices()) {
@@ -967,9 +1043,14 @@ int sc_art_fair_mesh3(
         nextPts.reserve(region.size());
         for (auto v : region) {
             const auto& p = sm.point(v);
+            const auto h = sm.halfedge(v);
+            if (h == CgalMesh::null_halfedge()) {
+                nextPts.push_back(p);
+                continue;
+            }
             double sx = 0.0, sy = 0.0, sz = 0.0;
             int cnt = 0;
-            for (auto nv : CGAL::vertices_around_target(sm.halfedge(v), sm)) {
+            for (auto nv : CGAL::vertices_around_target(h, sm)) {
                 const auto& np = sm.point(nv);
                 sx += np.x(); sy += np.y(); sz += np.z();
                 ++cnt;
@@ -997,7 +1078,8 @@ int sc_art_voxelize_remesh_mesh3(
     double voxel_size_meters, ScMeshBuffer* out_mesh) {
     CgalMesh sm;
     if (!buildCgalMesh(positions_xyz, vertex_count, triangle_indices, triangle_count, sm) ||
-        !(voxel_size_meters > 0.0)) return 1;
+        !std::isfinite(voxel_size_meters) || !(voxel_size_meters > 0.0)) return 1;
+    if (!CGAL::is_closed(sm)) return 2;
     using Primitive = CGAL::AABB_face_graph_triangle_primitive<CgalMesh>;
     using Traits = CGAL::AABB_traits_3<K, Primitive>;
     using Tree = CGAL::AABB_tree<Traits>;
@@ -1027,7 +1109,7 @@ int sc_art_flip_normals_mesh3(
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
     ScMeshBuffer* out_mesh) {
     CgalMesh sm;
-    if (!buildCgalMesh(positions_xyz, vertex_count, triangle_indices, triangle_count, sm)) return 1;
+    if (!buildCgalMesh(positions_xyz, vertex_count, triangle_indices, triangle_count, sm, false)) return 1;
     PMP::reverse_face_orientations(sm);
     return exportCgalMesh(sm, out_mesh);
 }
@@ -1039,7 +1121,8 @@ int sc_art_flip_normals_mesh3(
 int sc_art_icosphere_mesh3(
     double radius_meters, std::uint32_t subdivisions,
     double cx, double cy, double cz, ScMeshBuffer* out_mesh) {
-    if (!(radius_meters > 0.0)) return 1;
+    if (!std::isfinite(radius_meters) || !(radius_meters > 0.0) ||
+        !std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) return 1;
     const double phi = (1.0 + std::sqrt(5.0)) * 0.5;
     std::vector<std::array<double, 3>> verts{
         {-1,  phi, 0}, { 1,  phi, 0}, {-1, -phi, 0}, { 1, -phi, 0},
@@ -1107,9 +1190,12 @@ int sc_art_grid_mesh3(
     double size_x_meters, double size_y_meters,
     std::uint32_t subdivisions_x, std::uint32_t subdivisions_y,
     ScMeshBuffer* out_mesh) {
-    if (!(size_x_meters > 0.0) || !(size_y_meters > 0.0)) return 1;
-    const std::uint32_t nx = std::clamp(subdivisions_x, 1U, 256U);
-    const std::uint32_t ny = std::clamp(subdivisions_y, 1U, 256U);
+    if (!std::isfinite(size_x_meters) || !(size_x_meters > 0.0) ||
+        !std::isfinite(size_y_meters) || !(size_y_meters > 0.0) ||
+        subdivisions_x == 0U || subdivisions_y == 0U ||
+        subdivisions_x > 256U || subdivisions_y > 256U) return 1;
+    const std::uint32_t nx = subdivisions_x;
+    const std::uint32_t ny = subdivisions_y;
     std::vector<double> pos;
     std::vector<std::uint32_t> idx;
     pos.reserve((nx + 1) * (ny + 1) * 3);
@@ -1138,7 +1224,9 @@ int sc_art_gear_mesh3(
     std::uint32_t teeth_count, double outer_radius_meters,
     double inner_radius_meters, double thickness_meters, double bore_radius_meters,
     ScMeshBuffer* out_mesh) {
-    if (teeth_count < 4 || !(outer_radius_meters > inner_radius_meters) ||
+    if (teeth_count < 4 || !std::isfinite(outer_radius_meters) || !std::isfinite(inner_radius_meters) ||
+        !std::isfinite(thickness_meters) || !std::isfinite(bore_radius_meters) ||
+        !(outer_radius_meters > inner_radius_meters) ||
         !(inner_radius_meters > 0.0) || !(thickness_meters > 0.0) ||
         bore_radius_meters < 0.0 || bore_radius_meters >= inner_radius_meters) return 1;
     manifold::SimplePolygon outerPoly;
@@ -1204,8 +1292,9 @@ int sc_art_superellipsoid_mesh3(
             const std::uint32_t b = a + 1;
             const std::uint32_t c = a + (segU + 1);
             const std::uint32_t d = c + 1;
-            idx.push_back(a); idx.push_back(b); idx.push_back(c);
-            idx.push_back(b); idx.push_back(d); idx.push_back(c);
+            // Outward CCW winding: (c - a) x (b - a) = (+Y) x (+Z) = +X outward
+            idx.push_back(a); idx.push_back(c); idx.push_back(b);
+            idx.push_back(b); idx.push_back(c); idx.push_back(d);
         }
     }
     return allocOutMesh(pos, idx, out_mesh);
@@ -1275,8 +1364,9 @@ int sc_art_mobius_strip_mesh3(
             const std::uint32_t kn = (k + 1) % 4;
             const std::uint32_t a0 = i * 4 + k, a1 = i * 4 + kn;
             const std::uint32_t b0 = in * 4 + ((k + shift) % 4), b1 = in * 4 + ((kn + shift) % 4);
-            idx.push_back(a0); idx.push_back(b0); idx.push_back(b1);
-            idx.push_back(a0); idx.push_back(b1); idx.push_back(a1);
+            // Outward CCW winding: (a1 - a0) x (b0 - a0) points outward from the 4-corner section
+            idx.push_back(a0); idx.push_back(b1); idx.push_back(b0);
+            idx.push_back(a0); idx.push_back(a1); idx.push_back(b1);
         }
     }
     return allocOutMesh(pos, idx, out_mesh);
@@ -1423,44 +1513,38 @@ int sc_art_solidify_mesh3(
     double thickness_meters, double offset_factor, ScMeshBuffer* out_mesh) {
     if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) ||
         !(std::abs(thickness_meters) > 1e-9) || !std::isfinite(offset_factor)) return 1;
-    const auto nrm = computeVertexNormals(positions_xyz, vertex_count, triangle_indices, triangle_count);
-    const double offA = thickness_meters * 0.5 * (offset_factor + 1.0);
-    const double offB = thickness_meters * 0.5 * (offset_factor - 1.0);
-
-    std::vector<double> pos(vertex_count * 6, 0.0);
-    for (std::uint64_t i = 0; i < vertex_count; ++i) {
-        for (std::uint64_t c = 0; c < 3U; ++c) {
-            const double p = positions_xyz[i * 3 + c];
-            const double n = nrm[i * 3 + c];
-            pos[i * 3 + c] = p + n * offA;
-            pos[(vertex_count + i) * 3 + c] = p + n * offB;
+    CgalMesh shell;
+    if (!buildCgalMesh(positions_xyz,vertex_count,triangle_indices,triangle_count,shell)) return 2;
+    PMP::remove_isolated_vertices(shell);
+    shell.collect_garbage();
+    if (shell.number_of_vertices()>std::numeric_limits<std::uint32_t>::max()/2) return 2;
+    const auto count=static_cast<std::uint32_t>(shell.number_of_vertices());
+    // Keep the outward layer first even when the caller reverses the offset.
+    const double center=thickness_meters*0.5*offset_factor;
+    const double half=std::abs(thickness_meters)*0.5;
+    std::vector<double> pos(6ULL*count);
+    for (auto v:shell.vertices()) {
+        const auto normal=PMP::compute_vertex_normal(v,shell);
+        if (normal==CGAL::NULL_VECTOR) return 2;
+        const auto outer=shell.point(v)+(center+half)*normal;
+        const auto inner=shell.point(v)+(center-half)*normal;
+        for (int k=0;k<3;++k) {
+            pos[3ULL*v.idx()+k]=outer[k];
+            pos[3ULL*(count+v.idx())+k]=inner[k];
         }
     }
     std::vector<std::uint32_t> idx;
-    idx.reserve(triangle_count * 6);
-    const std::uint32_t vOff = static_cast<std::uint32_t>(vertex_count);
-    std::unordered_map<std::uint64_t, std::uint32_t> directedEdgeCount;
-    directedEdgeCount.reserve(triangle_count * 3);
-    auto edgeKey = [](std::uint32_t a, std::uint32_t b) {
-        return (static_cast<std::uint64_t>(a) << 32ULL) | static_cast<std::uint64_t>(b);
-    };
-    for (std::uint64_t t = 0; t < triangle_count; ++t) {
-        const std::uint32_t a = triangle_indices[t * 3 + 0];
-        const std::uint32_t b = triangle_indices[t * 3 + 1];
-        const std::uint32_t c = triangle_indices[t * 3 + 2];
-        idx.push_back(a); idx.push_back(b); idx.push_back(c);
-        idx.push_back(vOff + a); idx.push_back(vOff + c); idx.push_back(vOff + b);
-        directedEdgeCount[edgeKey(a, b)]++;
-        directedEdgeCount[edgeKey(b, c)]++;
-        directedEdgeCount[edgeKey(c, a)]++;
+    idx.reserve(triangle_count*6);
+    for (auto f:shell.faces()) {
+        const auto h=shell.halfedge(f);
+        const auto a=shell.source(h).idx(), b=shell.target(h).idx(), c=shell.target(shell.next(h)).idx();
+        idx.insert(idx.end(),{a,b,c,count+a,count+c,count+b});
     }
-    for (const auto& kv : directedEdgeCount) {
-        const std::uint32_t a = static_cast<std::uint32_t>(kv.first >> 32ULL);
-        const std::uint32_t b = static_cast<std::uint32_t>(kv.first & 0xFFFFFFFFULL);
-        if (directedEdgeCount.find(edgeKey(b, a)) == directedEdgeCount.end()) {
-            idx.push_back(b); idx.push_back(a); idx.push_back(vOff + a);
-            idx.push_back(b); idx.push_back(vOff + a); idx.push_back(vOff + b);
-        }
+    // Only true borders need side walls. A split shading seam is not a hole.
+    for (auto h:shell.halfedges()) {
+        if (!shell.is_border(h)) continue;
+        const auto a=shell.source(h).idx(), b=shell.target(h).idx();
+        idx.insert(idx.end(),{a,b,count+b,a,count+b,count+a});
     }
     return allocOutMesh(pos, idx, out_mesh);
 }
@@ -1471,48 +1555,52 @@ int sc_art_weld_vertices_mesh3(
     double merge_distance_meters, ScMeshBuffer* out_mesh) {
     if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) ||
         !(merge_distance_meters > 0.0)) return 1;
-    const double invCell = 1.0 / merge_distance_meters;
-    struct GridKey {
-        std::int64_t x, y, z;
-        bool operator==(const GridKey& o) const noexcept { return x == o.x && y == o.y && z == o.z; }
-    };
-    struct GridHash {
-        std::size_t operator()(const GridKey& k) const noexcept {
-            return static_cast<std::size_t>(k.x) * 73856093ULL ^
-                   static_cast<std::size_t>(k.y) * 19349663ULL ^
-                   static_cast<std::size_t>(k.z) * 83492791ULL;
+    using Entry=std::pair<Point3,std::uint32_t>;
+    using Traits=CGAL::Search_traits_adapter<Entry,CGAL::First_of_pair_property_map<Entry>,
+                                             CGAL::Search_traits_3<K>>;
+    if (vertex_count>std::numeric_limits<std::uint32_t>::max()) return 1;
+    std::vector<Entry> input;
+    input.reserve(vertex_count);
+    for (std::size_t i=0;i<vertex_count;++i)
+        input.emplace_back(Point3(positions_xyz[3*i],positions_xyz[3*i+1],positions_xyz[3*i+2]),i);
+
+    // Query an actual metric ball. Only a surviving representative can
+    // absorb neighbors, so a chain of near points cannot collapse a long edge.
+    constexpr auto unused=std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> remap(vertex_count,unused);
+    std::vector<Point3> points;
+    {
+        CGAL::Kd_tree<Traits> tree(input.begin(),input.end());
+        std::vector<Entry> neighbors;
+        for (const auto& [point,i]:input) {
+            if (remap[i]!=unused) continue;
+            const auto dest=static_cast<std::uint32_t>(points.size());
+            points.push_back(point);
+            remap[i]=dest;
+            neighbors.clear();
+            tree.search(std::back_inserter(neighbors),CGAL::Fuzzy_sphere<Traits>(point,merge_distance_meters));
+            for (const auto& hit:neighbors)
+                if (remap[hit.second]==unused) remap[hit.second]=dest;
         }
-    };
-    std::unordered_map<GridKey, std::uint32_t, GridHash> cellMap;
-    std::vector<std::uint32_t> remap(vertex_count, 0);
+    }
+    std::vector<std::array<std::uint32_t,3>> faces;
+    faces.reserve(triangle_count);
+    for (std::size_t t=0;t<triangle_count;++t) {
+        const auto a=remap[triangle_indices[3*t]], b=remap[triangle_indices[3*t+1]],
+                   c=remap[triangle_indices[3*t+2]];
+        if (a!=b && b!=c && a!=c && !CGAL::collinear(points[a],points[b],points[c]))
+            faces.push_back({a,b,c});
+    }
+    if (faces.empty()) return allocOutMesh({},{},out_mesh);
+    PMP::merge_duplicate_polygons_in_polygon_soup(points,faces);
+    PMP::remove_isolated_points_in_polygon_soup(points,faces);
     std::vector<double> pos;
-    pos.reserve(vertex_count * 3);
-    for (std::uint64_t i = 0; i < vertex_count; ++i) {
-        const double x = positions_xyz[i * 3 + 0];
-        const double y = positions_xyz[i * 3 + 1];
-        const double z = positions_xyz[i * 3 + 2];
-        const GridKey gk{
-            static_cast<std::int64_t>(std::floor(x * invCell)),
-            static_cast<std::int64_t>(std::floor(y * invCell)),
-            static_cast<std::int64_t>(std::floor(z * invCell))};
-        auto [it, inserted] = cellMap.emplace(gk, static_cast<std::uint32_t>(pos.size() / 3));
-        if (inserted) {
-            pos.push_back(x); pos.push_back(y); pos.push_back(z);
-        }
-        remap[i] = it->second;
-    }
     std::vector<std::uint32_t> idx;
-    idx.reserve(triangle_count * 3);
-    for (std::uint64_t t = 0; t < triangle_count; ++t) {
-        const std::uint32_t a = remap[triangle_indices[t * 3 + 0]];
-        const std::uint32_t b = remap[triangle_indices[t * 3 + 1]];
-        const std::uint32_t c = remap[triangle_indices[t * 3 + 2]];
-        if (a != b && b != c && c != a) {
-            idx.push_back(a); idx.push_back(b); idx.push_back(c);
-        }
-    }
-    if (idx.empty()) return 1;
-    return allocOutMesh(pos, idx, out_mesh);
+    pos.reserve(points.size()*3);
+    idx.reserve(faces.size()*3);
+    for (const auto& p:points) pos.insert(pos.end(),{p.x(),p.y(),p.z()});
+    for (const auto& f:faces) idx.insert(idx.end(),f.begin(),f.end());
+    return allocOutMesh(pos,idx,out_mesh);
 }
 
 int sc_art_symmetrize_mesh3(
@@ -1520,34 +1608,57 @@ int sc_art_symmetrize_mesh3(
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
     std::uint8_t axis, std::uint8_t positive_to_negative, ScMeshBuffer* out_mesh) {
     if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) || axis > 2) return 1;
-    const double signKeep = (positive_to_negative != 0) ? 1.0 : -1.0;
-    std::vector<double> pos(positions_xyz, positions_xyz + vertex_count * 3);
+    const double signKeep = positive_to_negative ? 1.0 : -1.0;
+    bool positive=false, negative=false;
+    for (std::size_t i=0;i<triangle_count*3;++i) {
+        const double h=signKeep*positions_xyz[3ULL*triangle_indices[i]+axis];
+        positive |= h>0;
+        negative |= h<0;
+    }
+    if (!positive && negative) return allocOutMesh({}, {}, out_mesh);
+
+    // Clip triangles exactly, without a cap. The negative half-space of the
+    // CGAL clipping plane is the side we want to keep.
+    struct Clip {
+        ScMeshBuffer mesh{};
+        ~Clip() { sc_cgal_epeck_release_mesh(&mesh); }
+    } clipped;
+    if (negative) {
+        double normal[3]{};
+        normal[axis]=-signKeep;
+        const int rc=sc_cgal_clip_plane_mesh3(positions_xyz,vertex_count,triangle_indices,triangle_count,
+            0,0,0,normal[0],normal[1],normal[2],0,&clipped.mesh);
+        if (rc) return rc;
+        positions_xyz=clipped.mesh.positions_xyz;
+        triangle_indices=clipped.mesh.triangle_indices;
+        vertex_count=clipped.mesh.vertex_count;
+        triangle_count=clipped.mesh.triangle_count;
+    }
+    constexpr auto missing=std::numeric_limits<std::uint32_t>::max();
+    if (vertex_count>missing/2) return 2;
+    std::vector<std::uint32_t> original(vertex_count,missing), reflected(vertex_count,missing);
+    std::vector<double> pos;
     std::vector<std::uint32_t> idx;
-    idx.reserve(triangle_count * 6);
-    for (std::uint64_t t = 0; t < triangle_count; ++t) {
-        const std::uint32_t i0 = triangle_indices[t * 3 + 0];
-        const std::uint32_t i1 = triangle_indices[t * 3 + 1];
-        const std::uint32_t i2 = triangle_indices[t * 3 + 2];
-        const double c = (pos[i0 * 3 + axis] + pos[i1 * 3 + axis] + pos[i2 * 3 + axis]) / 3.0;
-        if (c * signKeep >= -1e-6) {
-            idx.push_back(i0); idx.push_back(i1); idx.push_back(i2);
+    const auto onPlane=[&](std::uint32_t i){return positions_xyz[3ULL*i+axis]==0;};
+    for (std::size_t t=0;t<triangle_count;++t) {
+        const auto* tri=triangle_indices+3*t;
+        const bool coplanar=onPlane(tri[0]) && onPlane(tri[1]) && onPlane(tri[2]);
+        if (positive && coplanar) continue; // remove internal caps
+        for (int k=0;k<3;++k) {
+            const auto i=tri[k];
+            if (original[i]!=missing) continue;
+            const auto* p=positions_xyz+3ULL*i;
+            original[i]=static_cast<std::uint32_t>(pos.size()/3);
+            pos.insert(pos.end(),p,p+3);
+            reflected[i]=original[i];
+            if (!onPlane(i)) {
+                reflected[i]=static_cast<std::uint32_t>(pos.size()/3);
+                pos.insert(pos.end(),p,p+3);
+                pos[pos.size()-3+axis]*=-1;
+            }
         }
-    }
-    if (idx.empty()) {
-        idx.assign(triangle_indices, triangle_indices + triangle_count * 3);
-    }
-    const std::uint32_t base = static_cast<std::uint32_t>(pos.size() / 3);
-    for (std::uint64_t i = 0; i < vertex_count; ++i) {
-        double p[3]{pos[i * 3 + 0], pos[i * 3 + 1], pos[i * 3 + 2]};
-        p[axis] = -p[axis];
-        pos.push_back(p[0]); pos.push_back(p[1]); pos.push_back(p[2]);
-    }
-    const std::size_t keepCount = idx.size() / 3;
-    for (std::size_t t = 0; t < keepCount; ++t) {
-        const std::uint32_t a = idx[t * 3 + 0];
-        const std::uint32_t b = idx[t * 3 + 1];
-        const std::uint32_t c = idx[t * 3 + 2];
-        idx.push_back(base + a); idx.push_back(base + c); idx.push_back(base + b);
+        idx.insert(idx.end(),{original[tri[0]],original[tri[1]],original[tri[2]]});
+        if (!coplanar) idx.insert(idx.end(),{reflected[tri[0]],reflected[tri[2]],reflected[tri[1]]});
     }
     return allocOutMesh(pos, idx, out_mesh);
 }
@@ -1619,7 +1730,7 @@ int sc_art_array_curve_spiral_mesh3(
     if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) ||
         count == 0 || !std::isfinite(radius_meters) || !std::isfinite(height_meters) ||
         !std::isfinite(turns) || !(scale_decay > 0.0)) return 1;
-    const std::uint32_t n = std::min(count, 512U);
+    const std::uint32_t n = count;
     std::vector<double> pos;
     std::vector<std::uint32_t> idx;
     pos.reserve(n * vertex_count * 3);
@@ -1630,16 +1741,16 @@ int sc_art_array_curve_spiral_mesh3(
         const double theta = u * turns * 2.0 * kPi;
         const double c = std::cos(theta), s = std::sin(theta);
         const double ox = radius_meters * c;
-        const double oy = u * height_meters;
-        const double oz = radius_meters * s;
+        const double oz = u * height_meters;
+        const double oy = radius_meters * s;
         const std::uint32_t base = static_cast<std::uint32_t>(pos.size() / 3);
         for (std::uint64_t i = 0; i < vertex_count; ++i) {
             const double lx = positions_xyz[i * 3 + 0] * sc;
             const double ly = positions_xyz[i * 3 + 1] * sc;
             const double lz = positions_xyz[i * 3 + 2] * sc;
-            pos.push_back(ox + lx * c - lz * s);
-            pos.push_back(oy + ly);
-            pos.push_back(oz + lx * s + lz * c);
+            pos.push_back(ox + lx * c - ly * s);
+            pos.push_back(oy + lx * s + ly * c);
+            pos.push_back(oz + lz);
         }
         for (std::uint64_t t = 0; t < triangle_count * 3; ++t) {
             idx.push_back(base + triangle_indices[t]);
@@ -1655,7 +1766,8 @@ int sc_art_warp_twist_radial_mesh3(
     std::uint8_t axis, double cx, double cy, double cz,
     double radius_meters, double angle_radians, ScMeshBuffer* out_mesh) {
     if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) ||
-        axis > 2 || !(radius_meters > 0.0) || !std::isfinite(angle_radians)) return 1;
+        axis > 2 || !(radius_meters > 0.0) || !std::isfinite(angle_radians) ||
+        !std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) return 1;
     std::vector<double> pos(positions_xyz, positions_xyz + vertex_count * 3);
     const std::uint8_t u = static_cast<std::uint8_t>((axis + 1U) % 3U);
     const std::uint8_t v = static_cast<std::uint8_t>((axis + 2U) % 3U);
@@ -1680,15 +1792,17 @@ int sc_art_displace_sinusoidal_mesh3(
     const double* positions_xyz, std::uint64_t vertex_count,
     const std::uint32_t* triangle_indices, std::uint64_t triangle_count,
     double freq_x, double freq_y, double freq_z,
-    double amplitude_meters, ScMeshBuffer* out_mesh) {
+    double amplitude_meters, double phase_radians, ScMeshBuffer* out_mesh) {
     if (!validateInput(positions_xyz, vertex_count, triangle_indices, triangle_count) ||
-        !std::isfinite(amplitude_meters)) return 1;
+        !std::isfinite(freq_x) || !std::isfinite(freq_y) || !std::isfinite(freq_z) ||
+        !std::isfinite(amplitude_meters) || !std::isfinite(phase_radians)) return 1;
     const auto nrm = computeVertexNormals(positions_xyz, vertex_count, triangle_indices, triangle_count);
     std::vector<double> pos(positions_xyz, positions_xyz + vertex_count * 3);
     for (std::uint64_t i = 0; i < vertex_count; ++i) {
         const double x = pos[i * 3 + 0], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
         const double disp = amplitude_meters *
-            (std::sin(x * freq_x) * std::cos(y * freq_y) + std::sin(z * freq_z)) * 0.5;
+            (std::sin(x * freq_x + phase_radians) * std::cos(y * freq_y + phase_radians) +
+             std::sin(z * freq_z + phase_radians)) * 0.5;
         pos[i * 3 + 0] += nrm[i * 3 + 0] * disp;
         pos[i * 3 + 1] += nrm[i * 3 + 1] * disp;
         pos[i * 3 + 2] += nrm[i * 3 + 2] * disp;
@@ -1758,8 +1872,9 @@ int sc_art_torus_knot_mesh3(
         for (std::uint32_t j = 0; j < sv; ++j) {
             const std::uint32_t jn = (j + 1) % sv;
             const std::uint32_t a = i * sv + j, b = i * sv + jn, c = in * sv + j, d = in * sv + jn;
-            idx.push_back(a); idx.push_back(c); idx.push_back(b);
-            idx.push_back(b); idx.push_back(c); idx.push_back(d);
+            // (b, n, t) is right-handed => (b_vert - a) x (c_vert - a) = n x t = +b outward
+            idx.push_back(a); idx.push_back(b); idx.push_back(c);
+            idx.push_back(b); idx.push_back(d); idx.push_back(c);
         }
     }
     return allocOutMesh(pos, idx, out_mesh);
@@ -1805,8 +1920,9 @@ int sc_art_helix_tube_mesh3(
         for (std::uint32_t j = 0; j < rs; ++j) {
             const std::uint32_t jn = (j + 1) % rs;
             const std::uint32_t a = i * rs + j, b = i * rs + jn, c = (i + 1) * rs + j, d = (i + 1) * rs + jn;
-            idx.push_back(a); idx.push_back(c); idx.push_back(b);
-            idx.push_back(b); idx.push_back(c); idx.push_back(d);
+            // (b, n, t) is right-handed => (b_vert - a) x (c_vert - a) = n x t = +b outward
+            idx.push_back(a); idx.push_back(b); idx.push_back(c);
+            idx.push_back(b); idx.push_back(d); idx.push_back(c);
         }
     }
     return allocOutMesh(pos, idx, out_mesh);

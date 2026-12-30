@@ -465,6 +465,15 @@ std::uint32_t FfmpegVulkanEncoderContext::createSession(const VideoSessionConfig
     if (rc < 0) {
         throw std::runtime_error("avcodec_parameters_from_context failed: " + avErrStr(rc));
     }
+    const std::string_view fmtName =
+        (sess->fmtCtx->oformat != nullptr && sess->fmtCtx->oformat->name != nullptr)
+            ? std::string_view(sess->fmtCtx->oformat->name)
+            : std::string_view{};
+    const bool isMp4OrMov = (fmtName.find("mp4") != std::string_view::npos ||
+                             fmtName.find("mov") != std::string_view::npos);
+    if (isMp4OrMov && config.codec == VideoCodecKind::HEVC) {
+        sess->stream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
+    }
 
     if (config.enableAudio) {
         const AVCodec* audioCodec = avcodec_find_encoder(AV_CODEC_ID_AAC);
@@ -519,7 +528,12 @@ std::uint32_t FfmpegVulkanEncoderContext::createSession(const VideoSessionConfig
             throw std::runtime_error("avio_open failed: " + avErrStr(rc));
         }
     }
-    rc = avformat_write_header(sess->fmtCtx, nullptr);
+    AVDictionary* muxOpts = nullptr;
+    if (isMp4OrMov) {
+        av_dict_set(&muxOpts, "movflags", "+faststart", 0);
+    }
+    rc = avformat_write_header(sess->fmtCtx, &muxOpts);
+    av_dict_free(&muxOpts);
     if (rc < 0) {
         throw std::runtime_error("avformat_write_header failed: " + avErrStr(rc));
     }

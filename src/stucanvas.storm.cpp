@@ -1,5 +1,6 @@
 module;
 
+#include "detail_reflect_hash.h"
 #include "physics_solvers.h"
 
 #include <array>
@@ -12,6 +13,7 @@ module;
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <limits>
 #include <pwd.h>
 #include <span>
 #include <stdexcept>
@@ -22,12 +24,58 @@ module;
 
 module stucanvas.storm;
 
+#include "storm_flow_validation.h"
+
 namespace stucanvas::storm {
 
 namespace {
 
+// Validate before hashing or queuing: deferred commands must fail at the
+// same call as live commands, including doubles that overflow the backend float.
+void checkScalar(double x) {
+    if (!(std::abs(x) <= std::numeric_limits<float>::max()))
+        throw std::invalid_argument("PhysicsWorld: value outside finite solver range");
+}
+
+template<std::size_t N>
+void checkVector(const std::array<double, N>& x) {
+    for (double v : x) checkScalar(v);
+}
+
+void normalizeRotation(std::array<double, 4>& q) {
+    const double norm = std::hypot(std::hypot(q[0], q[1]), std::hypot(q[2], q[3]));
+    if (!(norm > 0) || !std::isfinite(norm))
+        throw std::invalid_argument("PhysicsWorld: invalid rotation quaternion");
+    for (auto& value : q) value /= norm;
+}
+
+void checkStep(double dt, std::uint32_t count) {
+    checkScalar(dt);
+    if (!count || count > static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||
+        !(static_cast<float>(dt) / static_cast<float>(count) >= std::numeric_limits<float>::min()))
+        throw std::invalid_argument("PhysicsWorld: invalid timestep or substep count");
+}
+
+// A solver can fail after advancing a subset of bodies or substeps. Never
+// replay on that backend, or publish a new cache entry from its partial state.
+struct SolverState {
+    bool failed = false;
+
+    void requireReady() const {
+        if (failed)
+            throw std::runtime_error("STORM: previous solver update failed; recreate the world");
+    }
+
+    void advance(auto&& update) {
+        requireReady();
+        failed = true;
+        update();
+        failed = false;
+    }
+};
+
 constexpr std::uint32_t kPhysicsCacheMagic = 0x53435048U; // "SCPH"
-constexpr std::uint32_t kPhysicsCacheVersion = 3U;
+constexpr std::uint32_t kPhysicsCacheVersion = 13U;       // sample fields at rigid center of mass
 constexpr std::uint32_t kPhysicsBackendJolt3D = 1U;
 constexpr std::uint32_t kPhysicsBackendBox2D = 2U;
 
@@ -41,29 +89,8 @@ struct PhysicsCacheHeader {
     std::uint32_t softBodyCount{0};
     std::uint64_t stepCount{0};
     std::uint64_t payloadBytes{0};
+    std::uint64_t payloadHash{0};
 };
-
-void fnv1a64Update(std::uint64_t& h, const void* ptr, std::size_t n) noexcept {
-    const auto* p = static_cast<const std::uint8_t*>(ptr);
-    for (std::size_t i = 0; i < n; ++i) {
-        h ^= static_cast<std::uint64_t>(p[i]);
-        h *= 1099511628211ULL;
-    }
-}
-
-template <class T>
-void fnv1a64Pod(std::uint64_t& h, const T& v) noexcept {
-    fnv1a64Update(h, &v, sizeof(T));
-}
-
-template <class T>
-void fnv1a64Vec(std::uint64_t& h, const std::vector<T>& v) noexcept {
-    const std::uint64_t sz = v.size();
-    fnv1a64Pod(h, sz);
-    if (!v.empty()) {
-        fnv1a64Update(h, v.data(), v.size() * sizeof(T));
-    }
-}
 
 std::string resolvePhysicsCacheDir() {
     std::filesystem::path base;
@@ -103,7 +130,7 @@ bool isValidHeader(const PhysicsCacheHeader& hdr,
 }
 
 void writeCacheFile(const std::filesystem::path& path,
-                    const PhysicsCacheHeader& hdr,
+                    PhysicsCacheHeader hdr,
                     const std::vector<std::uint8_t>& payload) {
     static std::atomic<std::uint64_t> tmpSeq{0};
     std::error_code ec;
@@ -114,12 +141,19 @@ void writeCacheFile(const std::filesystem::path& path,
     {
         std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
         if (!out) return;
+        stucanvas::reflect::ReflectHasher h;
+        h.bytes(payload.data(), payload.size());
+        hdr.payloadHash = h.finish64();
         out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (!payload.empty()) {
             out.write(reinterpret_cast<const char*>(payload.data()),
                       static_cast<std::streamsize>(payload.size()));
         }
-        if (!out) return;
+        out.close();
+        if (!out) {
+            std::filesystem::remove(tmpPath, ec);
+            return;
+        }
     }
     std::filesystem::rename(tmpPath, path, ec);
     if (ec) {
@@ -148,15 +182,32 @@ struct PhysicsWorld3D::Impl {
     std::vector<BodyMotionType> bodyMotionTypes{};
     std::vector<BodyState3D> outStates{};
     std::vector<SoftBodyState3D> outSoftStates{};
+    std::uint32_t substeps{1};
     double fixedTimeStepSeconds{1.0 / 60.0};
     bool enableCache{true};
     std::string cacheDirStr{};
-    std::uint64_t simHash{14695981039346656037ULL};
+    stucanvas::reflect::ReflectHasher simHasher{};
     std::uint64_t virtualStepCount{0};
     std::uint64_t cacheHits{0};
     std::uint64_t cacheMisses{0};
+    SolverState solver;
     bool backendSynced{true};
     std::vector<DeferredCmd> pendingCmds{};
+
+    void appendOutBody(std::uint32_t id) {
+        const std::uint32_t n = backend->bodyCount();
+        if (id == 0U || id > n) return;
+        const detail::ScBodyState3D& s = backend->statesData()[id - 1U];
+        if (outStates.size() < n) outStates.resize(n);
+        BodyState3D& d = outStates[id - 1U];
+        d.id = s.id;
+        std::memcpy(d.position.data(), s.position, sizeof(s.position));
+        std::memcpy(d.rotationQuat.data(), s.rotationQuat, sizeof(s.rotationQuat));
+        std::memcpy(d.matrixCols.data(), s.matrixCols, sizeof(s.matrixCols));
+        std::memcpy(d.linearVelocity.data(), s.linearVelocity, sizeof(s.linearVelocity));
+        std::memcpy(d.angularVelocity.data(), s.angularVelocity, sizeof(s.angularVelocity));
+        d.sleeping = s.sleeping;
+    }
 
     void syncOut() {
         const std::uint32_t n = backend->bodyCount();
@@ -191,11 +242,10 @@ struct PhysicsWorld3D::Impl {
     }
 
     void replayPending() {
+        solver.requireReady();
         if (backendSynced) return;
-        std::size_t executed = 0U;
-        try {
-            for (; executed < pendingCmds.size(); ++executed) {
-                const auto& cmd = pendingCmds[executed];
+        solver.advance([&] {
+            for (const auto& cmd : pendingCmds) {
                 switch (cmd.kind) {
                 case DeferredCmd::Kind::SetVel:
                     backend->setVelocity(cmd.bodyId, cmd.a, cmd.b);
@@ -213,13 +263,7 @@ struct PhysicsWorld3D::Impl {
             }
             pendingCmds.clear();
             backendSynced = true;
-        } catch (...) {
-            if (executed > 0U) {
-                pendingCmds.erase(pendingCmds.begin(),
-                                  pendingCmds.begin() + static_cast<std::ptrdiff_t>(executed));
-            }
-            throw;
-        }
+        });
     }
 
     bool tryLoadStepCache(std::uint64_t nextHash, std::uint64_t nextStepCount) {
@@ -236,41 +280,35 @@ struct PhysicsWorld3D::Impl {
         }
 
         const std::size_t rigidBytes = static_cast<std::size_t>(hdr.bodyCount) * sizeof(BodyState3D);
-        if (hdr.payloadBytes < rigidBytes) return false;
+        if (hdr.payloadBytes < rigidBytes || outSoftStates.size() != hdr.softBodyCount) return false;
+        stucanvas::reflect::ReflectHasher digest;
+        std::uint64_t consumed = 0;
+        auto read = [&](void* dst, std::size_t size) {
+            if (size > hdr.payloadBytes - consumed ||
+                !in.read(static_cast<char*>(dst), static_cast<std::streamsize>(size))) return false;
+            digest.bytes(dst, size);
+            consumed += size;
+            return true;
+        };
 
         std::vector<BodyState3D> loadedRigid(hdr.bodyCount);
-        if (rigidBytes > 0 &&
-            !in.read(reinterpret_cast<char*>(loadedRigid.data()), static_cast<std::streamsize>(rigidBytes))) {
-            return false;
+        if (rigidBytes && !read(loadedRigid.data(), rigidBytes)) return false;
+        auto loadedSoft = outSoftStates;
+        for (auto& body : loadedSoft) {
+            std::uint32_t id{};
+            std::uint64_t coords{};
+            std::uint8_t sleeping{};
+            if (!read(&id, sizeof(id)) || id != body.id ||
+                !read(body.position.data(), 3 * sizeof(double)) ||
+                !read(&coords, sizeof(coords)) || coords != body.vertexPositions.size() ||
+                !read(&sleeping, sizeof(sleeping)) || sleeping > 1 ||
+                (coords && !read(body.vertexPositions.data(), coords * sizeof(double)))) return false;
+            body.sleeping = sleeping != 0;
         }
-
-        std::vector<SoftBodyState3D> loadedSoft = outSoftStates;
-        if (loadedSoft.size() != hdr.softBodyCount) {
-            loadedSoft.resize(hdr.softBodyCount);
-        }
-        for (std::uint32_t i = 0; i < hdr.softBodyCount; ++i) {
-            std::uint32_t id = 0;
-            double pos[3]{};
-            std::uint64_t vCoords = 0;
-            std::uint8_t sleeping = 0;
-            if (!in.read(reinterpret_cast<char*>(&id), sizeof(id)) ||
-                !in.read(reinterpret_cast<char*>(pos), sizeof(pos)) ||
-                !in.read(reinterpret_cast<char*>(&vCoords), sizeof(vCoords)) ||
-                !in.read(reinterpret_cast<char*>(&sleeping), sizeof(sleeping))) {
-                return false;
-            }
-            if (vCoords > 10'000'000ULL) return false;
-            loadedSoft[i].id = id;
-            std::memcpy(loadedSoft[i].position.data(), pos, sizeof(pos));
-            loadedSoft[i].sleeping = (sleeping != 0);
-            loadedSoft[i].vertexPositions.resize(static_cast<std::size_t>(vCoords));
-            if (vCoords > 0 &&
-                !in.read(reinterpret_cast<char*>(loadedSoft[i].vertexPositions.data()),
-                         static_cast<std::streamsize>(vCoords * sizeof(double)))) {
-                return false;
-            }
-        }
-
+        if (consumed != hdr.payloadBytes || digest.finish64() != hdr.payloadHash ||
+            in.peek() != std::char_traits<char>::eof()) return false;
+        std::error_code ec;
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
         outStates = std::move(loadedRigid);
         outSoftStates = std::move(loadedSoft);
         return true;
@@ -313,6 +351,8 @@ struct PhysicsWorld3D::Impl {
 };
 
 PhysicsWorld3D::PhysicsWorld3D(const PhysicsWorld3DConfig& config) {
+    checkVector(config.gravityMps2);
+    checkStep(config.fixedTimeStepSeconds, config.collisionSteps);
     auto ownedImpl = std::make_unique<Impl>();
     detail::ScWorld3DConfig cfg{};
     std::memcpy(cfg.gravityMps2, config.gravityMps2.data(), sizeof(cfg.gravityMps2));
@@ -333,20 +373,13 @@ PhysicsWorld3D::PhysicsWorld3D(const PhysicsWorld3DConfig& config) {
         throw std::invalid_argument("Invalid soft body contact settings");
     }
     ownedImpl->backend = std::make_unique<detail::JoltWorldBackend>(cfg);
+    ownedImpl->substeps = config.collisionSteps;
     ownedImpl->fixedTimeStepSeconds = config.fixedTimeStepSeconds;
     ownedImpl->enableCache = config.enableCache;
     ownedImpl->cacheDirStr = !config.cacheDirectory.empty() ? config.cacheDirectory : resolvePhysicsCacheDir();
 
-    fnv1a64Pod(ownedImpl->simHash, kPhysicsBackendJolt3D);
-    fnv1a64Pod(ownedImpl->simHash, config.gravityMps2);
-    fnv1a64Pod(ownedImpl->simHash, config.fixedTimeStepSeconds);
-    fnv1a64Pod(ownedImpl->simHash, config.collisionSteps);
-    fnv1a64Pod(ownedImpl->simHash, config.maxBodies);
-    fnv1a64Pod(ownedImpl->simHash, contact.backend);
-    fnv1a64Pod(ownedImpl->simHash, cfg.activationDistance);
-    fnv1a64Pod(ownedImpl->simHash, cfg.minimumGap);
-    fnv1a64Pod(ownedImpl->simHash, cfg.stiffness);
-    fnv1a64Pod(ownedImpl->simHash, cfg.contactIterations);
+    ownedImpl->simHasher.add(kPhysicsBackendJolt3D);
+    ownedImpl->simHasher.addExcluding<"workerThreads", "enableCache", "cacheDirectory">(config);
     impl_ = ownedImpl.release();
 }
 
@@ -375,6 +408,16 @@ std::uint32_t PhysicsWorld3D::addBody(const RigidBody3DDesc& desc) {
     }
     impl_->replayPending();
 
+    checkVector(desc.position);
+    checkVector(desc.linearVelocity);
+    checkVector(desc.angularVelocity);
+    if ((desc.shape.kind==Shape3DKind::ConvexHull || desc.shape.kind==Shape3DKind::TriangleMesh) &&
+        (desc.shape.meshPositions.size()%3 ||
+         (desc.shape.kind==Shape3DKind::TriangleMesh && desc.shape.meshIndices.size()%3)))
+        throw std::invalid_argument("addBody: incomplete vertex or triangle");
+    if (desc.motionType == BodyMotionType::Static &&
+        (desc.linearVelocity != std::array<double, 3>{} || desc.angularVelocity != std::array<double, 3>{}))
+        throw std::invalid_argument("PhysicsWorld3D: static body cannot have initial velocity");
     detail::ScBody3DDesc d{};
     d.motionType = static_cast<std::uint8_t>(desc.motionType);
     d.shapeKind = static_cast<std::uint8_t>(desc.shape.kind);
@@ -388,7 +431,9 @@ std::uint32_t PhysicsWorld3D::addBody(const RigidBody3DDesc& desc) {
     d.convexRadius = desc.shape.convexRadius;
     std::memcpy(d.meshScale, desc.shape.meshScale.data(), sizeof(d.meshScale));
     std::memcpy(d.position, desc.position.data(), sizeof(d.position));
-    std::memcpy(d.rotationQuat, desc.rotationQuat.data(), sizeof(d.rotationQuat));
+    auto rotation = desc.rotationQuat;
+    normalizeRotation(rotation);
+    std::memcpy(d.rotationQuat, rotation.data(), sizeof(d.rotationQuat));
     std::memcpy(d.linearVelocity, desc.linearVelocity.data(), sizeof(d.linearVelocity));
     std::memcpy(d.angularVelocity, desc.angularVelocity.data(), sizeof(d.angularVelocity));
     d.massKg = desc.massKg;
@@ -398,34 +443,15 @@ std::uint32_t PhysicsWorld3D::addBody(const RigidBody3DDesc& desc) {
     d.angularDamping = desc.angularDamping;
     d.gravityFactor = desc.gravityFactor;
 
-    const std::uint8_t tag = 0xB1U;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, d.motionType);
-    fnv1a64Pod(impl_->simHash, d.shapeKind);
-    fnv1a64Pod(impl_->simHash, desc.shape.halfExtents);
-    fnv1a64Pod(impl_->simHash, desc.shape.radius);
-    fnv1a64Pod(impl_->simHash, desc.shape.halfHeight);
-    fnv1a64Vec(impl_->simHash, desc.shape.meshPositions);
-    fnv1a64Vec(impl_->simHash, desc.shape.meshIndices);
-    fnv1a64Pod(impl_->simHash, desc.shape.convexRadius);
-    fnv1a64Pod(impl_->simHash, desc.shape.meshScale);
-    fnv1a64Pod(impl_->simHash, desc.position);
-    fnv1a64Pod(impl_->simHash, desc.rotationQuat);
-    fnv1a64Pod(impl_->simHash, desc.linearVelocity);
-    fnv1a64Pod(impl_->simHash, desc.angularVelocity);
-    fnv1a64Pod(impl_->simHash, desc.massKg);
-    fnv1a64Pod(impl_->simHash, desc.friction);
-    fnv1a64Pod(impl_->simHash, desc.restitution);
-    fnv1a64Pod(impl_->simHash, desc.linearDamping);
-    fnv1a64Pod(impl_->simHash, desc.angularDamping);
-    fnv1a64Pod(impl_->simHash, desc.gravityFactor);
-
     const std::uint32_t id = impl_->backend->addBody(d);
+    impl_->simHasher.add(std::uint8_t{0xB1U});
+    impl_->simHasher.add(desc);
+
     if (id > impl_->bodyMotionTypes.size()) {
         impl_->bodyMotionTypes.resize(id, BodyMotionType::Static);
     }
     impl_->bodyMotionTypes[id - 1U] = desc.motionType;
-    impl_->syncOut();
+    impl_->appendOutBody(id);
     return id;
 }
 
@@ -435,6 +461,9 @@ std::uint32_t PhysicsWorld3D::addSoftBody(const SoftBody3DDesc& desc) {
     }
     impl_->replayPending();
 
+    if (desc.meshPositions.size()%3 || desc.meshIndices.size()%3)
+        throw std::invalid_argument("addSoftBody: incomplete vertex or triangle");
+    checkVector(desc.position);
     detail::ScSoftBody3DDesc d{};
     d.meshPositions = desc.meshPositions.empty() ? nullptr : desc.meshPositions.data();
     d.meshVertexCount = desc.meshPositions.size() / 3U;
@@ -443,9 +472,12 @@ std::uint32_t PhysicsWorld3D::addSoftBody(const SoftBody3DDesc& desc) {
     d.vertexInvMasses = desc.vertexInvMasses.empty() ? nullptr : desc.vertexInvMasses.data();
     d.vertexInvMassCount = desc.vertexInvMasses.size();
     std::memcpy(d.position, desc.position.data(), sizeof(d.position));
-    std::memcpy(d.rotationQuat, desc.rotationQuat.data(), sizeof(d.rotationQuat));
+    auto rotation = desc.rotationQuat;
+    normalizeRotation(rotation);
+    std::memcpy(d.rotationQuat, rotation.data(), sizeof(d.rotationQuat));
     d.compliance = desc.compliance;
     d.bendCompliance = desc.bendCompliance;
+    d.shearCompliance = desc.shearCompliance.value_or(desc.compliance);
     d.pressure = desc.pressure;
     d.friction = desc.friction;
     d.restitution = desc.restitution;
@@ -463,29 +495,9 @@ std::uint32_t PhysicsWorld3D::addSoftBody(const SoftBody3DDesc& desc) {
         !std::isfinite(d.surfaceDensity + d.airDensity + d.normalDrag + d.tangentialDrag))
         throw std::invalid_argument("Invalid cloth aerodynamics");
 
-    const std::uint8_t tag = 0x5BU;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Vec(impl_->simHash, desc.meshPositions);
-    fnv1a64Vec(impl_->simHash, desc.meshIndices);
-    fnv1a64Vec(impl_->simHash, desc.vertexInvMasses);
-    fnv1a64Pod(impl_->simHash, desc.position);
-    fnv1a64Pod(impl_->simHash, desc.rotationQuat);
-    fnv1a64Pod(impl_->simHash, desc.compliance);
-    fnv1a64Pod(impl_->simHash, desc.bendCompliance);
-    fnv1a64Pod(impl_->simHash, desc.pressure);
-    fnv1a64Pod(impl_->simHash, desc.friction);
-    fnv1a64Pod(impl_->simHash, desc.restitution);
-    fnv1a64Pod(impl_->simHash, desc.linearDamping);
-    fnv1a64Pod(impl_->simHash, desc.gravityFactor);
-    fnv1a64Pod(impl_->simHash, desc.vertexRadius);
-    fnv1a64Pod(impl_->simHash, desc.numIterations);
-    fnv1a64Pod(impl_->simHash, desc.facesDoubleSided);
-    fnv1a64Pod(impl_->simHash, d.surfaceDensity);
-    fnv1a64Pod(impl_->simHash, d.airDensity);
-    fnv1a64Pod(impl_->simHash, d.normalDrag);
-    fnv1a64Pod(impl_->simHash, d.tangentialDrag);
-
     const std::uint32_t id = impl_->backend->addSoftBody(d);
+    impl_->simHasher.add(std::uint8_t{0x5BU});
+    impl_->simHasher.add(desc);
     impl_->syncOut();
     return id;
 }
@@ -515,10 +527,14 @@ std::uint32_t PhysicsWorld3D::addJoint(std::uint32_t bodyAId, std::uint32_t body
     d.enableMotor = desc.enableMotor;
     d.motorTargetVelocity = desc.motorTargetVelocity;
     d.motorMaxForceOrTorque = desc.motorMaxForceOrTorque;
-    const std::uint8_t tag = 0x3AU;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, d);
-    return impl_->backend->addJoint(d);
+    d.positionIterations = desc.positionIterations;
+    d.velocityIterations = desc.velocityIterations;
+    const std::uint32_t id = impl_->backend->addJoint(d);
+    impl_->simHasher.add(std::uint8_t{0x3AU});
+    impl_->simHasher.add(bodyAId);
+    impl_->simHasher.add(bodyBId);
+    impl_->simHasher.add(desc);
+    return id;
 }
 
 std::uint32_t PhysicsWorld3D::addForceField(const ForceField3DDesc& desc) {
@@ -538,51 +554,52 @@ std::uint32_t PhysicsWorld3D::addForceField(const ForceField3DDesc& desc) {
     d.gustAmplitude = desc.gustAmplitude;
     d.affectRigidBodies = desc.affectRigidBodies;
     d.affectSoftBodies = desc.affectSoftBodies;
-    const std::uint8_t tag = 0x3BU;
-    fnv1a64Pod(impl_->simHash, tag);
-    // Do not hash the ABI struct's padding bytes.
-    fnv1a64Pod(impl_->simHash, desc.kind);
-    fnv1a64Pod(impl_->simHash, desc.originMeters);
-    fnv1a64Pod(impl_->simHash, desc.direction);
-    fnv1a64Pod(impl_->simHash, desc.strength);
-    fnv1a64Pod(impl_->simHash, desc.radiusMeters);
-    fnv1a64Pod(impl_->simHash, desc.falloffPower);
-    fnv1a64Pod(impl_->simHash, desc.turbulenceFrequency);
-    fnv1a64Pod(impl_->simHash, desc.gustFrequencyHz);
-    fnv1a64Pod(impl_->simHash, desc.gustAmplitude);
-    fnv1a64Pod(impl_->simHash, desc.affectRigidBodies);
-    fnv1a64Pod(impl_->simHash, desc.affectSoftBodies);
-    return impl_->backend->addForceField(d);
+    const auto id = impl_->backend->addForceField(d);
+    impl_->simHasher.add(std::uint8_t{0x3BU});
+    impl_->simHasher.add(desc);
+    return id;
 }
 
 void PhysicsWorld3D::applyForce(std::uint32_t bodyId, std::array<double, 3> forceN) {
     if (impl_ == nullptr || bodyId == 0 || bodyId > impl_->backend->bodyCount()) {
         throw std::out_of_range("PhysicsWorld3D::applyForce: invalid bodyId");
     }
+    if (impl_->bodyMotionTypes[bodyId - 1U] != BodyMotionType::Dynamic)
+        throw std::invalid_argument("PhysicsWorld3D::applyForce: incompatible body motion type");
+    checkVector(forceN);
     impl_->replayPending();
-    const std::uint8_t tag = 0xD4U;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, bodyId);
-    fnv1a64Pod(impl_->simHash, forceN);
     impl_->backend->applyForce(bodyId, forceN.data());
+    impl_->simHasher.add(std::uint8_t{0xD4U});
+    impl_->simHasher.add(bodyId);
+    impl_->simHasher.add(forceN);
 }
 
 void PhysicsWorld3D::applyTorque(std::uint32_t bodyId, std::array<double, 3> torqueNm) {
     if (impl_ == nullptr || bodyId == 0 || bodyId > impl_->backend->bodyCount()) {
         throw std::out_of_range("PhysicsWorld3D::applyTorque: invalid bodyId");
     }
+    if (impl_->bodyMotionTypes[bodyId - 1U] != BodyMotionType::Dynamic)
+        throw std::invalid_argument("PhysicsWorld3D::applyTorque: incompatible body motion type");
+    checkVector(torqueNm);
     impl_->replayPending();
-    const std::uint8_t tag = 0xD5U;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, bodyId);
-    fnv1a64Pod(impl_->simHash, torqueNm);
     impl_->backend->applyTorque(bodyId, torqueNm.data());
+    impl_->simHasher.add(std::uint8_t{0xD5U});
+    impl_->simHasher.add(bodyId);
+    impl_->simHasher.add(torqueNm);
 }
 
 RaycastHit3D PhysicsWorld3D::raycast(std::array<double, 3> originMeters,
                                      std::array<double, 3> direction,
                                      double maxDistanceMeters) const {
     if (impl_ == nullptr) return {};
+    checkVector(originMeters);
+    checkScalar(maxDistanceMeters);
+    const double norm = std::hypot(direction[0], direction[1], direction[2]);
+    if (!std::isfinite(norm)) throw std::invalid_argument("raycast: invalid direction");
+    if (norm == 0 || !(static_cast<float>(maxDistanceMeters) > 0))
+        throw std::invalid_argument("raycast: requires nonzero direction and positive range");
+    for (auto& component : direction) component /= norm;
+    impl_->replayPending();
     const auto raw = impl_->backend->raycast(originMeters.data(), direction.data(), maxDistanceMeters);
     RaycastHit3D out{};
     out.hit = raw.hit;
@@ -596,14 +613,14 @@ RaycastHit3D PhysicsWorld3D::raycast(std::array<double, 3> originMeters,
 void PhysicsWorld3D::setVelocity(std::uint32_t bodyId,
                                  std::array<double, 3> linear,
                                  std::array<double, 3> angular) {
-    if (bodyId == 0U || bodyId > impl_->backend->bodyCount()) {
+    if (impl_ == nullptr || bodyId == 0U || bodyId > impl_->backend->bodyCount()) {
         throw std::out_of_range("PhysicsWorld3D::setVelocity: invalid body id");
     }
-    const std::uint8_t tag = 0xC1U;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, bodyId);
-    fnv1a64Pod(impl_->simHash, linear);
-    fnv1a64Pod(impl_->simHash, angular);
+    if (impl_->bodyMotionTypes[bodyId - 1U] == BodyMotionType::Static)
+        throw std::invalid_argument("PhysicsWorld3D::setVelocity: incompatible body motion type");
+    checkVector(linear);
+    checkVector(angular);
+    impl_->solver.requireReady();
     if (impl_->backendSynced) {
         impl_->backend->setVelocity(bodyId, linear.data(), angular.data());
     } else {
@@ -614,16 +631,20 @@ void PhysicsWorld3D::setVelocity(std::uint32_t bodyId,
         std::memcpy(cmd.b, angular.data(), sizeof(double) * 3U);
         impl_->pendingCmds.push_back(cmd);
     }
+    impl_->simHasher.add(std::uint8_t{0xC1U});
+    impl_->simHasher.add(bodyId);
+    impl_->simHasher.add(linear);
+    impl_->simHasher.add(angular);
 }
 
 void PhysicsWorld3D::applyImpulse(std::uint32_t bodyId, std::array<double, 3> impulse) {
-    if (bodyId == 0U || bodyId > impl_->backend->bodyCount()) {
+    if (impl_ == nullptr || bodyId == 0U || bodyId > impl_->backend->bodyCount()) {
         throw std::out_of_range("PhysicsWorld3D::applyImpulse: invalid body id");
     }
-    const std::uint8_t tag = 0xC2U;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, bodyId);
-    fnv1a64Pod(impl_->simHash, impulse);
+    if (impl_->bodyMotionTypes[bodyId - 1U] != BodyMotionType::Dynamic)
+        throw std::invalid_argument("PhysicsWorld3D::applyImpulse: incompatible body motion type");
+    checkVector(impulse);
+    impl_->solver.requireReady();
     if (impl_->backendSynced) {
         impl_->backend->applyImpulse(bodyId, impulse.data());
     } else {
@@ -633,23 +654,24 @@ void PhysicsWorld3D::applyImpulse(std::uint32_t bodyId, std::array<double, 3> im
         std::memcpy(cmd.a, impulse.data(), sizeof(double) * 3U);
         impl_->pendingCmds.push_back(cmd);
     }
+    impl_->simHasher.add(std::uint8_t{0xC2U});
+    impl_->simHasher.add(bodyId);
+    impl_->simHasher.add(impulse);
 }
 
 void PhysicsWorld3D::setKinematicTarget(std::uint32_t bodyId,
                                         std::array<double, 3> position,
                                         std::array<double, 4> rotationQuat) {
-    if (bodyId == 0U || bodyId > impl_->backend->bodyCount()) {
+    if (impl_ == nullptr || bodyId == 0U || bodyId > impl_->backend->bodyCount()) {
         throw std::out_of_range("PhysicsWorld3D::setKinematicTarget: invalid body id");
     }
     if (bodyId > impl_->bodyMotionTypes.size() ||
         impl_->bodyMotionTypes[bodyId - 1U] != BodyMotionType::Kinematic) {
         throw std::invalid_argument("PhysicsWorld3D::setKinematicTarget: body is not Kinematic");
     }
-    const std::uint8_t tag = 0xC3U;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, bodyId);
-    fnv1a64Pod(impl_->simHash, position);
-    fnv1a64Pod(impl_->simHash, rotationQuat);
+    checkVector(position);
+    normalizeRotation(rotationQuat);
+    impl_->solver.requireReady();
     if (impl_->backendSynced) {
         impl_->backend->setKinematicTarget(bodyId, position.data(), rotationQuat.data());
     } else {
@@ -660,6 +682,10 @@ void PhysicsWorld3D::setKinematicTarget(std::uint32_t bodyId,
         std::memcpy(cmd.b, rotationQuat.data(), sizeof(double) * 4U);
         impl_->pendingCmds.push_back(cmd);
     }
+    impl_->simHasher.add(std::uint8_t{0xC3U});
+    impl_->simHasher.add(bodyId);
+    impl_->simHasher.add(position);
+    impl_->simHasher.add(rotationQuat);
 }
 
 std::span<const BodyState3D> PhysicsWorld3D::step(std::uint32_t iterations, double dt) {
@@ -667,15 +693,19 @@ std::span<const BodyState3D> PhysicsWorld3D::step(std::uint32_t iterations, doub
         return {};
     }
     const double effDt = (dt > 0.0) ? dt : impl_->fixedTimeStepSeconds;
-    std::uint64_t nextHash = impl_->simHash;
-    const std::uint8_t tag = 0xD0U;
-    fnv1a64Pod(nextHash, tag);
-    fnv1a64Pod(nextHash, iterations);
-    fnv1a64Pod(nextHash, effDt);
+    if (!std::isfinite(dt) || !(static_cast<float>(effDt)>0) || !std::isfinite(static_cast<float>(effDt)))
+        throw std::invalid_argument("PhysicsWorld: invalid time step");
+    checkStep(effDt, impl_->substeps);
+    impl_->solver.requireReady();
+    auto nextHasher = impl_->simHasher;
+    nextHasher.add(std::uint8_t{0xD0U});
+    nextHasher.add(iterations);
+    nextHasher.add(effDt);
+    const std::uint64_t nextHash = nextHasher.finish64();
     const std::uint64_t nextStepCount = impl_->virtualStepCount + iterations;
 
     if (impl_->tryLoadStepCache(nextHash, nextStepCount)) {
-        impl_->simHash = nextHash;
+        impl_->simHasher = nextHasher;
         impl_->virtualStepCount = nextStepCount;
         impl_->backendSynced = false;
         ++impl_->cacheHits;
@@ -688,9 +718,11 @@ std::span<const BodyState3D> PhysicsWorld3D::step(std::uint32_t iterations, doub
     }
 
     impl_->replayPending();
-    impl_->backend->step(iterations, dt);
-    impl_->syncOut();
-    impl_->simHash = nextHash;
+    impl_->solver.advance([&] {
+        impl_->backend->step(iterations, effDt);
+        impl_->syncOut();
+    });
+    impl_->simHasher = nextHasher;
     impl_->virtualStepCount = nextStepCount;
     ++impl_->cacheMisses;
     impl_->saveStepCache(nextHash, nextStepCount);
@@ -757,15 +789,34 @@ struct PhysicsWorld2D::Impl {
 
     std::unique_ptr<detail::Box2dWorldBackend> backend{};
     std::vector<BodyState2D> outStates{};
+    std::vector<BodyMotionType> bodyMotionTypes{};
+    std::uint32_t substeps{1};
     double fixedTimeStepSeconds{1.0 / 60.0};
     bool enableCache{true};
     std::string cacheDirStr{};
-    std::uint64_t simHash{14695981039346656037ULL};
+    stucanvas::reflect::ReflectHasher simHasher{};
     std::uint64_t virtualStepCount{0};
     std::uint64_t cacheHits{0};
     std::uint64_t cacheMisses{0};
+    SolverState solver;
     bool backendSynced{true};
     std::vector<DeferredCmd> pendingCmds{};
+
+    void appendOutBody(std::uint32_t id) {
+        const std::uint32_t n = backend->bodyCount();
+        if (id == 0U || id > n) return;
+        const detail::ScBodyState2D& s = backend->statesData()[id - 1U];
+        if (outStates.size() < n) outStates.resize(n);
+        BodyState2D& d = outStates[id - 1U];
+        d.id = s.id;
+        std::memcpy(d.position.data(), s.position, sizeof(s.position));
+        d.angleRad = s.angleRad;
+        d.cosAngle = s.cosAngle;
+        d.sinAngle = s.sinAngle;
+        std::memcpy(d.linearVelocity.data(), s.linearVelocity, sizeof(s.linearVelocity));
+        d.angularVelocity = s.angularVelocity;
+        d.awake = s.awake;
+    }
 
     void syncOut() {
         const std::uint32_t n = backend->bodyCount();
@@ -786,11 +837,10 @@ struct PhysicsWorld2D::Impl {
     }
 
     void replayPending() {
+        solver.requireReady();
         if (backendSynced) return;
-        std::size_t idx = 0;
-        try {
-            for (; idx < pendingCmds.size(); ++idx) {
-                const auto& cmd = pendingCmds[idx];
+        solver.advance([&] {
+            for (const auto& cmd : pendingCmds) {
                 switch (cmd.kind) {
                 case DeferredCmd::Kind::SetVel:
                     backend->setVelocity(cmd.bodyId, cmd.a, cmd.b);
@@ -808,14 +858,7 @@ struct PhysicsWorld2D::Impl {
             }
             pendingCmds.clear();
             backendSynced = true;
-        } catch (...) {
-            if (idx > 0) {
-                pendingCmds.erase(
-                    pendingCmds.begin(),
-                    pendingCmds.begin() + static_cast<std::ptrdiff_t>(idx));
-            }
-            throw;
-        }
+        });
     }
 
     bool tryLoadStepCache(std::uint64_t nextHash, std::uint64_t nextStepCount) {
@@ -838,6 +881,11 @@ struct PhysicsWorld2D::Impl {
             !in.read(reinterpret_cast<char*>(loaded.data()), static_cast<std::streamsize>(expectedBytes))) {
             return false;
         }
+        stucanvas::reflect::ReflectHasher digest;
+        digest.bytes(loaded.data(), expectedBytes);
+        if (digest.finish64() != hdr.payloadHash || in.peek() != std::char_traits<char>::eof()) return false;
+        std::error_code ec;
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
         outStates = std::move(loaded);
         return true;
     }
@@ -861,20 +909,21 @@ struct PhysicsWorld2D::Impl {
 };
 
 PhysicsWorld2D::PhysicsWorld2D(const PhysicsWorld2DConfig& config) {
+    checkVector(config.gravityMps2);
+    checkStep(config.fixedTimeStepSeconds, config.subStepCount);
     auto ownedImpl = std::make_unique<Impl>();
     detail::ScWorld2DConfig cfg{};
     std::memcpy(cfg.gravityMps2, config.gravityMps2.data(), sizeof(cfg.gravityMps2));
     cfg.fixedTimeStepSeconds = config.fixedTimeStepSeconds;
     cfg.subStepCount = config.subStepCount;
+    ownedImpl->substeps = config.subStepCount;
     ownedImpl->backend = std::make_unique<detail::Box2dWorldBackend>(cfg);
     ownedImpl->fixedTimeStepSeconds = config.fixedTimeStepSeconds;
     ownedImpl->enableCache = config.enableCache;
     ownedImpl->cacheDirStr = !config.cacheDirectory.empty() ? config.cacheDirectory : resolvePhysicsCacheDir();
 
-    fnv1a64Pod(ownedImpl->simHash, kPhysicsBackendBox2D);
-    fnv1a64Pod(ownedImpl->simHash, config.gravityMps2);
-    fnv1a64Pod(ownedImpl->simHash, config.fixedTimeStepSeconds);
-    fnv1a64Pod(ownedImpl->simHash, config.subStepCount);
+    ownedImpl->simHasher.add(kPhysicsBackendBox2D);
+    ownedImpl->simHasher.addExcluding<"enableCache", "cacheDirectory">(config);
     impl_ = ownedImpl.release();
 }
 
@@ -903,6 +952,9 @@ std::uint32_t PhysicsWorld2D::addBody(const RigidBody2DDesc& desc) {
     }
     impl_->replayPending();
 
+    if (desc.motionType == BodyMotionType::Static &&
+        (desc.linearVelocity != std::array<double, 2>{} || desc.angularVelocity != 0.0))
+        throw std::invalid_argument("PhysicsWorld2D: static body cannot have initial velocity");
     detail::ScBody2DDesc d{};
     d.motionType = static_cast<std::uint8_t>(desc.motionType);
     d.shapeKind = static_cast<std::uint8_t>(desc.shape.kind);
@@ -922,28 +974,12 @@ std::uint32_t PhysicsWorld2D::addBody(const RigidBody2DDesc& desc) {
     d.angularDamping = desc.angularDamping;
     d.gravityScale = desc.gravityScale;
 
-    const std::uint8_t tag = 0x2DU;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, d.motionType);
-    fnv1a64Pod(impl_->simHash, d.shapeKind);
-    fnv1a64Pod(impl_->simHash, d.halfWidth);
-    fnv1a64Pod(impl_->simHash, d.halfHeight);
-    fnv1a64Pod(impl_->simHash, d.radius);
-    fnv1a64Pod(impl_->simHash, desc.shape.pointA);
-    fnv1a64Pod(impl_->simHash, desc.shape.pointB);
-    fnv1a64Pod(impl_->simHash, desc.position);
-    fnv1a64Pod(impl_->simHash, desc.angleRad);
-    fnv1a64Pod(impl_->simHash, desc.linearVelocity);
-    fnv1a64Pod(impl_->simHash, desc.angularVelocity);
-    fnv1a64Pod(impl_->simHash, desc.density);
-    fnv1a64Pod(impl_->simHash, desc.friction);
-    fnv1a64Pod(impl_->simHash, desc.restitution);
-    fnv1a64Pod(impl_->simHash, desc.linearDamping);
-    fnv1a64Pod(impl_->simHash, desc.angularDamping);
-    fnv1a64Pod(impl_->simHash, desc.gravityScale);
-
     const std::uint32_t id = impl_->backend->addBody(d);
-    impl_->syncOut();
+    impl_->simHasher.add(std::uint8_t{0x2DU});
+    impl_->simHasher.add(desc);
+
+    impl_->bodyMotionTypes.push_back(desc.motionType);
+    impl_->appendOutBody(id);
     return id;
 }
 
@@ -967,10 +1003,12 @@ std::uint32_t PhysicsWorld2D::addJoint(std::uint32_t bodyAId, std::uint32_t body
     d.enableMotor = desc.enableMotor;
     d.motorSpeed = desc.motorSpeed;
     d.motorMaxForceOrTorque = desc.motorMaxForceOrTorque;
-    const std::uint8_t tag = 0x2EU;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, d);
-    return impl_->backend->addJoint(d);
+    const std::uint32_t id = impl_->backend->addJoint(d);
+    impl_->simHasher.add(std::uint8_t{0x2EU});
+    impl_->simHasher.add(bodyAId);
+    impl_->simHasher.add(bodyBId);
+    impl_->simHasher.add(desc);
+    return id;
 }
 
 void PhysicsWorld2D::setVelocity(std::uint32_t bodyId,
@@ -979,11 +1017,11 @@ void PhysicsWorld2D::setVelocity(std::uint32_t bodyId,
     if (impl_ == nullptr || bodyId == 0 || bodyId > impl_->backend->bodyCount()) {
         throw std::out_of_range("PhysicsWorld2D::setVelocity: invalid bodyId");
     }
-    const std::uint8_t tag = 0xE1U;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, bodyId);
-    fnv1a64Pod(impl_->simHash, linear);
-    fnv1a64Pod(impl_->simHash, angular);
+    if (impl_->bodyMotionTypes[bodyId - 1U] == BodyMotionType::Static)
+        throw std::invalid_argument("PhysicsWorld2D::setVelocity: incompatible body motion type");
+    checkVector(linear);
+    checkScalar(angular);
+    impl_->solver.requireReady();
     if (impl_->backendSynced) {
         impl_->backend->setVelocity(bodyId, linear.data(), angular);
     } else {
@@ -994,16 +1032,20 @@ void PhysicsWorld2D::setVelocity(std::uint32_t bodyId,
         cmd.b = angular;
         impl_->pendingCmds.push_back(cmd);
     }
+    impl_->simHasher.add(std::uint8_t{0xE1U});
+    impl_->simHasher.add(bodyId);
+    impl_->simHasher.add(linear);
+    impl_->simHasher.add(angular);
 }
 
 void PhysicsWorld2D::applyImpulse(std::uint32_t bodyId, std::array<double, 2> impulse) {
     if (impl_ == nullptr || bodyId == 0 || bodyId > impl_->backend->bodyCount()) {
         throw std::out_of_range("PhysicsWorld2D::applyImpulse: invalid bodyId");
     }
-    const std::uint8_t tag = 0xE2U;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, bodyId);
-    fnv1a64Pod(impl_->simHash, impulse);
+    if (impl_->bodyMotionTypes[bodyId - 1U] != BodyMotionType::Dynamic)
+        throw std::invalid_argument("PhysicsWorld2D::applyImpulse: incompatible body motion type");
+    checkVector(impulse);
+    impl_->solver.requireReady();
     if (impl_->backendSynced) {
         impl_->backend->applyImpulse(bodyId, impulse.data());
     } else {
@@ -1013,6 +1055,9 @@ void PhysicsWorld2D::applyImpulse(std::uint32_t bodyId, std::array<double, 2> im
         std::memcpy(cmd.a, impulse.data(), sizeof(double) * 2U);
         impl_->pendingCmds.push_back(cmd);
     }
+    impl_->simHasher.add(std::uint8_t{0xE2U});
+    impl_->simHasher.add(bodyId);
+    impl_->simHasher.add(impulse);
 }
 
 void PhysicsWorld2D::setTransform(std::uint32_t bodyId,
@@ -1021,11 +1066,9 @@ void PhysicsWorld2D::setTransform(std::uint32_t bodyId,
     if (impl_ == nullptr || bodyId == 0 || bodyId > impl_->backend->bodyCount()) {
         throw std::out_of_range("PhysicsWorld2D::setTransform: invalid bodyId");
     }
-    const std::uint8_t tag = 0xE3U;
-    fnv1a64Pod(impl_->simHash, tag);
-    fnv1a64Pod(impl_->simHash, bodyId);
-    fnv1a64Pod(impl_->simHash, position);
-    fnv1a64Pod(impl_->simHash, angleRad);
+    checkVector(position);
+    checkScalar(angleRad);
+    impl_->solver.requireReady();
     if (impl_->backendSynced) {
         impl_->backend->setTransform(bodyId, position.data(), angleRad);
     } else {
@@ -1036,6 +1079,10 @@ void PhysicsWorld2D::setTransform(std::uint32_t bodyId,
         cmd.b = angleRad;
         impl_->pendingCmds.push_back(cmd);
     }
+    impl_->simHasher.add(std::uint8_t{0xE3U});
+    impl_->simHasher.add(bodyId);
+    impl_->simHasher.add(position);
+    impl_->simHasher.add(angleRad);
 }
 
 std::span<const BodyState2D> PhysicsWorld2D::step(std::uint32_t iterations, double dt) {
@@ -1043,15 +1090,19 @@ std::span<const BodyState2D> PhysicsWorld2D::step(std::uint32_t iterations, doub
         return {};
     }
     const double effDt = (dt > 0.0) ? dt : impl_->fixedTimeStepSeconds;
-    std::uint64_t nextHash = impl_->simHash;
-    const std::uint8_t tag = 0xF0U;
-    fnv1a64Pod(nextHash, tag);
-    fnv1a64Pod(nextHash, iterations);
-    fnv1a64Pod(nextHash, effDt);
+    if (!std::isfinite(dt) || !(static_cast<float>(effDt)>0) || !std::isfinite(static_cast<float>(effDt)))
+        throw std::invalid_argument("PhysicsWorld: invalid time step");
+    checkStep(effDt, impl_->substeps);
+    impl_->solver.requireReady();
+    auto nextHasher = impl_->simHasher;
+    nextHasher.add(std::uint8_t{0xF0U});
+    nextHasher.add(iterations);
+    nextHasher.add(effDt);
+    const std::uint64_t nextHash = nextHasher.finish64();
     const std::uint64_t nextStepCount = impl_->virtualStepCount + iterations;
 
     if (impl_->tryLoadStepCache(nextHash, nextStepCount)) {
-        impl_->simHash = nextHash;
+        impl_->simHasher = nextHasher;
         impl_->virtualStepCount = nextStepCount;
         impl_->backendSynced = false;
         ++impl_->cacheHits;
@@ -1064,9 +1115,11 @@ std::span<const BodyState2D> PhysicsWorld2D::step(std::uint32_t iterations, doub
     }
 
     impl_->replayPending();
-    impl_->backend->step(iterations, dt);
-    impl_->syncOut();
-    impl_->simHash = nextHash;
+    impl_->solver.advance([&] {
+        impl_->backend->step(iterations, effDt);
+        impl_->syncOut();
+    });
+    impl_->simHasher = nextHasher;
     impl_->virtualStepCount = nextStepCount;
     ++impl_->cacheMisses;
     impl_->saveStepCache(nextHash, nextStepCount);
@@ -1122,11 +1175,13 @@ bool checkStepCollisionFreeIPC(std::span<const double> verticesT0,
 }
 
 struct FluidWorld3D::Impl {
+    SolverState solver;
     detail::NvFlowWorldBackend backend;
     explicit Impl(const detail::ScFluidWorld3DConfig& cfg) : backend(cfg) {}
 };
 
 FluidWorld3D::FluidWorld3D(const FluidWorld3DConfig& config) {
+    checkFlowConfig(config);
     detail::ScFluidWorld3DConfig cfg{};
     cfg.cellSizeMeters = config.cellSizeMeters;
     cfg.maxBlocks = config.maxBlocks;
@@ -1166,6 +1221,7 @@ FluidWorld3D& FluidWorld3D::operator=(FluidWorld3D&& other) noexcept {
 }
 
 static detail::ScFluidSphereEmitterDesc toBackendSphere(const FluidSphereEmitterDesc& d) {
+    checkFlowEmitter(d);
     detail::ScFluidSphereEmitterDesc out{};
     for (std::size_t i = 0; i < 3; ++i) {
         out.position[i] = d.position[i];
@@ -1184,6 +1240,7 @@ static detail::ScFluidSphereEmitterDesc toBackendSphere(const FluidSphereEmitter
 }
 
 static detail::ScFluidBoxEmitterDesc toBackendBox(const FluidBoxEmitterDesc& d) {
+    checkFlowEmitter(d);
     detail::ScFluidBoxEmitterDesc out{};
     for (std::size_t i = 0; i < 3; ++i) {
         out.position[i] = d.position[i];
@@ -1202,30 +1259,47 @@ static detail::ScFluidBoxEmitterDesc toBackendBox(const FluidBoxEmitterDesc& d) 
 }
 
 std::uint32_t FluidWorld3D::addSphereEmitter(const FluidSphereEmitterDesc& desc) {
+    if (!impl_) throw std::runtime_error("Flow: moved-from world");
+    impl_->solver.requireReady();
     return impl_->backend.addSphereEmitter(toBackendSphere(desc));
 }
 
 std::uint32_t FluidWorld3D::addBoxEmitter(const FluidBoxEmitterDesc& desc) {
+    if (!impl_) throw std::runtime_error("Flow: moved-from world");
+    impl_->solver.requireReady();
     return impl_->backend.addBoxEmitter(toBackendBox(desc));
 }
 
 void FluidWorld3D::updateSphereEmitter(std::uint32_t emitterId, const FluidSphereEmitterDesc& desc) {
+    if (!impl_) throw std::runtime_error("Flow: moved-from world");
+    impl_->solver.requireReady();
     impl_->backend.updateSphereEmitter(emitterId, toBackendSphere(desc));
 }
 
 void FluidWorld3D::updateBoxEmitter(std::uint32_t emitterId, const FluidBoxEmitterDesc& desc) {
+    if (!impl_) throw std::runtime_error("Flow: moved-from world");
+    impl_->solver.requireReady();
     impl_->backend.updateBoxEmitter(emitterId, toBackendBox(desc));
 }
 
 void FluidWorld3D::step(double dt) {
-    impl_->backend.step(dt);
+    if (!impl_) throw std::runtime_error("Flow: moved-from world");
+    impl_->solver.requireReady();
+    checkFlowStep(dt);
+    impl_->solver.advance([&] { impl_->backend.step(dt); });
 }
 
 std::optional<std::array<double, 3>> FluidWorld3D::sampleVelocityMps(std::array<double, 3> positionMeters) const {
+    if (!impl_) throw std::runtime_error("Flow: moved-from world");
+    impl_->solver.requireReady();
+    checkVector(positionMeters);
     return impl_->backend.sampleVelocityMps(positionMeters);
 }
 
 FluidVoxelGrid FluidWorld3D::readbackVoxelGrid(std::uint32_t maxDim) const {
+    if (!impl_) throw std::runtime_error("Flow: moved-from world");
+    impl_->solver.requireReady();
+    checkFlowDim(maxDim);
     const auto raw = impl_->backend.readbackVoxelGrid(maxDim);
     FluidVoxelGrid out{};
     out.width = raw.width;
@@ -1247,7 +1321,7 @@ FluidVoxelGrid FluidWorld3D::readbackVoxelGrid(std::uint32_t maxDim) const {
 }
 
 std::uint32_t FluidWorld3D::activeBlockCount() const noexcept {
-    return impl_ == nullptr ? 0U : impl_->backend.activeBlockCount();
+    return impl_ == nullptr || impl_->solver.failed ? 0U : impl_->backend.activeBlockCount();
 }
 
 bool FluidWorld3D::usingGpuBackend() const noexcept {

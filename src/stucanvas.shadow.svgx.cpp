@@ -15,15 +15,54 @@ module;
 #include <variant>
 #include <vector>
 
-#define XXH_INLINE_ALL
-#define XXH_STATIC_LINKING_ONLY
-#include <xxhash.h>
+#include "detail_reflect_hash.h"
 
 module stucanvas.shadow;
 
 #include "stucanvas.shadow.internal.h"
 
 namespace stucanvas::shadow::detail {
+
+struct ShadowHashCtx {
+    const ResolvedLengthContext* wCtx{nullptr};
+    const ResolvedLengthContext* hCtx{nullptr};
+};
+
+} // namespace stucanvas::shadow::detail
+
+template <>
+struct stucanvas::reflect::HashAdapter<stucanvas::shadow::Length, stucanvas::shadow::detail::ShadowHashCtx> {
+    static void hash(ReflectHasher& h,
+                     const stucanvas::shadow::Length& l,
+                     const stucanvas::shadow::detail::ShadowHashCtx& ctx) noexcept {
+        // Evaluate compound expressions on both axes, including nested percentages.
+        h.add(l.unit);
+        h.addDouble(stucanvas::shadow::detail::evalLengthPx(l, *ctx.wCtx));
+        h.addDouble(stucanvas::shadow::detail::evalLengthPx(l, *ctx.hCtx));
+    }
+};
+
+template <>
+struct stucanvas::reflect::HashAdapter<stucanvas::shadow::Element, stucanvas::shadow::detail::ShadowHashCtx> {
+    static void hash(ReflectHasher& h,
+                     const stucanvas::shadow::Element& elem,
+                     const stucanvas::shadow::detail::ShadowHashCtx&) noexcept {
+        const std::uint64_t id = elem.dataPtr() ? elem.dataPtr()->uniqueInstanceId : 0ULL;
+        h.scalar(id);
+    }
+};
+
+namespace stucanvas::shadow::detail {
+
+std::array<std::uint64_t, 2> measureStyleKey(const ResolvedTextStyle& style,
+                                              const ResolvedLengthContext& context) {
+    const ShadowHashCtx ctx{&context, &context};
+    stucanvas::reflect::ReflectHasher h;
+    h.add(style, &ctx);
+    h.add(context);
+    const auto hash = h.finish128();
+    return {hash.lo, hash.hi};
+}
 
 namespace {
 
@@ -33,7 +72,7 @@ constexpr double kKappa = 0.5522847498307936;
 constexpr std::size_t kMaxCachedSubtrees = 8192U;
 
 struct SubtreeCacheEntry {
-    SvgXNode node{};
+    std::shared_ptr<const SvgXNode> node{};
     std::uint64_t lastUsedSeq{0};
 };
 
@@ -45,34 +84,47 @@ struct ShadowSubtreeCache {
     std::uint64_t misses{0};
 
     std::optional<SvgXNode> find(std::uint64_t key) {
-        std::lock_guard<std::mutex> lock(mutex);
-        auto it = entries.find(key);
-        if (it == entries.end()) {
-            ++misses;
-            return std::nullopt;
+        std::shared_ptr<const SvgXNode> found;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = entries.find(key);
+            if (it == entries.end()) {
+                ++misses;
+                return std::nullopt;
+            }
+            ++hits;
+            it->second.lastUsedSeq = ++seq;
+            found = it->second.node;
         }
-        ++hits;
-        it->second.lastUsedSeq = ++seq;
-        return it->second.node;
+        // Deep-copy SvgXNode OUTSIDE the global cache mutex to eliminate lock contention.
+        return found ? std::optional<SvgXNode>(*found) : std::nullopt;
     }
 
     void insert(std::uint64_t key, const SvgXNode& node) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (entries.size() >= kMaxCachedSubtrees) {
-            // Evict older half to keep bounded memory without stalling
-            const std::uint64_t cutoff = seq > (kMaxCachedSubtrees / 2) ? (seq - (kMaxCachedSubtrees / 2)) : 0;
-            for (auto it = entries.begin(); it != entries.end();) {
-                if (it->second.lastUsedSeq <= cutoff) {
-                    it = entries.erase(it);
-                } else {
-                    ++it;
+        auto boxed = std::make_shared<const SvgXNode>(node);
+        std::vector<std::shared_ptr<const SvgXNode>> evicted;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (entries.size() >= kMaxCachedSubtrees) {
+                const std::uint64_t cutoff = seq > (kMaxCachedSubtrees / 2) ? (seq - (kMaxCachedSubtrees / 2)) : 0;
+                evicted.reserve(kMaxCachedSubtrees / 2);
+                for (auto it = entries.begin(); it != entries.end();) {
+                    if (it->second.lastUsedSeq <= cutoff) {
+                        evicted.push_back(std::move(it->second.node));
+                        it = entries.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (entries.size() >= kMaxCachedSubtrees) {
+                    for (auto& [_, e] : entries) evicted.push_back(std::move(e.node));
+                    entries.clear();
                 }
             }
-            if (entries.size() >= kMaxCachedSubtrees) {
-                entries.clear();
-            }
+            entries.insert_or_assign(key, SubtreeCacheEntry{std::move(boxed), ++seq});
         }
-        entries.insert_or_assign(key, SubtreeCacheEntry{node, ++seq});
+        // Destroy evicted subtrees outside the lock.
+        evicted.clear();
     }
 
     ShadowCacheStats stats() {
@@ -81,11 +133,14 @@ struct ShadowSubtreeCache {
     }
 
     void clear() {
-        std::lock_guard<std::mutex> lock(mutex);
-        entries.clear();
-        hits = 0;
-        misses = 0;
-        seq = 0;
+        std::unordered_map<std::uint64_t, SubtreeCacheEntry> dropped;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            dropped.swap(entries);
+            hits = 0;
+            misses = 0;
+            seq = 0;
+        }
     }
 };
 
@@ -93,73 +148,6 @@ ShadowSubtreeCache& subtreeCache() {
     static ShadowSubtreeCache instance;
     return instance;
 }
-
-class Hasher64 {
-public:
-    Hasher64() { XXH64_reset(&state_, 0x534841444F575549ULL); }
-
-    template <typename T>
-    void addPod(const T& v) noexcept {
-        XXH64_update(&state_, &v, sizeof(T));
-    }
-
-    void addDouble(double v) noexcept {
-        const std::int64_t q = std::isfinite(v) ? static_cast<std::int64_t>(std::llround(v * 1000.0)) : 0;
-        addPod(q);
-    }
-
-    void addString(std::string_view s) noexcept {
-        const std::size_t sz = s.size();
-        addPod(sz);
-        if (sz > 0) XXH64_update(&state_, s.data(), sz);
-    }
-
-    void addLength(const Length& l, const ResolvedLengthContext& ctx) noexcept {
-        addDouble(evalLengthPx(l, ctx));
-    }
-
-    void addPaint(const Paint& p) noexcept {
-        addPod(p.value.index());
-        std::visit(
-            [&](const auto& v) {
-                using T = std::decay_t<decltype(v)>;
-                if constexpr (std::is_same_v<T, Color>) {
-                    addPod(v.r); addPod(v.g); addPod(v.b); addPod(v.a);
-                } else if constexpr (std::is_same_v<T, LinearGradient>) {
-                    addDouble(v.angleDeg);
-                    for (const auto& st : v.stops) {
-                        addDouble(st.offset);
-                        addPod(st.color.r); addPod(st.color.g); addPod(st.color.b); addPod(st.color.a);
-                    }
-                } else if constexpr (std::is_same_v<T, RadialGradient>) {
-                    addDouble(v.centerXNorm); addDouble(v.centerYNorm); addDouble(v.radiusNorm);
-                    for (const auto& st : v.stops) {
-                        addDouble(st.offset);
-                        addPod(st.color.r); addPod(st.color.g); addPod(st.color.b); addPod(st.color.a);
-                    }
-                } else if constexpr (std::is_same_v<T, ConicGradient>) {
-                    addDouble(v.centerXNorm); addDouble(v.centerYNorm);
-                    addDouble(v.startAngleDeg); addDouble(v.endAngleDeg);
-                    for (const auto& st : v.stops) {
-                        addDouble(st.offset);
-                        addPod(st.color.r); addPod(st.color.g); addPod(st.color.b); addPod(st.color.a);
-                    }
-                } else if constexpr (std::is_same_v<T, PerlinNoiseSpec>) {
-                    addPod(v.fractal); addDouble(v.baseFreqX); addDouble(v.baseFreqY);
-                    addPod(v.numOctaves); addDouble(v.seed);
-                } else if constexpr (std::is_same_v<T, SkSLShaderSpec>) {
-                    addString(v.source);
-                    for (float u : v.uniforms) addDouble(static_cast<double>(u));
-                }
-            },
-            p.value);
-    }
-
-    [[nodiscard]] std::uint64_t digest() const noexcept { return XXH64_digest(&state_); }
-
-private:
-    XXH64_state_t state_{};
-};
 
 double evalWindowProgress(double timeSeconds, double startSeconds, double durationSeconds, Ease ease) noexcept {
     if (durationSeconds <= 1e-6) {
@@ -297,148 +285,34 @@ SvgXRect computeClipRevealRect(const LayoutRect& bounds, const ElementData::Clip
 }
 
 std::uint64_t computeNodeFingerprint(const SolvedNode& node,
+                                     const std::optional<SvgXGroup>& canvas,
+                                     const std::optional<SvgXDocument>& morphTarget,
                                      const EvaluatedNodeAnim& anim,
                                      const std::vector<std::uint64_t>& childHashes,
                                      const ResolvedLengthContext& wCtx,
                                      const ResolvedLengthContext& hCtx) noexcept {
-    Hasher64 h;
+    const ShadowHashCtx ctx{&wCtx, &hCtx};
+    stucanvas::reflect::ReflectHasher h(0x534841444F575549ULL);
     const ElementData& elem = *node.element;
-    const StyleData& s = anim.effectiveStyle;
 
-    h.addPod(elem.kind);
-    h.addString(elem.id);
-    h.addDouble(node.bounds.xPx);
-    h.addDouble(node.bounds.yPx);
-    h.addDouble(node.bounds.widthPx);
-    h.addDouble(node.bounds.heightPx);
-    h.addDouble(node.contentBounds.xPx);
-    h.addDouble(node.contentBounds.yPx);
-    h.addDouble(node.contentBounds.widthPx);
-    h.addDouble(node.contentBounds.heightPx);
-    h.addDouble(node.borderWidthPx);
-
-    // Visual style fields
-    h.addPod(s.visible.value_or(true));
-    h.addDouble(s.opacity.value_or(1.0));
-    h.addPod(s.blendMode.value_or(SvgXBlendMode::SrcOver));
-    h.addPod(s.zIndex.value_or(0));
-    h.addPod(s.overflow.value_or(Overflow::Visible));
-    if (s.background) h.addPaint(*s.background);
-    if (s.foreground) h.addPaint(*s.foreground);
-    if (s.border) {
-        h.addLength(s.border->width, wCtx);
-        h.addPaint(s.border->paint);
-        for (double d : s.border->dashArrayPx) h.addDouble(d);
-    }
-    if (s.radiusTopLeft) h.addLength(*s.radiusTopLeft, wCtx);
-    if (s.radiusTopRight) h.addLength(*s.radiusTopRight, wCtx);
-    if (s.radiusBottomRight) h.addLength(*s.radiusBottomRight, wCtx);
-    if (s.radiusBottomLeft) h.addLength(*s.radiusBottomLeft, wCtx);
-    if (s.shadow) {
-        h.addLength(s.shadow->offsetX, wCtx);
-        h.addLength(s.shadow->offsetY, hCtx);
-        h.addLength(s.shadow->blur, wCtx);
-        h.addPod(s.shadow->color.r); h.addPod(s.shadow->color.g);
-        h.addPod(s.shadow->color.b); h.addPod(s.shadow->color.a);
-    }
-    if (s.blur) h.addLength(*s.blur, wCtx);
-    if (s.backdropBlur) h.addLength(*s.backdropBlur, wCtx);
-    if (s.filter) {
-        h.addDouble(s.filter->blurPx); h.addDouble(s.filter->brightness);
-        h.addDouble(s.filter->contrast); h.addDouble(s.filter->saturate);
-        h.addDouble(s.filter->grayscale); h.addDouble(s.filter->sepia);
-        h.addDouble(s.filter->invert); h.addDouble(s.filter->hueRotateDeg);
-    }
-    if (s.tint) {
-        h.addPod(s.tint->enabled); h.addPod(s.tint->mode);
-        h.addPod(s.tint->color.r); h.addPod(s.tint->color.g);
-        h.addPod(s.tint->color.b); h.addPod(s.tint->color.a);
-    }
-    if (s.glow) { h.addDouble(s.glow->sigmaPx); h.addPod(s.glow->style); }
-    if (s.morphology) { h.addPod(s.morphology->dilate); h.addDouble(s.morphology->radiusXPx); h.addDouble(s.morphology->radiusYPx); }
-    if (s.sketchy) { h.addDouble(s.sketchy->segmentLengthPx); h.addDouble(s.sketchy->deviationPx); h.addPod(s.sketchy->seed); }
-    if (s.trimPath) { h.addDouble(s.trimPath->startT); h.addDouble(s.trimPath->stopT); h.addPod(s.trimPath->inverted); }
-
-    // Transform
-    if (s.translateX) h.addLength(*s.translateX, wCtx);
-    if (s.translateY) h.addLength(*s.translateY, hCtx);
-    h.addDouble(s.scaleX.value_or(1.0));
-    h.addDouble(s.scaleY.value_or(1.0));
-    h.addDouble(s.rotateDeg.value_or(0.0));
-    h.addDouble(s.skewXDeg.value_or(0.0));
-    h.addDouble(s.skewYDeg.value_or(0.0));
-    h.addDouble(s.originXNorm.value_or(0.5));
-    h.addDouble(s.originYNorm.value_or(0.5));
-
-    // Content-specific payload
-    if (elem.kind == ElementKind::Text) {
-        h.addDouble(node.textStyle.fontSizePx);
-        h.addPod(node.textStyle.fontWeight);
-        h.addPod(node.textStyle.fontSlant);
-        h.addDouble(node.textStyle.lineHeight);
-        h.addDouble(node.textStyle.letterSpacingPx);
-        h.addPod(node.textStyle.textAlign);
-        h.addPod(node.textStyle.maxLines);
-        h.addPod(node.textStyle.textOverflow);
-        h.addPod(node.textStyle.decoration);
-        h.addPod(node.textStyle.color.r); h.addPod(node.textStyle.color.g);
-        h.addPod(node.textStyle.color.b); h.addPod(node.textStyle.color.a);
-        for (const auto& f : node.textStyle.fontFamilies) h.addString(f);
-        if (node.textStyle.textFill) h.addPaint(*node.textStyle.textFill);
-        if (node.textStyle.textStroke) {
-            h.addLength(node.textStyle.textStroke->width, wCtx);
-            h.addPaint(node.textStyle.textStroke->paint);
-        }
-        if (node.textStyle.textShadow) {
-            h.addLength(node.textStyle.textShadow->blur, wCtx);
-            h.addPod(node.textStyle.textShadow->color.r); h.addPod(node.textStyle.textShadow->color.g);
-            h.addPod(node.textStyle.textShadow->color.b); h.addPod(node.textStyle.textShadow->color.a);
-        }
-        for (const auto& sp : elem.spans) {
-            h.addString(sp.text);
-            if (sp.color) { h.addPod(sp.color->r); h.addPod(sp.color->g); h.addPod(sp.color->b); h.addPod(sp.color->a); }
-            if (sp.fontWeight) h.addPod(*sp.fontWeight);
-            if (sp.fontSize) h.addLength(*sp.fontSize, wCtx);
-        }
-    } else if (elem.kind == ElementKind::Progress) {
-        h.addDouble(elem.progressValue01);
-    } else if (elem.kind == ElementKind::Canvas) {
-        // Key by stable ElementData pointer so reused Canvas instances cache hit across frames
-        const auto ptrVal = reinterpret_cast<std::uintptr_t>(node.element.get());
-        h.addPod(ptrVal);
-    } else if (elem.kind == ElementKind::Svg || elem.kind == ElementKind::Math || elem.kind == ElementKind::TypstBlock) {
-        h.addString(elem.typstSource);
-        const auto ptrVal = reinterpret_cast<std::uintptr_t>(node.resolvedSvg.get());
-        h.addPod(ptrVal);
-    } else if (elem.kind == ElementKind::Image) {
-        h.addString(elem.imagePath);
-        h.addPod(elem.imageBytes.size());
-    }
-
-    // Evaluated animation states
-    if (anim.clipReveal) {
-        h.addPod(static_cast<std::uint8_t>(1));
-        h.addDouble(anim.clipReveal->progress01);
-        h.addPod(anim.clipReveal->direction);
-    }
-    if (anim.writeAnim) {
-        h.addPod(static_cast<std::uint8_t>(2));
-        h.addDouble(anim.writeAnim->first);
-        h.addDouble(anim.writeAnim->second.strokeRatio);
-        h.addDouble(anim.writeAnim->second.lagRatio);
-        h.addPod(anim.writeAnim->second.enableStrokeGlow);
-    }
-    if (anim.morphAnim) {
-        h.addPod(static_cast<std::uint8_t>(3));
-        h.addDouble(anim.morphAnim->progress01);
-        const auto ptrVal = reinterpret_cast<std::uintptr_t>(anim.morphAnim->target.dataPtr().get());
-        h.addPod(ptrVal);
-    }
-
-    for (std::uint64_t ch : childHashes) {
-        h.addPod(ch);
-    }
-    return h.digest();
+    // Exclude only storage identities and data represented by evaluated outputs.
+    // New ordinary fields participate automatically. Children enter via childHashes.
+    h.addExcluding<"element", "children", "resolvedImage", "resolvedSvg">(node, &ctx);
+    h.addExcluding<"uniqueInstanceId", "children", "style", "svgDoc", "canvasDrawFn",
+                   "imageBytes", "writeAnim", "clipRevealAnim", "morphAnim", "enterAnim",
+                   "keyframesWindow">(elem, &ctx);
+    h.add(anim, &ctx);
+    h.add(wCtx);
+    h.add(hCtx);
+    h.add(canvas);
+    h.add(morphTarget);
+    h.add(bool(node.resolvedImage));
+    if (node.resolvedImage) h.add(*node.resolvedImage);
+    else h.add(elem.imageBytes);
+    h.add(bool(node.resolvedSvg));
+    if (node.resolvedSvg) h.add(*node.resolvedSvg);
+    h.add(childHashes, &ctx);
+    return h.finish64();
 }
 
 using ColorMatrix = std::array<float, 20>;
@@ -815,7 +689,20 @@ std::pair<SvgXNode, std::uint64_t> compileSolvedNodeCached(const SolvedNode& nod
         }
     }
 
-    const std::uint64_t fingerprint = computeNodeFingerprint(node, anim, childHashes, wCtx, hCtx);
+    // Captures can change without changing the callback object's identity.
+    std::optional<SvgXGroup> canvas;
+    if (elem.kind == ElementKind::Canvas && elem.canvasDrawFn &&
+        s.visible.value_or(true) && s.opacity.value_or(1.0) > 1e-4)
+        elem.canvasDrawFn(node.contentBounds, canvas.emplace());
+    // Target animations and procedural children can change at constant morph progress.
+    std::optional<SvgXDocument> morphTarget;
+    if (anim.morphAnim.has_value() && anim.morphAnim->progress01 > 1e-4 && anim.morphAnim->target.dataPtr()) {
+        CompileConfig subCfg = config;
+        subCfg.widthPx = std::max(1.0, node.bounds.widthPx);
+        subCfg.heightPx = std::max(1.0, node.bounds.heightPx);
+        morphTarget = anim.morphAnim->target.toSvgXDocument(subCfg);
+    }
+    const std::uint64_t fingerprint = computeNodeFingerprint(node, canvas, morphTarget, anim, childHashes, wCtx, hCtx);
     if (auto cached = subtreeCache().find(fingerprint); cached.has_value()) {
         return {std::move(*cached), fingerprint};
     }
@@ -964,12 +851,10 @@ std::pair<SvgXNode, std::uint64_t> compileSolvedNodeCached(const SolvedNode& nod
     if (elem.kind == ElementKind::Text) {
         contentOut.push_back(compileParagraphToSvgX(elem.spans, node.textStyle, node.contentBounds, wCtx));
     } else if (elem.kind == ElementKind::Canvas) {
-        if (elem.canvasDrawFn) {
-            SvgXGroup canvasGrp{};
-            elem.canvasDrawFn(node.contentBounds, canvasGrp);
+        if (canvas) {
             SvgXNode canvasNode{};
             applyPathFxToSkia(s, canvasNode.skia);
-            canvasNode.payload = std::move(canvasGrp);
+            canvasNode.payload = std::move(*canvas);
             contentOut.push_back(std::move(canvasNode));
         }
     } else if (elem.kind == ElementKind::Progress) {
@@ -1023,9 +908,11 @@ std::pair<SvgXNode, std::uint64_t> compileSolvedNodeCached(const SolvedNode& nod
             contentOut.push_back(std::move(wrap));
         }
     } else if (elem.kind == ElementKind::Image) {
-        ImageProbeResult probed = !elem.imageBytes.empty()
-                                      ? probeImageBytes(elem.imageBytes, elem.imageKind)
-                                      : probeImageFile(elem.imagePath);
+        ImageProbeResult probed = node.resolvedImage
+                                      ? *node.resolvedImage
+                                      : (!elem.imageBytes.empty()
+                                             ? probeImageBytes(elem.imageBytes, elem.imageKind)
+                                             : probeImageFile(elem.imagePath));
         if (probed.valid) {
             const auto fit = computeFitPlacement(
                 node.contentBounds,
@@ -1127,11 +1014,8 @@ std::pair<SvgXNode, std::uint64_t> compileSolvedNodeCached(const SolvedNode& nod
     }
 
     // Apply Element-level Morph Animation (reusing SvgX2d::morphTo underneath!)
-    if (anim.morphAnim.has_value() && anim.morphAnim->progress01 > 1e-4 && anim.morphAnim->target.dataPtr()) {
-        CompileConfig subCfg = config;
-        subCfg.widthPx = std::max(1.0, node.bounds.widthPx);
-        subCfg.heightPx = std::max(1.0, node.bounds.heightPx);
-        SvgXDocument targetDoc = anim.morphAnim->target.toSvgXDocument(subCfg);
+    if (morphTarget) {
+        auto& targetDoc = *morphTarget;
         // Offset targetDoc into this node's position
         SvgXNode shiftedTarget{};
         SvgXGroup shiftGrp{};
@@ -1304,6 +1188,7 @@ ShadowCacheStats shadowCacheStats() noexcept {
 
 void clearShadowCache() noexcept {
     detail::subtreeCache().clear();
+    detail::clearGlyphCache();
 }
 
 } // namespace stucanvas::shadow

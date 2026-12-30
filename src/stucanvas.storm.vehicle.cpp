@@ -1,7 +1,6 @@
 module;
 
-#define XXH_INLINE_ALL
-#include <xxhash.h>
+#include "detail_reflect_hash.h"
 #include <zstd.h>
 
 #include "physics_vehicle.h"
@@ -25,13 +24,20 @@ module;
 
 module stucanvas.storm;
 
+#include "storm_cache_payload.h"
+
+template <>
+struct stucanvas::reflect::SkipHash<stucanvas::storm::PhysicsCachePolicy> : std::true_type {};
+
 namespace stucanvas::storm {
 
 namespace {
 
 constexpr std::uint32_t kVehMagic = 0x53435043U;
-constexpr std::uint32_t kVehVersion = 1U;
+constexpr std::uint32_t kVehVersion = 6U; // strict controller limits
 constexpr std::uint32_t kBackendVehicle3D = 10U;
+
+using VehHash128 = stucanvas::reflect::Hash128;
 
 struct VehCacheHeader {
     std::uint32_t magic{kVehMagic};
@@ -42,48 +48,7 @@ struct VehCacheHeader {
     std::uint64_t hashHi{0};
     std::uint64_t rawBytes{0};
     std::uint64_t compressedBytes{0};
-};
-
-struct VehHash128 {
-    std::uint64_t lo{0};
-    std::uint64_t hi{0};
-
-    [[nodiscard]] std::string toHex() const {
-        char buf[33]{};
-        std::snprintf(buf, sizeof(buf), "%016llx%016llx",
-                      static_cast<unsigned long long>(hi),
-                      static_cast<unsigned long long>(lo));
-        return std::string(buf);
-    }
-};
-
-class VehHasher {
-public:
-    VehHasher() : state_(XXH3_createState()) {
-        if (state_ == nullptr) throw std::runtime_error("stucanvas.storm: XXH3_createState failed");
-        XXH3_128bits_reset(state_);
-    }
-    ~VehHasher() { if (state_ != nullptr) XXH3_freeState(state_); }
-    VehHasher(const VehHasher&) = delete;
-    VehHasher& operator=(const VehHasher&) = delete;
-
-    void bytes(const void* data, std::size_t size) noexcept {
-        if (data != nullptr && size > 0U) XXH3_128bits_update(state_, data, size);
-    }
-    template <typename T>
-    void pod(const T& v) noexcept { bytes(&v, sizeof(T)); }
-    template <typename T>
-    void vec(const std::vector<T>& v) noexcept {
-        const std::uint64_t n = static_cast<std::uint64_t>(v.size());
-        pod(n);
-        if (!v.empty()) bytes(v.data(), v.size() * sizeof(T));
-    }
-    [[nodiscard]] VehHash128 finish() const noexcept {
-        const XXH128_hash_t d = XXH3_128bits_digest(state_);
-        return {.lo = d.low64, .hi = d.high64};
-    }
-private:
-    XXH3_state_t* state_{nullptr};
+    std::uint64_t payloadHash{0};
 };
 
 class VehWriter {
@@ -131,18 +96,9 @@ bool readVehBlob(const std::filesystem::path& path,
         hdr.rawBytes > 256ULL * 1024ULL * 1024ULL) {
         return false;
     }
-    std::vector<std::uint8_t> payload(static_cast<std::size_t>(hdr.compressedBytes));
-    if (!payload.empty()) {
-        in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-        if (!in) return false;
-    }
-    if ((hdr.flags & 1U) != 0U) {
-        outRaw.resize(static_cast<std::size_t>(hdr.rawBytes));
-        const std::size_t dec = ZSTD_decompress(outRaw.data(), outRaw.size(), payload.data(), payload.size());
-        if (ZSTD_isError(dec) != 0U || dec != outRaw.size()) return false;
-    } else {
-        outRaw = std::move(payload);
-    }
+    if (!readStoredPayload(in, hdr, outRaw)) return false;
+    std::error_code touchError;
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), touchError);
     return true;
 }
 
@@ -187,6 +143,7 @@ void writeVehBlob(const std::filesystem::path& path,
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return;
+        hdr.payloadHash = storedPayloadHash(hdr, ptr);
         out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (sz > 0U) out.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(sz));
         out.flush();
@@ -274,32 +231,14 @@ struct VehicleScene3D::Data {
     detail::ScVehicleSimConfig cfg{};
     PhysicsCachePolicy cachePolicy{};
 
-    [[nodiscard]] VehHash128 computeHash(std::uint32_t iterations, std::uint32_t stride) const {
-        VehHasher h;
-        h.pod(kVehVersion);
-        h.pod(kBackendVehicle3D);
-        h.pod(cfg.gravityMps2);
-        h.pod(cfg.timeStepSeconds);
-        h.pod(cfg.floorYMeters);
-        h.pod(cfg.initialPositionMeters);
-        h.pod(cfg.chassisHalfExtentsMeters);
-        h.pod(cfg.chassisMassKg);
-        h.pod(cfg.wheelRadiusMeters);
-        h.pod(cfg.wheelWidthMeters);
-        h.pod(cfg.wheelBaseHalfMeters);
-        h.pod(cfg.trackWidthHalfMeters);
-        h.pod(cfg.suspensionMinLengthMeters);
-        h.pod(cfg.suspensionMaxLengthMeters);
-        h.pod(cfg.suspensionFrequencyHz);
-        h.pod(cfg.suspensionDamping);
-        h.pod(cfg.maxSteerAngleDeg);
-        h.pod(cfg.engineMaxTorqueNm);
-        h.pod(cfg.engineMaxRpm);
-        h.pod(cfg.fourWheelDrive);
-        h.pod(iterations);
-        h.pod(stride);
-        h.vec(cfg.controls);
-        return h.finish();
+    [[nodiscard]] stucanvas::reflect::Hash128 computeHash(std::uint32_t iterations, std::uint32_t stride) const {
+        stucanvas::reflect::ReflectHasher h;
+        h.add(kVehVersion);
+        h.add(kBackendVehicle3D);
+        h.add(*this);
+        h.add(iterations);
+        h.add(stride);
+        return h.finish128();
     }
 };
 
@@ -426,7 +365,8 @@ std::string VehicleScene3D::contentHashHex(std::uint32_t iterations, std::uint32
 VehicleTrajectory3D VehicleScene3D::simulate(std::uint32_t iterations, std::uint32_t sampleEveryNSteps) const {
     const Data empty{};
     const Data& d = data_ ? *data_ : empty;
-    const std::uint32_t stride = std::max(1U, sampleEveryNSteps);
+    if (!sampleEveryNSteps) throw std::invalid_argument("STORM: zero sample stride");
+    const auto stride = sampleEveryNSteps;
     const VehHash128 hash = d.computeHash(iterations, stride);
     const auto cachePath = resolveVehCacheRoot(d.cachePolicy.cacheDirectory) / "vehicle3d" / (hash.toHex() + ".scpc");
 
